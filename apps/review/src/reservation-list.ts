@@ -1,7 +1,6 @@
 import { uiText } from '../../../packages/shared/src/ui-language.mts';
 import { avatarElement } from './avatar-view.ts';
 import { requiredElement } from './dom-elements.ts';
-import { emptyList } from './list-items.ts';
 import { safeColor } from './review-utilities.ts';
 import type { CollaborationPanelOptions, ReviewReservation } from './review-state.ts';
 
@@ -28,8 +27,9 @@ export function createReservationList({
   jumpToBytes,
   showToast,
   deleteReservation,
+  canEditReservations = () => true,
   onSelect,
-}: Pick<CollaborationPanelOptions, 'state' | 'jumpToBytes' | 'showToast'> & {
+}: Pick<CollaborationPanelOptions, 'state' | 'jumpToBytes' | 'showToast' | 'canEditReservations'> & {
   deleteReservation: HTMLButtonElement;
   onSelect: () => void;
 }) {
@@ -38,6 +38,9 @@ export function createReservationList({
   const reservationGroups = new Map<string, ReservationGroup>();
   const reservationNodes = new Map<string, HTMLButtonElement>();
   let selectedGroup = '';
+  const empty = document.createElement('div');
+  empty.className = 'empty-list';
+  empty.setAttribute('role', 'status');
 
   function reservationButton(item: ReviewReservation): HTMLButtonElement {
     let button = reservationNodes.get(item.id);
@@ -49,7 +52,7 @@ export function createReservationList({
         const current = state.reservations.get(item.id);
         if (!current) return;
         state.selectedReservation = item.id;
-        deleteReservation.disabled = false;
+        deleteReservation.disabled = !canEditReservations();
         renderReservations();
         onSelect();
         if (current.status !== 'orphaned') {
@@ -141,10 +144,9 @@ export function createReservationList({
     for (const id of reservationGroups.keys()) if (!byAssignee.has(id)) reservationGroups.delete(id);
     for (const id of reservationNodes.keys()) if (!state.reservations.has(id)) reservationNodes.delete(id);
     if (!groups.length) {
-      if (!reservationList.firstElementChild?.classList.contains('empty-list')) {
-        reservationList.replaceChildren();
-        emptyList(reservationList, uiText('Броней нет.'));
-      }
+      orderChildren(reservationList, [empty]);
+      const label = state.reservationsLoaded === false ? uiText('Загрузка броней…') : uiText('Броней нет.');
+      if (empty.textContent !== label) empty.textContent = label;
     } else {
       orderChildren(reservationList, groups);
     }
@@ -167,7 +169,7 @@ export function createReservationList({
       row!.scrollIntoView({ block: 'nearest' });
     }
     selectedGroup = group;
-    reservationCount.textContent = String(values.length);
+    reservationCount.textContent = state.reservationsLoaded === false ? '' : String(values.length);
   }
 
   // «Удалить выбранную» deletes at once: only a row the user can see may be its target.

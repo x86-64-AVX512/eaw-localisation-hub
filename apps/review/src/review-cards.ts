@@ -140,6 +140,10 @@ export function createReviewCards({
           'danger',
         ),
       );
+    if (state.ready === false) {
+      for (const button of card.querySelectorAll('button')) button.disabled = true;
+      for (const button of actions.querySelectorAll('button')) button.disabled = true;
+    }
     card.append(actions);
     card.addEventListener('click', (event) => {
       if (event.target instanceof Element && event.target.closest('button, .thread, .comparison')) return;
@@ -167,8 +171,10 @@ export function createReviewCards({
           discussionEditor.hasDraftFor(item.kind, item.id),
       )
       .sort((left, right) => left.startByte - right.startByte);
-    count.textContent = String(items.length);
-    empty.hidden = items.length !== 0;
+    count.textContent = state.reviewLoaded === false ? '' : String(items.length);
+    const emptyText =
+      state.reviewLoaded === false ? uiText('Загрузка обсуждений…') : uiText('Для этого участка пока нет обсуждений.');
+    if (empty.textContent !== emptyText) empty.textContent = emptyText;
     const liveKeys = new Set<string>();
     const nodes = items.map((item) => {
       const key = `${item.kind}:${item.id}`;
@@ -176,7 +182,7 @@ export function createReviewCards({
         item.kind === 'suggestion' ? state.suggestionMessages.get(item.id) : state.commentMessages.get(item.id);
       const fingerprint =
         reviewCardFingerprint(item, messages, state.editingSuggestionId, state.userId) +
-        JSON.stringify([state.roles ?? [], state.discussionUpdates]);
+        JSON.stringify([state.roles ?? [], state.discussionUpdates, state.ready]);
       liveKeys.add(key);
       const cached = cardCache.get(key);
       if (cached?.fingerprint === fingerprint) {

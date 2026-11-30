@@ -16,6 +16,7 @@ export interface HistoryEntry {
 }
 interface HistoryState {
   path: string;
+  ready?: boolean;
   roles?: string[];
   relativePath?: string;
   history: HistoryEntry[];
@@ -117,6 +118,7 @@ export function createHistoryPanel({
     previousId = state.history[index + 1]?.id ?? '';
     diffView.clear();
     restore.disabled =
+      state.ready === false ||
       !canEditDocument(state, state.relativePath ?? '') ||
       entry.id === state.historyHeadId ||
       ['applied', 'closed'].includes(state.ticket?.status ?? '');
@@ -145,7 +147,7 @@ export function createHistoryPanel({
     diffView.setActive(true);
   });
   restore.addEventListener('click', async () => {
-    if (!selectedId || !canEditDocument(state, state.relativePath ?? '')) return;
+    if (state.ready === false || !selectedId || !canEditDocument(state, state.relativePath ?? '')) return;
     const entry = state.history.find((item) => item.id === selectedId);
     const date = entry ? new Date(entry.updatedAt || entry.createdAt).toLocaleString(uiLocale()) : '';
     const id = selectedId,

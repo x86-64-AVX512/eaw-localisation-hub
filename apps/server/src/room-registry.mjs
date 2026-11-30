@@ -255,7 +255,7 @@ export class RoomRegistry {
     }
   }
 
-  async get(documentId, canonicalSnapshot = null) {
+  async get(documentId, canonicalSnapshot = null, { skipCanonical = false } = {}) {
     const existing = this.rooms.get(documentId);
     if (existing) {
       const room = await existing;
@@ -270,7 +270,14 @@ export class RoomRegistry {
     if (!this.persisted.has(hash) && this.persisted.size >= MAX_PERSISTED_ROOMS) {
       throw new ProtocolLimitError('Server has reached its persisted document limit', 1013);
     }
-    const loading = this.loadRoom(this.dataDirectory, documentId, this.authStore, this, canonicalSnapshot);
+    const loading = this.loadRoom(
+      this.dataDirectory,
+      documentId,
+      this.authStore,
+      this,
+      canonicalSnapshot,
+      skipCanonical,
+    );
     this.rooms.set(documentId, loading);
     try {
       const room = await loading;

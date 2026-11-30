@@ -1,3 +1,4 @@
+import { resetExternalConflicts } from './git-conflict-state.ts';
 import type { ReviewComment, ReviewSuggestion } from './review-card-types.ts';
 import type { ReviewCardMessage } from './review-card-elements.ts';
 import type {
@@ -36,6 +37,12 @@ export function createAppState() {
     color: '#6aa9ff',
     avatarBase64: '',
     ready: false,
+    readyDocumentId: '',
+    documentReadyOnReconnect: false,
+    viewReady: false,
+    reservationsLoaded: false,
+    reviewLoaded: false,
+    reservationTargetsLoaded: false,
     applyingRemote: false,
     suggestions: new Map<string, ReviewSuggestion>(),
     comments: new Map<string, ReviewComment>(),
@@ -64,4 +71,16 @@ export function createAppState() {
     trainingProgress: {} as Record<string, number>,
     trainingProgressConfirmed: false,
   };
+}
+
+export function resetWorkspaceCollaboration(state: ReturnType<typeof createAppState>): void {
+  state.readyDocumentId = '';
+  state.viewReady = false;
+  state.reservationsLoaded = state.reservationTargetsLoaded = state.reviewLoaded = false;
+  state.reservations.clear();
+  state.comments.clear();
+  state.suggestions.clear();
+  state.presences.clear();
+  state.reservationTargets = [];
+  resetExternalConflicts(state);
 }

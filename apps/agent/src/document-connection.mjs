@@ -26,12 +26,20 @@ export function connectDocument(binding, remoteOrigin) {
   const policy = binding.hub.options.connectionPolicy ?? {};
   const url = new URL(binding.hub.options.server);
   url.searchParams.set('document', binding.documentId);
+  if ([...binding.clients].every((client) => client.kind === 'review')) url.searchParams.set('fastOpen', '1');
   appendGitHead(binding, url);
   const token = binding.hub.options.token;
   const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
   binding.serverStateVector = null;
   const socket = new WebSocket(url, {
     maxPayload: MAX_MESSAGE_BYTES,
+    perMessageDeflate: {
+      threshold: 1024,
+      clientNoContextTakeover: true,
+      serverNoContextTakeover: true,
+      concurrencyLimit: 10,
+      zlibDeflateOptions: { memLevel: 4 },
+    },
     headers,
     handshakeTimeout: policy.handshakeMs ?? 8000,
   });

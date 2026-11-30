@@ -23,12 +23,14 @@ export function applyCollaborationMessage(
       state.presences = new Map((message.presences ?? []).map((item) => [item.clientId, item]));
       return true;
     case 'reservationReset':
+      state.reservationsLoaded = true;
       state.reservations.clear();
       return true;
     case 'reservation':
       state.reservations.set(message.id, message);
       return true;
     case 'reservationSnapshot':
+      state.reservationsLoaded = true;
       state.reservationUpdates = message.canUpdate === true;
       state.reservations = new Map((message.reservations ?? []).map((item) => [item.id, item]));
       return true;
@@ -36,12 +38,14 @@ export function applyCollaborationMessage(
       onReservationUpdate(message);
       return true;
     case 'reservationTargetReset':
+      state.reservationTargetsLoaded = true;
       state.reservationTargets = [];
       return true;
     case 'reservationTarget':
       state.reservationTargets.push(message);
       return true;
     case 'reservationTargetSnapshot':
+      state.reservationTargetsLoaded = true;
       state.reservationTargets = message.targets ?? [];
       return true;
     case 'externalConflictReset':
@@ -51,6 +55,7 @@ export function applyCollaborationMessage(
       storeExternalConflict(state, message);
       return true;
     case 'commentReset':
+      state.reviewLoaded = true;
       state.discussionUpdates = message.canUpdate === true;
       state.comments.clear();
       state.commentMessages.clear();

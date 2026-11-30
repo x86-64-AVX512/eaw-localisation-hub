@@ -9,6 +9,7 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { WebSocket } from 'ws';
 import * as Y from 'yjs';
+import { GitBranchCache } from '../apps/server/src/git-branch-cache.mjs';
 
 const projectRoot = path.resolve(import.meta.dirname, '..');
 function git(cwd, ...args) {
@@ -99,6 +100,37 @@ function reservationText(document, reservation) {
   assert.equal(end?.type, text);
   return text.toString().slice(Math.min(start.index, end.index), Math.max(start.index, end.index));
 }
+
+test('canonical snapshots preserve the committed bytes when the cache checkout has changed', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'eaw-canonical-blob-'));
+  t.after(async () => {
+    assert.equal(path.dirname(root), os.tmpdir());
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const relativePath = 'localisation/russian/test.yml';
+  const source = path.join(root, 'source');
+  const origin = path.join(root, 'origin.git');
+  await fs.mkdir(path.join(source, 'localisation', 'russian'), { recursive: true });
+  const text = 'l_russian:\n KEY:0 "Text"  \n\n';
+  await fs.writeFile(path.join(source, relativePath), text);
+  git(source, 'init', '-b', 'general-dev');
+  git(source, 'config', 'user.name', 'Test');
+  git(source, 'config', 'user.email', 'test@example.invalid');
+  git(source, 'config', 'core.autocrlf', 'false');
+  git(source, 'add', '.');
+  git(source, 'commit', '-m', 'canonical');
+  git(root, 'clone', '--bare', source, origin);
+  const repository = pathToFileURL(origin).href;
+  const documentId = 'general-dev:' + relativePath;
+  const cache = new GitBranchCache(root, repository);
+  await cache.snapshot(documentId);
+  await fs.writeFile(path.join(cache.branchDirectory('general-dev'), relativePath), 'damaged checkout');
+
+  const restarted = new GitBranchCache(root, repository);
+  const snapshot = await restarted.snapshot(documentId);
+  assert.equal(snapshot.text, text);
+  assert.equal(snapshot.blob, git(source, 'rev-parse', 'HEAD:' + relativePath));
+});
 
 test('server seeds rooms from Git and blocks only an outdated file blob', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'eaw-canonical-server-'));

@@ -21,6 +21,8 @@ export interface ReviewSuggestion extends ReviewItemBase {
 export type CardItem = (ReviewComment & { kind: 'comment' }) | (ReviewSuggestion & { kind: 'suggestion' });
 
 export interface ReviewCardsState {
+  ready?: boolean;
+  reviewLoaded?: boolean;
   discussionUpdates?: boolean;
   roles?: string[];
   relativePath?: string;

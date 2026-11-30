@@ -135,6 +135,8 @@ test('opening a file never materialises another author shared edits', () => {
     ticketId: '',
     clients: new Set([client]),
     personalText: previousPersonal,
+    synced: true,
+    gitWritable: true,
     personalReady: true,
     text: { toString: () => shared },
     localFileText() {
@@ -183,6 +185,9 @@ test('reopening a selected duplicate file does not invent a disk conflict', () =
   const binding = {
     ticketId: '',
     clients: new Set([client]),
+    synced: true,
+    gitWritable: true,
+    personalReady: true,
     text: { toString: () => shared },
     localFileText: () => personal,
     applyMergedText(text) {

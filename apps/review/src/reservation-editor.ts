@@ -67,7 +67,10 @@ export function createReservationEditor({
       !state.reservationUpdates ||
       !canEditReservations() ||
       !state.reservations.has(state.selectedReservation);
-    edit.title = state.reservationUpdates ? '' : uiText('Этот сервер ещё не поддерживает изменение брони.');
+    edit.title =
+      state.ready === false || state.reservationUpdates
+        ? ''
+        : uiText('Этот сервер ещё не поддерживает изменение брони.');
     if (!original) return;
     renderTargets();
     const current = state.reservations.get(original.id);

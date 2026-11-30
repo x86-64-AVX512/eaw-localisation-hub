@@ -10,6 +10,29 @@ import {
   MAX_MESSAGE_BYTES,
 } from '../../../packages/shared/src/constants.mts';
 
+const MAX_CLOSE_REASON_BYTES = 123;
+
+function truncateCloseReason(value, fallback = 'Server error') {
+  const text = String(value || fallback);
+  if (Buffer.byteLength(text, 'utf8') <= MAX_CLOSE_REASON_BYTES) return text;
+  let result = '';
+  let bytes = 0;
+  for (const character of text) {
+    const size = Buffer.byteLength(character, 'utf8');
+    if (bytes + size > MAX_CLOSE_REASON_BYTES) break;
+    result += character;
+    bytes += size;
+  }
+  return result || fallback;
+}
+
+function safeCloseReason(error) {
+  if (error instanceof ProtocolLimitError || error instanceof AuthError) {
+    return truncateCloseReason(error.message, 'Server error');
+  }
+  return 'Server error';
+}
+
 export function attachServerWebSockets({
   httpServer,
   authStore,
@@ -19,7 +42,17 @@ export function attachServerWebSockets({
   getRoom,
   isShuttingDown,
 }) {
-  const websocketServer = new WebSocketServer({ server: httpServer, maxPayload: MAX_MESSAGE_BYTES });
+  const websocketServer = new WebSocketServer({
+    server: httpServer,
+    maxPayload: MAX_MESSAGE_BYTES,
+    perMessageDeflate: {
+      threshold: 1024,
+      clientNoContextTakeover: true,
+      serverNoContextTakeover: true,
+      concurrencyLimit: 10,
+      zlibDeflateOptions: { memLevel: 4 },
+    },
+  });
   let cliReaders = 0;
 
   async function openReadOnlyDocument(socket, documentId) {
@@ -96,7 +129,7 @@ export function attachServerWebSockets({
       if (active) authStore.requirePermanentPassword(active.user);
       return active;
     } catch (error) {
-      socket.close(1008, error.message);
+      socket.close(1008, truncateCloseReason(error.message, 'Unauthorized'));
       throw error;
     }
   }
@@ -177,9 +210,22 @@ export function attachServerWebSockets({
       }
       socket.localHead = String(url.searchParams.get('head') ?? '').toLowerCase();
       socket.localBlob = String(url.searchParams.get('blob') ?? '').toLowerCase();
-      const canonicalSnapshot = canonicalSource.enabled
-        ? await canonicalSource.snapshot(documentId, { force: true })
-        : null;
+      let room;
+      if (
+        canonicalSource.enabled &&
+        !socket.automation &&
+        url.searchParams.get('fastOpen') === '1' &&
+        !documentId.startsWith('ticket-') &&
+        !canonicalSource.hasFreshBranch(documentId) &&
+        (await hasInitialisedDocument(documentId))
+      ) {
+        room = await getRoom(documentId, null, { skipCanonical: true });
+        socket.gitChecking = Boolean(room.hasStoredState && room.gitBase);
+      }
+      const canonicalSnapshot =
+        canonicalSource.enabled && !socket.gitChecking
+          ? await canonicalSource.snapshot(documentId, { force: true })
+          : null;
       if (canonicalSource.enabled && socket.automationWrites && !(await hasInitialisedDocument(documentId))) {
         rejectUninitialisedDocument(socket);
         return;
@@ -188,9 +234,11 @@ export function attachServerWebSockets({
       authoriseSocket(socket);
       ticketStore.assertDocumentAccess(documentId);
       socket.changedFiles = [];
-      const room = await getRoom(documentId, canonicalSnapshot);
+      room ??= await getRoom(documentId, canonicalSnapshot);
       if (room.destroyed) throw new ProtocolLimitError('The document room has closed', 1013);
-      if (canonicalSnapshot) await room.applyCanonicalSnapshot(canonicalSnapshot);
+      if (canonicalSnapshot) {
+        await room.enqueueMessage(() => room.applyCanonicalSnapshot(canonicalSnapshot));
+      }
       if (socket.readyState !== WebSocket.OPEN) return;
       authoriseSocket(socket);
       socket.room = room;
@@ -210,13 +258,31 @@ export function attachServerWebSockets({
         },
       });
       socket.on('close', () => room.removeClient(socket));
-      if (!socket.automation)
+      if (socket.gitChecking) {
+        const settleGitChecking = () =>
+          room.enqueueMessage(() => {
+            if (!room.destroyed && socket.gitChecking && room.clients.has(socket) && room.gitBase) {
+              room.sendCanonicalStatus(socket, room.gitBase);
+            }
+          });
+        void room
+          .refreshCanonical()
+          .then(async (snapshot) => {
+            await settleGitChecking();
+            await sendStartupChangedFiles(canonicalSource, documentId, socket, room, snapshot);
+          })
+          .catch(async () => {
+            console.warn('[server] background Git check failed');
+            await settleGitChecking().catch(() => {});
+          });
+      } else if (!socket.automation) {
         void sendStartupChangedFiles(canonicalSource, documentId, socket, room, canonicalSnapshot);
+      }
     } catch (error) {
       if (!(error instanceof AuthError)) console.error('[server] connection failed');
       const closeCode =
         error instanceof ProtocolLimitError ? error.closeCode : error instanceof AuthError ? 1008 : 1011;
-      socket.close(closeCode, error.message || 'Server error');
+      socket.close(closeCode, safeCloseReason(error));
     }
   });
 

@@ -493,12 +493,25 @@ export function validateServerMessage(message: Record<string, unknown>): Record<
     serverString(message.subjectAuthorId, 'Projection author id', 256);
     serverString(message.revision ?? '', 'Projection revision', 128);
     serverString(message.baseRevision ?? '', 'Projection base revision', 128);
+    const isBaseSource = (value: unknown) => value === 'shared' || value === 'git';
+    if (message.sameAs !== undefined || message.baseSource !== undefined) {
+      if (
+        !/^[a-f0-9]{64}$/u.test(String(message.baseRevision)) ||
+        !/^[a-f0-9]{64}$/u.test(String(message.revision)) ||
+        message.textBase64 !== undefined ||
+        (message.sameAs !== undefined
+          ? !isBaseSource(message.sameAs) || message.patch !== undefined || message.baseSource !== undefined
+          : !isBaseSource(message.baseSource) || message.patch === undefined)
+      ) {
+        throw new TypeError('Invalid compact projection');
+      }
+    }
     if (message.patch !== undefined) {
       const patch = serverRecord(message.patch, 'Projection patch');
       serverInteger(patch.positionByte, 'Projection patch position', 0x7fffffff);
       serverInteger(patch.deleteBytes, 'Projection patch deletion', 0x7fffffff);
       serverString(patch.insertBase64 ?? '', 'Projection patch insertion', 12 * 1024 * 1024);
-    } else serverString(message.textBase64, 'Projection text', 12 * 1024 * 1024);
+    } else if (message.sameAs === undefined) serverString(message.textBase64, 'Projection text', 12 * 1024 * 1024);
     for (const value of serverArray(message.gitConflicts ?? [], 'Personal Git conflicts', 1000)) {
       const conflict = serverRecord(value, 'Personal Git conflict');
       serverString(conflict.id, 'Personal Git conflict id', 256);

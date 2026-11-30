@@ -106,8 +106,8 @@ const canonicalSource = new GitBranchCache(options.data, canonicalRepository, {
 const roomRegistry = new RoomRegistry(
   options.data,
   authStore,
-  (dataDirectory, documentId, store, registry, snapshot) =>
-    DocumentRoom.load(dataDirectory, documentId, store, registry, canonicalSource, snapshot),
+  (dataDirectory, documentId, store, registry, snapshot, skipCanonical) =>
+    DocumentRoom.load(dataDirectory, documentId, store, registry, canonicalSource, snapshot, false, skipCanonical),
   atomicWrite,
   canonicalSource,
 );
@@ -128,8 +128,8 @@ roomRegistry.branchMergeService = new BranchMergeService(canonicalSource, roomRe
 const deletedBranchArchive = new DeletedBranchArchive(canonicalSource, roomRegistry, ticketStore);
 watchTicketCatalog(ticketStore, rooms);
 
-async function getRoom(documentId, canonicalSnapshot = null) {
-  return roomRegistry.get(documentId, canonicalSnapshot);
+async function getRoom(documentId, canonicalSnapshot = null, options) {
+  return roomRegistry.get(documentId, canonicalSnapshot, options);
 }
 
 async function broadcastDirectories() {

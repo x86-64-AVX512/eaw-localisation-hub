@@ -29,6 +29,7 @@ type AgentMessageBody =
       serverVersion?: string;
       trainingProgress?: Record<string, number>;
       trainingProgressConfirmed?: boolean;
+      documentReadyOnReconnect?: boolean;
     }
   | {
       type: 'documentStatus';
@@ -38,7 +39,7 @@ type AgentMessageBody =
       changedFiles?: string[];
       message?: string;
     }
-  | { type: 'documentReady' }
+  | { type: 'documentReady'; documentId?: string; workspace?: string }
   | ({ type: 'documentSync' } & ReviewDocumentUpdate)
   | { type: 'replace'; positionByte: number; deleteBytes: number; insertBase64: string }
   | ({ type: 'documentVariants' } & DocumentVariantsPayload)
@@ -165,9 +166,11 @@ const optionalFields: Partial<Readonly<Record<AgentMessage['type'], Shape>>> = {
     version: 'string',
     serverVersion: 'string',
     trainingProgressConfirmed: 'boolean',
+    documentReadyOnReconnect: 'boolean',
     roles: 'array',
   },
   documentStatus: { reason: 'string', branch: 'string', changedFiles: 'array', message: 'string' },
+  documentReady: { documentId: 'string', workspace: 'string' },
   documentVariants: {
     sharedBase64: 'string',
     mineBase64: 'string',

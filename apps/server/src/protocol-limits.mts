@@ -28,7 +28,9 @@ interface BackpressureSocket {
   readyState: number;
   bufferedAmount: number;
   close(code: number, reason: string): void;
-  send(value: string | Uint8Array, options?: unknown): void;
+  send(value: string | Uint8Array, options?: unknown, callback?: (error?: Error) => void): void;
+  once?(event: 'close', handler: () => void): void;
+  off?(event: 'close', handler: () => void): void;
 }
 
 export class ProtocolLimitError extends Error {
@@ -95,6 +97,64 @@ export function validDocumentId(documentId: string): boolean {
   return !relativePath.split('/').some((part) => !part || part === '.' || part === '..');
 }
 
+type OutboundFrame = { value: string | Uint8Array; options?: unknown; bytes: number };
+const deferredStartup = new WeakMap<BackpressureSocket, { frames: OutboundFrame[]; bytes: number }>();
+const MAX_DEFERRED_STARTUP_BYTES = 48 * 1024 * 1024;
+// Queue large startup pairs well below MAX_SOCKET_BUFFERED_BYTES so concurrent
+// room broadcasts arriving while deflate runs do not overflow bufferedAmount.
+const STARTUP_QUEUE_THRESHOLD_BYTES = 1024 * 1024;
+let deferredStartupBytes = 0;
+
+// ws counts the entire uncompressed frame while deflate is running. If two
+// valid startup frames are large, send them in order and hold subsequent room
+// updates until the second frame is sent.
+export function sendDocumentSnapshot(socket: BackpressureSocket, update: Uint8Array, snapshot: string): boolean {
+  const bytes = byteLength(snapshot);
+  if (bytes > MAX_MESSAGE_BYTES || socket.readyState !== SOCKET_OPEN) {
+    if (socket.readyState === SOCKET_OPEN) socket.close(1013, 'Client is too slow');
+    return false;
+  }
+  if (socket.bufferedAmount + update.byteLength + bytes <= STARTUP_QUEUE_THRESHOLD_BYTES) {
+    return sendWithBackpressure(socket, update, { binary: true }) && sendWithBackpressure(socket, snapshot);
+  }
+  if (
+    update.byteLength > MAX_MESSAGE_BYTES ||
+    socket.bufferedAmount + update.byteLength > MAX_SOCKET_BUFFERED_BYTES ||
+    deferredStartupBytes + bytes > MAX_DEFERRED_STARTUP_BYTES
+  ) {
+    socket.close(1013, 'Client is too slow');
+    return false;
+  }
+  const queue = { frames: [{ value: snapshot, bytes }] as OutboundFrame[], bytes };
+  deferredStartup.set(socket, queue);
+  deferredStartupBytes += bytes;
+  const clear = () => {
+    deferredStartupBytes -= queue.bytes;
+    queue.bytes = 0;
+    queue.frames.length = 0;
+    deferredStartup.delete(socket);
+    socket.off?.('close', clear);
+  };
+  function advance(error?: Error) {
+    if (deferredStartup.get(socket) !== queue) return;
+    if (error || socket.readyState !== SOCKET_OPEN) {
+      clear();
+      return;
+    }
+    const frame = queue.frames.shift();
+    if (!frame) {
+      clear();
+      return;
+    }
+    queue.bytes -= frame.bytes;
+    deferredStartupBytes -= frame.bytes;
+    socket.send(frame.value, frame.options, advance);
+  }
+  socket.once?.('close', clear);
+  socket.send(update, { binary: true }, advance);
+  return true;
+}
+
 export function sendWithBackpressure(
   socket: BackpressureSocket,
   value: string | Uint8Array,
@@ -102,11 +162,24 @@ export function sendWithBackpressure(
 ): boolean {
   if (socket.readyState !== SOCKET_OPEN) return false;
   const outgoingBytes = byteLength(value);
-  if (outgoingBytes > MAX_MESSAGE_BYTES || socket.bufferedAmount + outgoingBytes > MAX_SOCKET_BUFFERED_BYTES) {
+  const deferred = deferredStartup.get(socket);
+  // Include overhead so a series of tiny frames still consumes queue budget.
+  const queuedBytes = outgoingBytes + 1024;
+  if (
+    outgoingBytes > MAX_MESSAGE_BYTES ||
+    (deferred
+      ? deferred.bytes + queuedBytes > MAX_SOCKET_BUFFERED_BYTES ||
+        deferredStartupBytes + queuedBytes > MAX_DEFERRED_STARTUP_BYTES
+      : socket.bufferedAmount + outgoingBytes > MAX_SOCKET_BUFFERED_BYTES)
+  ) {
     socket.close(1013, 'Client is too slow');
     return false;
   }
-  socket.send(value, options);
+  if (deferred) {
+    deferred.frames.push({ value, options, bytes: queuedBytes });
+    deferred.bytes += queuedBytes;
+    deferredStartupBytes += queuedBytes;
+  } else socket.send(value, options);
   return true;
 }
 

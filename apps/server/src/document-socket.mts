@@ -16,6 +16,7 @@ interface DocumentSocket {
   queuedInboundBytes?: number;
   automation?: boolean;
   automationWrites?: boolean;
+  gitChecking?: boolean;
   on(event: 'message', listener: (data: Buffer, isBinary: boolean) => void): void;
   send(value: string | Uint8Array, options?: unknown): void;
   close(code: number, reason: string): void;
@@ -58,7 +59,11 @@ export function attachDocumentSocket({
   authoriseSession,
   noteParticipant,
 }: DocumentSocketOptions): void {
-  const writableError = (isBinary: boolean, control: Record<string, unknown> | null): string => {
+  const writableError = (
+    isBinary: boolean,
+    control: Record<string, unknown> | null,
+    gitChecking = socket.gitChecking,
+  ): string => {
     const controlType = typeof control?.type === 'string' ? control.type : '';
     if (
       socket.automation &&
@@ -82,6 +87,12 @@ export function attachDocumentSocket({
         !['presence', 'history-get', 'personal-projection-get', 'disk-merge-check', 'sync-flush'].includes(controlType))
     ) {
       return 'Ticket is read-only';
+    }
+    if (
+      gitChecking &&
+      (isBinary || !['presence', 'history-get', 'personal-projection-get', 'sync-flush'].includes(controlType))
+    ) {
+      return 'The server is checking the canonical Git version';
     }
     if (
       !room.clientWritable(socket) &&
@@ -152,6 +163,7 @@ export function attachDocumentSocket({
   };
   socket.on('message', (data, isBinary) => {
     if (isShuttingDown()) return;
+    const arrivedDuringGitCheck = socket.gitChecking;
     // Charge a fixed overhead per frame: empty frames still cost a queued task each.
     const queuedBytes = byteLength(data) + 1024;
     if (
@@ -171,7 +183,7 @@ export function attachDocumentSocket({
           const parsed: unknown = isBinary ? null : JSON.parse(data.toString('utf8'));
           if (!isBinary && !isRecord(parsed)) throw new Error('Invalid document control message');
           control = isBinary ? null : (parsed as Record<string, unknown>);
-          const blocked = writableError(isBinary, control);
+          const blocked = writableError(isBinary, control, arrivedDuringGitCheck || socket.gitChecking);
           if (blocked) {
             respondError(control, blocked);
             return;

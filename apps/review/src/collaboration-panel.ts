@@ -14,7 +14,7 @@ export function createCollaborationPanel({
   jumpToBytes,
   showToast,
   openConflictDiff,
-  canEditReservations,
+  canEditReservations = () => true,
   anchor,
 }: CollaborationPanelOptions) {
   const reservationEditor = createReservationEditor({
@@ -40,6 +40,7 @@ export function createCollaborationPanel({
     jumpToBytes,
     showToast,
     deleteReservation,
+    canEditReservations,
     onSelect: reservationEditor.refresh,
   });
   const keepCollaborative = requiredElement<HTMLButtonElement>('#conflict-collaborative');
@@ -106,6 +107,14 @@ export function createCollaborationPanel({
   function renderTargets() {
     const previous = reservationTarget.value;
     reservationTarget.replaceChildren();
+    if (state.reservationTargetsLoaded === false) {
+      const placeholder = document.createElement('option');
+      placeholder.textContent = uiText('Загрузка участников…');
+      placeholder.disabled = true;
+      placeholder.selected = true;
+      reservationTarget.append(placeholder);
+      return;
+    }
     state.reservationTargets.forEach((target, index) => {
       const option = document.createElement('option');
       option.value = String(index);
@@ -151,6 +160,7 @@ export function createCollaborationPanel({
   }
 
   requiredElement<HTMLButtonElement>('#reservation-create').addEventListener('click', () => {
+    if (!canEditReservations()) return;
     const range = selectionBytes();
     if (range.start === range.end) return showToast(uiText('Сначала выделите один или несколько ключей.'), true);
     const target = state.reservationTargets[Number(reservationTarget.value)];
@@ -167,6 +177,7 @@ export function createCollaborationPanel({
     });
   });
   requiredElement<HTMLButtonElement>('#reservation-delete-at').addEventListener('click', () => {
+    if (!canEditReservations()) return;
     const selection = editor.getSelection();
     const model = editor.getModel();
     if (!selection || !model) return;
@@ -174,7 +185,7 @@ export function createCollaborationPanel({
     send({ type: 'reservationDeleteAt', path: state.path, positionByte: utf16ToByte(editor.getValue(), offset) });
   });
   deleteReservation.addEventListener('click', () => {
-    if (state.selectedReservation && renderReservations.selectedVisible()) {
+    if (canEditReservations() && state.selectedReservation && renderReservations.selectedVisible()) {
       send({ type: 'reservationDelete', path: state.path, id: state.selectedReservation });
     }
   });

@@ -15,6 +15,7 @@ export function applyAgentIdentity(
     recoveryStatus: message.recoveryStatus ?? '',
     temporaryPassword: message.temporaryPassword === true,
     workspace: message.workspace || state.workspace,
+    documentReadyOnReconnect: message.documentReadyOnReconnect === true,
     draftScope: message.draftScope ?? state.draftScope,
     version: message.version || state.version,
     serverVersion: message.serverVersion || state.serverVersion,

@@ -267,6 +267,7 @@ class ReviewClient {
       this.closed ||
       this.documents.get(path.resolve(absolutePath)) !== state ||
       !state.initialised ||
+      !state.initialReconciled ||
       state.binding.gitWritable === false ||
       state.pendingExternal ||
       state.binding.ticketId ||
@@ -291,6 +292,8 @@ class ReviewClient {
         isCurrent: async () => {
           const stillCurrent = () =>
             !this.closed &&
+            this.documents.get(path.resolve(absolutePath)) === state &&
+            state.initialReconciled &&
             state.binding.synced &&
             state.binding.gitWritable !== false &&
             canEditDocument(this.hub.identity, state.binding.relativePath) &&

@@ -10,11 +10,37 @@ interface DocumentStatusMessage {
 }
 
 interface DocumentStatusState {
+  path?: string;
   workspace: string;
   ready: boolean;
-  ticket?: { status?: string } | null;
+  readyDocumentId?: string;
+  documentReadyOnReconnect?: boolean;
+  documentView?: string;
+  ticket?: { id?: string; status?: string } | null;
   roles?: string[];
   relativePath?: string;
+}
+
+export function currentDocumentId(state: Pick<DocumentStatusState, 'workspace' | 'relativePath' | 'ticket'>): string {
+  if (!state.relativePath) return '';
+  if (state.ticket?.id) return `ticket-${state.ticket.id}:${state.relativePath}`;
+  return state.workspace ? `${state.workspace}:${state.relativePath}` : '';
+}
+
+export function acceptDocumentReady(
+  message: { documentId?: string; workspace?: string },
+  state: DocumentStatusState,
+): boolean {
+  const expectedId = currentDocumentId(state);
+  if (
+    (message.workspace && state.workspace && message.workspace !== state.workspace) ||
+    (message.documentId && expectedId && message.documentId !== expectedId)
+  ) {
+    return false;
+  }
+  state.ready = true;
+  state.readyDocumentId = message.documentId || expectedId || state.path || '';
+  return true;
 }
 
 export function applyDocumentStatus(
@@ -23,6 +49,18 @@ export function applyDocumentStatus(
   editor: { updateOptions: (options: { readOnly: boolean }) => void },
   setStatus: (status: string) => void,
 ): void {
+  const writable = ['online', 'git-branch-outdated'].includes(message.status);
+  const expectedId = currentDocumentId(state);
+  const branchMatches = !message.branch || Boolean(state.ticket?.id) || message.branch === state.workspace;
+  if (!writable) state.ready = false;
+  else if (
+    !state.documentReadyOnReconnect &&
+    state.readyDocumentId &&
+    branchMatches &&
+    (!expectedId || state.readyDocumentId === expectedId)
+  ) {
+    state.ready = true;
+  }
   const branchNotice = document.querySelector<HTMLElement>('#git-branch-notice');
   const filesNotice = document.querySelector<HTMLElement>('#git-files-notice');
   const fileBlock = document.querySelector<HTMLElement>('#git-file-block');
@@ -85,26 +123,34 @@ export function applyDocumentStatus(
                 )
               : '';
   if (blocked && reason) fileBlock.textContent += ` ${reason}`;
-  if (blocked) editor.updateOptions({ readOnly: true });
-  else if (['online', 'git-branch-outdated'].includes(message.status) && state.ready) {
+  if (!state.ready) editor.updateOptions({ readOnly: true });
+  else if (writable) {
     editor.updateOptions({
       readOnly:
-        ['applied', 'closed'].includes(state.ticket?.status ?? '') || !canEditDocument(state, state.relativePath ?? ''),
+        (state.documentView ?? 'shared') !== 'shared' ||
+        ['applied', 'closed'].includes(state.ticket?.status ?? '') ||
+        !canEditDocument(state, state.relativePath ?? ''),
     });
   }
   setStatus(
-    message.status === 'online'
-      ? uiText('Совместный документ подключён')
-      : message.status === 'git-branch-outdated'
-        ? uiText('Доступен новый Git-коммит; текущий файл можно редактировать')
-        : blocked
-          ? uiText('Git-версия этого файла не актуальна; обновите её в GitHub Desktop')
-          : message.status === 'file-unavailable'
-            ? message.message || uiText('Файл отсутствует в текущей ветке')
-            : message.status === 'offline'
-              ? uiText('Сервер недоступен – Agent продолжит переподключение')
-              : message.status === 'unauthorized'
-                ? uiText('Сервер отклонил авторизацию')
-                : uiText('Синхронизация…'),
+    message.status === 'git-checking'
+      ? uiText('Проверка Git…')
+      : message.status === 'online'
+        ? state.ready
+          ? uiText('Совместный документ подключён')
+          : uiText('Сверка локального файла…')
+        : message.status === 'git-branch-outdated'
+          ? state.ready
+            ? uiText('Доступен новый Git-коммит; текущий файл можно редактировать')
+            : uiText('Сверка локального файла…')
+          : blocked
+            ? uiText('Git-версия этого файла не актуальна; обновите её в GitHub Desktop')
+            : message.status === 'file-unavailable'
+              ? message.message || uiText('Файл отсутствует в текущей ветке')
+              : message.status === 'offline'
+                ? uiText('Сервер недоступен – Agent продолжит переподключение')
+                : message.status === 'unauthorized'
+                  ? uiText('Сервер отклонил авторизацию')
+                  : uiText('Синхронизация…'),
   );
 }

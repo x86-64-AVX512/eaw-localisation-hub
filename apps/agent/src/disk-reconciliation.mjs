@@ -221,7 +221,7 @@ export async function checkDiskChange(binding, client, absolutePath, state) {
   if (binding.paused || state.binding !== binding || !client.documents.has(absolutePath)) return;
   // An offline observation is not a processed change. Keep the last confirmed
   // signature so the first check after reconnect still sees it.
-  if (!binding.synced || !binding.gitWritable) return;
+  if (!binding.synced || !binding.gitWritable || (state.initialReconciled === false && !state.pendingExternal)) return;
   const writeEpoch = binding.materialisationEpoch ?? 0;
   if (binding.materialisationActive) {
     binding.scheduleDiskCheck(client, absolutePath, state, 300);
@@ -279,12 +279,25 @@ export async function checkDiskChange(binding, client, absolutePath, state) {
     state.diskBase = personal;
     binding.persistBaseSnapshot(state, personal);
     if (state.pendingExternal) {
-      state.pendingExternal = null;
+      let clearedInitial = false;
+      for (const attached of binding.clients) {
+        const attachedState = attached.documents.get(absolutePath);
+        if (!attachedState || attachedState.binding !== binding) continue;
+        if (attachedState.pendingExternal?.retryTimer) clearTimeout(attachedState.pendingExternal.retryTimer);
+        attachedState.pendingExternal = null;
+        if (attachedState.initialReconciled === false) {
+          attachedState.initialReconciled = true;
+          clearedInitial = true;
+        }
+        attachedState.diskBase = personal;
+        binding.persistBaseSnapshot(attachedState, personal);
+      }
       broadcastConflictReset(binding, absolutePath);
+      if (clearedInitial) binding.initialiseAttachedClients?.();
     }
     return;
   }
-  if (externalText === state.diskBase) return;
+  if (state.pendingExternal ? externalText === state.pendingExternal.external : externalText === state.diskBase) return;
 
   let gitText = null;
   try {
@@ -292,10 +305,16 @@ export async function checkDiskChange(binding, client, absolutePath, state) {
   } catch {}
   const personalBeforeConflict = personal ?? binding.personalText;
   if (gitText !== null && externalText === gitText && personalBeforeConflict !== gitText) {
+    let clearedInitial = false;
     for (const attached of binding.clients) {
       const attachedState = attached.documents.get(absolutePath);
       if (!attachedState || attachedState.binding !== binding) continue;
+      if (attachedState.pendingExternal?.retryTimer) clearTimeout(attachedState.pendingExternal.retryTimer);
       attachedState.pendingExternal = null;
+      if (attachedState.initialReconciled === false) {
+        attachedState.initialReconciled = true;
+        clearedInitial = true;
+      }
       attachedState.diskBase = gitText;
       attachedState.materialisationExpected = null;
       attachedState.materialisationDeadline = 0;
@@ -304,6 +323,7 @@ export async function checkDiskChange(binding, client, absolutePath, state) {
       attached.send({ type: 'externalConflictReset', path: absolutePath, source: 'disk' });
     }
     binding.replacePersonalDocument(gitText);
+    if (clearedInitial) binding.initialiseAttachedClients?.();
     client.send({
       type: 'notice',
       path: absolutePath,
@@ -316,12 +336,15 @@ export async function checkDiskChange(binding, client, absolutePath, state) {
     return;
   }
 
+  const previousPending = state.pendingExternal;
+  if (previousPending?.retryTimer) clearTimeout(previousPending.retryTimer);
   const pending = {
-    base: state.diskBase,
+    base: previousPending?.initialUnknown ? previousPending.base : state.diskBase,
     external: externalText,
     resolutions: new Map(),
     conflicts: null,
     checking: false,
+    ...(previousPending?.initialUnknown ? { initialUnknown: true } : {}),
   };
   state.pendingExternal = pending;
   await confirmDiskMerge(
@@ -376,15 +399,22 @@ export function reconcileInitialDisk(binding, client, absolutePath, state) {
     state.initialReconciled = true;
     return;
   }
-  if (state.initialReconciled) return;
+  if (
+    !binding.synced ||
+    !binding.gitWritable ||
+    !binding.personalReady ||
+    state.initialReconciled ||
+    state.pendingExternal
+  )
+    return;
   const canonical = binding.text.toString();
   const personal = binding.localFileText();
   if (personal === null) return;
-  state.initialReconciled = true;
-  const localText = normaliseLineEndings(state.mirror);
+  const localText = state.initialDiskText ?? normaliseLineEndings(state.mirror);
 
   if (!state.hasPersistedBase) {
     if (localText === personal) {
+      state.initialReconciled = true;
       state.diskBase = personal;
       binding.persistBaseSnapshot(state, personal);
       return;
@@ -411,6 +441,7 @@ export function reconcileInitialDisk(binding, client, absolutePath, state) {
   }
 
   if (localText === personal) {
+    state.initialReconciled = true;
     state.diskBase = personal;
     binding.applyMergedText(canonical);
     binding.persistBaseSnapshot(state, personal);
@@ -481,6 +512,7 @@ export function finishExternalMerge(binding, client, absolutePath, state, shared
     const attachedState = attached.documents.get(absolutePath);
     if (!attachedState || attachedState.binding !== binding) continue;
     attachedState.pendingExternal = null;
+    attachedState.initialReconciled = true;
     attachedState.diskBase = checkedDisk;
     attachedState.materialisationExpected = normaliseLineEndings(personalText);
     attachedState.materialisationDeadline = Date.now() + 5000;
@@ -491,6 +523,7 @@ export function finishExternalMerge(binding, client, absolutePath, state, shared
   binding.personalReady = true;
   binding.applyMergedText(sharedText);
   binding.replacePersonalDocument?.(personalText);
+  binding.initialiseAttachedClients?.();
   client.send({ type: 'saveRequested', path: absolutePath });
   client.send({ type: 'notice', message: notice });
 }

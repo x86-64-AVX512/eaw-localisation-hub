@@ -156,6 +156,7 @@ test('Agent broadcasts CRDT deltas to other ready Review peers, without echoing 
 test('a Review content update resumes Git plus my changes materialisation', () => {
   const calls = [];
   const binding = {
+    synced: true,
     gitWritable: true,
     personalMaterialisationMode: 'git',
     setPersonalMaterialisation(mode, target) {
@@ -170,7 +171,7 @@ test('a Review content update resumes Git plus my changes materialisation', () =
   const client = {
     authenticated: true,
     kind: 'review',
-    documents: new Map([[resolvedPath, { binding }]]),
+    documents: new Map([[resolvedPath, { binding, readySent: true }]]),
     send() {},
   };
   const hub = Object.create(AgentHub.prototype);

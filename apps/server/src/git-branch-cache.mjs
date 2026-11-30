@@ -3,9 +3,13 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { TRACKED_PATH_PATTERN } from '../../../packages/shared/src/constants.mts';
+import { MAX_ROOM_STATE_BYTES, TRACKED_PATH_PATTERN } from '../../../packages/shared/src/constants.mts';
+import { ProtocolLimitError } from './protocol-limits.mts';
 
 const runFile = promisify(execFile);
+const FETCH_TIMEOUT = 20_000;
+const REMOTE_PROBE_TIMEOUT = 10_000;
+const CLONE_TIMEOUT = 60_000;
 const SPARSE_PATHS = ['localisation/russian', 'localisation/english', 'localisation/replace'];
 
 function repositoryUrl(value) {
@@ -67,19 +71,31 @@ export class GitBranchCache {
     return result;
   }
 
-  async git(cwd, args, { timeout = 0 } = {}) {
+  async git(cwd, args, { timeout = FETCH_TIMEOUT, raw = false } = {}) {
     const result = await runFile('git', args, {
       cwd,
       encoding: 'utf8',
-      maxBuffer: 8 * 1024 * 1024,
+      maxBuffer: raw ? MAX_ROOM_STATE_BYTES : 8 * 1024 * 1024,
       windowsHide: true,
       timeout,
     });
-    return result.stdout.trim();
+    return raw ? result.stdout : result.stdout.trim();
+  }
+
+  hasFreshBranch(documentId) {
+    const parts = documentParts(documentId);
+    if (!parts) return false;
+    const known = this.branches.get(parts.branch);
+    return Boolean(
+      known &&
+      !this.operations.has(parts.branch) &&
+      Date.now() - known.checkedAt < Math.min(5000, this.refreshMilliseconds),
+    );
   }
 
   async refreshBranch(branch, { force = false } = {}) {
     if (!this.enabled) return null;
+    if (this.operations.has(branch)) return this.operations.get(branch);
     const known = this.branches.get(branch);
     const age = known ? Date.now() - known.checkedAt : Infinity;
     if (
@@ -87,7 +103,6 @@ export class GitBranchCache {
       (force && known && age < Math.min(5_000, this.refreshMilliseconds))
     )
       return known;
-    if (this.operations.has(branch)) return this.operations.get(branch);
     const operation = this.refreshBranchExclusive(branch)
       .catch(async (error) => {
         const target = this.branchDirectory(branch);
@@ -95,7 +110,9 @@ export class GitBranchCache {
           const commit = await this.git(target, ['rev-parse', 'HEAD']);
           let deleted = false;
           try {
-            await this.git(target, ['ls-remote', '--exit-code', 'origin', `refs/heads/${branch}`]);
+            await this.git(target, ['ls-remote', '--exit-code', 'origin', `refs/heads/${branch}`], {
+              timeout: REMOTE_PROBE_TIMEOUT,
+            });
           } catch (probeError) {
             deleted = probeError.code === 2;
           }
@@ -247,13 +264,14 @@ export class GitBranchCache {
     const sourceUrl = this.sourceUrl(branch);
     const gitDirectory = path.join(target, '.git');
     let changedFiles = this.branches.get(branch)?.changedFiles ?? [];
+    let commit;
     try {
       await fs.access(gitDirectory);
       if ((await this.git(target, ['remote', 'get-url', 'origin'])) !== sourceUrl) {
         await this.git(target, ['remote', 'set-url', 'origin', sourceUrl]);
       }
       const previousCommit = await this.git(target, ['rev-parse', 'HEAD']);
-      await this.git(target, ['fetch', '--depth=1', 'origin', branch]);
+      await this.git(target, ['fetch', '--depth=1', 'origin', branch], { timeout: FETCH_TIMEOUT });
       const nextCommit = await this.git(target, ['rev-parse', 'FETCH_HEAD']);
       if (previousCommit !== nextCommit) {
         const changed = await this.git(target, [
@@ -269,28 +287,35 @@ export class GitBranchCache {
           .map((value) => value.trim().replaceAll('\\', '/'))
           .filter((value) => TRACKED_PATH_PATTERN.test(value));
       }
-      // target is a validated child of the dedicated server-owned cache.
-      await this.git(target, ['reset', '--hard', 'FETCH_HEAD']);
-      await this.git(target, ['sparse-checkout', 'set', ...SPARSE_PATHS]);
+      if (previousCommit !== nextCommit) {
+        await this.git(target, ['reset', '--hard', 'FETCH_HEAD']);
+        await this.git(target, ['sparse-checkout', 'set', ...SPARSE_PATHS]);
+      }
+      commit = nextCommit;
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
       const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
       await fs.rm(target, { recursive: true, force: true });
       await fs.rm(temporary, { recursive: true, force: true });
       try {
-        await this.git(this.root, [
-          'clone',
-          '--depth=1',
-          '--filter=blob:none',
-          '--sparse',
-          '--single-branch',
-          '--branch',
-          branch,
-          sourceUrl,
-          temporary,
-        ]);
+        await this.git(
+          this.root,
+          [
+            'clone',
+            '--depth=1',
+            '--filter=blob:none',
+            '--sparse',
+            '--single-branch',
+            '--branch',
+            branch,
+            sourceUrl,
+            temporary,
+          ],
+          { timeout: CLONE_TIMEOUT },
+        );
         await this.git(temporary, ['sparse-checkout', 'set', ...SPARSE_PATHS]);
         await fs.rename(temporary, target);
+        commit = await this.git(target, ['rev-parse', 'HEAD']);
       } catch (cloneError) {
         await fs.rm(temporary, { recursive: true, force: true });
         throw cloneError;
@@ -298,7 +323,7 @@ export class GitBranchCache {
     }
     const value = {
       branch,
-      commit: await this.git(target, ['rev-parse', 'HEAD']),
+      commit,
       checkedAt: Date.now(),
       directory: target,
       changedFiles,
@@ -307,28 +332,38 @@ export class GitBranchCache {
     return value;
   }
 
-  async snapshot(documentId, options = {}) {
+  async snapshot(documentId, options = {}, attempt = 0) {
     const parts = documentParts(documentId);
     if (!this.enabled || !parts) return null;
     const branch = await this.refreshBranch(parts.branch, options);
-    const target = path.resolve(branch.directory, ...parts.relativePath.split('/'));
-    const relative = path.relative(branch.directory, target);
-    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
-      throw new Error('Canonical file escaped the Git cache');
-    }
+    // Read the immutable blob, then ensure the branch did not advance during the read.
+    const readWasSuperseded = () => this.branches.get(parts.branch) !== branch || this.operations.has(parts.branch);
+    const retryIfSuperseded = () => {
+      if (!readWasSuperseded()) return null;
+      if (attempt >= 3) throw new Error('Canonical Git snapshot was superseded by concurrent updates');
+      return this.snapshot(documentId, options, attempt + 1);
+    };
     let text;
+    let blob;
     try {
-      text = await fs.readFile(target, 'utf8');
+      blob = await this.git(branch.directory, ['rev-parse', `${branch.commit}:${parts.relativePath}`]);
+      text = await this.git(branch.directory, ['cat-file', 'blob', blob], { raw: true });
     } catch (error) {
-      if (error.code === 'ENOENT') throw new Error(`Canonical file does not exist in branch ${parts.branch}`);
+      const retry = retryIfSuperseded();
+      if (retry) return retry;
+      if (!blob && (error.code === 128 || error.code === 'ENOENT')) {
+        throw new ProtocolLimitError('Canonical file does not exist in branch', 1011);
+      }
       throw error;
     }
+    const retry = retryIfSuperseded();
+    if (retry) return retry;
     return {
       branch: parts.branch,
       commit: branch.commit,
       stale: branch.stale === true,
       deleted: branch.deleted === true,
-      blob: await this.git(branch.directory, ['rev-parse', `HEAD:${parts.relativePath}`]),
+      blob,
       checkedAt: branch.checkedAt,
       changedFiles: branch.changedFiles ?? [],
       text: text.replace(/^\uFEFF/u, ''),
@@ -345,7 +380,7 @@ export class GitBranchCache {
     try {
       await this.git(branch.directory, ['cat-file', '-e', `${localHead}^{commit}`]);
     } catch {
-      await this.git(branch.directory, ['fetch', '--deepen=256', 'origin', parts.branch]);
+      await this.git(branch.directory, ['fetch', '--deepen=256', 'origin', parts.branch], { timeout: FETCH_TIMEOUT });
     }
     const changed = await this.git(branch.directory, [
       'diff',

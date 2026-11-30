@@ -24,10 +24,17 @@ function variantsPayload(binding) {
   const shared = binding.text.toString();
   const local = localFileText(binding) ?? binding.personalText;
   const selection = localisationSelectionChanges(git, shared, local);
-  binding.personalSelectionRevision = crypto.randomUUID();
-  binding.personalSelectionGit = git;
-  binding.personalSelectionShared = shared;
-  binding.personalSelectionLocal = local;
+  const sameSelectionInputs =
+    Boolean(binding.personalSelectionRevision) &&
+    binding.personalSelectionGit === git &&
+    binding.personalSelectionShared === shared &&
+    binding.personalSelectionLocal === local;
+  if (!sameSelectionInputs) {
+    binding.personalSelectionRevision = crypto.randomUUID();
+    binding.personalSelectionGit = git;
+    binding.personalSelectionShared = shared;
+    binding.personalSelectionLocal = local;
+  }
   return {
     shared,
     mine: binding.personalText,
@@ -92,7 +99,7 @@ export function emitDocumentVariants(binding, onlyClient = null) {
   for (const client of binding.clients) {
     if (onlyClient && client !== onlyClient) continue;
     for (const [absolutePath, state] of client.documents) {
-      if (state.binding !== binding || !state.initialised || client.kind !== 'review') continue;
+      if (state.binding !== binding || (!state.viewReady && !state.initialised) || client.kind !== 'review') continue;
       sendVariants(client, state, absolutePath, payload);
     }
   }
@@ -105,6 +112,7 @@ export function resetPersonalRequest(binding) {
   clearTimeout(binding.personalRequestTimer);
   binding.personalRequestTimer = null;
   binding.personalRequestId = '';
+  binding.personalRequestBases = null;
   binding.personalRefreshPending = false;
   binding.personalReady = Boolean(binding.ticketId);
   binding.variantRequests.clear();
@@ -145,12 +153,13 @@ export function seedAttachedDocument(binding) {
   return false;
 }
 
-export function requestPersonalDocument(binding) {
+export function requestPersonalDocument(binding, useCachedBases = true) {
   if (
     binding.ticketId ||
     binding.closing ||
     binding.paused ||
     !binding.synced ||
+    binding.gitState?.status === 'checking' ||
     binding.socket?.readyState !== WebSocket.OPEN
   )
     return;
@@ -158,6 +167,21 @@ export function requestPersonalDocument(binding) {
     binding.personalRefreshPending = true;
     return;
   }
+  const baseRevision = useCachedBases && binding.personalReady ? binding.personalRevision : '';
+  const bases = {};
+  if (useCachedBases && !baseRevision) {
+    const shared = binding.text.toString();
+    bases.shared = { text: shared, revision: projectionRevision(shared) };
+    if (binding.gitWritable) {
+      try {
+        const git = binding.hub.readGitHeadText(binding.relativePath);
+        bases.git = { text: git, revision: projectionRevision(git) };
+      } catch {
+        // A shared base can still avoid sending the full projection.
+      }
+    }
+  }
+  binding.personalRequestBases = bases;
   binding.personalRequestId = crypto.randomUUID();
   binding.personalRequestTimer = setTimeout(() => {
     resetPersonalRequest(binding);
@@ -168,10 +192,25 @@ export function requestPersonalDocument(binding) {
     JSON.stringify({
       type: 'personal-projection-get',
       requestId: binding.personalRequestId,
-      baseRevision: binding.personalRevision ?? '',
+      baseRevision: baseRevision ?? '',
+      sharedRevision: bases.shared?.revision,
+      gitBaseRevision: bases.git?.revision,
       author: binding.hub.options.user,
       color: binding.hub.options.color,
     }),
+  );
+}
+
+function projectionRevision(text) {
+  return crypto.createHash('sha256').update(text).digest('hex');
+}
+
+function applyProjectionPatch(base, patch) {
+  return applyUtf8ByteEdit(
+    base,
+    Number(patch.positionByte),
+    Number(patch.deleteBytes),
+    Buffer.from(patch.insertBase64 ?? '', 'base64').toString('utf8'),
   );
 }
 
@@ -190,6 +229,8 @@ export function handlePersonalDocument(binding, message) {
     return;
   }
   if (!binding.personalRequestId || message.requestId !== binding.personalRequestId) return;
+  const bases = binding.personalRequestBases;
+  binding.personalRequestBases = null;
   binding.personalRequestId = '';
   clearTimeout(binding.personalRequestTimer);
   binding.personalRequestTimer = null;
@@ -197,17 +238,26 @@ export function handlePersonalDocument(binding, message) {
   binding.personalRefreshPending = false;
   const wasReady = binding.personalReady;
   let projected;
-  if (message.patch) {
-    if (!wasReady || message.baseRevision !== binding.personalRevision) {
-      requestPersonalDocument(binding);
+  if (message.sameAs || message.baseSource) {
+    const base = bases?.[message.sameAs ?? message.baseSource];
+    try {
+      if (base?.revision === message.baseRevision) {
+        projected = message.patch ? applyProjectionPatch(base.text, message.patch) : base.text;
+        if (projectionRevision(projected) !== message.revision) projected = undefined;
+      }
+    } catch {
+      projected = undefined;
+    }
+    if (projected === undefined) {
+      requestPersonalDocument(binding, false);
       return;
     }
-    projected = applyUtf8ByteEdit(
-      binding.serverPersonalText ?? binding.personalText,
-      Number(message.patch.positionByte),
-      Number(message.patch.deleteBytes),
-      Buffer.from(message.patch.insertBase64 ?? '', 'base64').toString('utf8'),
-    );
+  } else if (message.patch) {
+    if (!wasReady || message.baseRevision !== binding.personalRevision) {
+      requestPersonalDocument(binding, false);
+      return;
+    }
+    projected = applyProjectionPatch(binding.serverPersonalText ?? binding.personalText, message.patch);
   } else {
     projected = Buffer.from(message.textBase64 ?? '', 'base64').toString('utf8');
   }
@@ -231,6 +281,7 @@ export function handlePersonalDocument(binding, message) {
   let migrationSentNow = false;
   if (
     saved &&
+    binding.gitWritable !== false &&
     !binding.personalSelectionStale &&
     !binding.personalSelectionMigrationSent &&
     binding.socket?.readyState === WebSocket.OPEN
@@ -260,12 +311,11 @@ export function handlePersonalDocument(binding, message) {
   const payload = publish ? variantsPayload(binding) : null;
   for (const client of publish ? binding.clients : []) {
     for (const [absolutePath, state] of client.documents) {
-      if (state.binding !== binding || !state.initialised) continue;
-      binding.reconcileInitialDisk(client, absolutePath, state);
+      if (state.binding !== binding || (!state.viewReady && !state.initialised)) continue;
       binding.syncClientView(client, absolutePath);
       if (client.kind === 'review') {
         sendVariants(client, state, absolutePath, payload);
-        client.scheduleMaterialisation?.(absolutePath);
+        if (state.initialReconciled) client.scheduleMaterialisation?.(absolutePath);
       }
     }
   }
@@ -335,13 +385,15 @@ export function localFileText(binding) {
 
 export function setPersonalMaterialisation(binding, mode, absolutePath) {
   if (binding.ticketId || !['git', 'mine'].includes(mode)) return;
-  if (mode === 'git' && binding.personalSelectionStale) {
+  const discardingStaleSelection = mode === 'git' && binding.personalSelectionStale;
+  if (discardingStaleSelection) {
     binding.hub.clearPersonalSelection?.(binding.relativePath);
     binding.personalSelectionSnapshot = null;
     binding.personalSelectionStale = false;
   }
   binding.personalMaterialisationMode = mode;
   binding.hub.savePersonalMode(binding.relativePath, mode).catch(() => {});
+  if (discardingStaleSelection) binding.initialiseAttachedClients();
   emitDocumentVariants(binding);
   for (const client of binding.clients) {
     const state = client.documents.get(absolutePath);

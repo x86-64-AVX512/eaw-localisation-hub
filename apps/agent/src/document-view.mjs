@@ -65,6 +65,7 @@ export function emitDocumentStatus(binding, status) {
   const messages = {
     connecting: 'Ожидание локальной привязки документа.',
     syncing: 'Agent подключается к совместному документу на сервере.',
+    'git-checking': 'Проверяется каноническая версия Git.',
     offline: 'Соединение с сервером потеряно; Agent повторит подключение автоматически.',
     unauthorized: 'Сервер отклонил сохранённую сессию пользователя.',
     'git-branch-merged':
@@ -81,30 +82,30 @@ export function emitDocumentStatus(binding, status) {
   };
   for (const client of binding.clients) {
     for (const [absolutePath, state] of client.documents) {
-      if (state.binding === binding)
-        client.send({
-          type: 'documentStatus',
-          path: absolutePath,
-          status,
-          branch: String(git.branch ?? ''),
-          localHead: String(git.localHead ?? ''),
-          remoteHead: String(git.remoteHead ?? ''),
-          localBlob: String(git.localBlob ?? ''),
-          remoteBlob: String(git.remoteBlob ?? ''),
-          reason: String(git.reason ?? ''),
-          message: messages[status] ?? String(git.message ?? ''),
-          changedFiles: Array.isArray(git.changedFiles) ? git.changedFiles.slice(0, 500) : [],
-        });
+      if (state.binding !== binding) continue;
+      if (!['online', 'git-branch-outdated'].includes(status)) state.readySent = false;
+      client.send({
+        type: 'documentStatus',
+        path: absolutePath,
+        status,
+        branch: String(git.branch ?? ''),
+        localHead: String(git.localHead ?? ''),
+        remoteHead: String(git.remoteHead ?? ''),
+        localBlob: String(git.localBlob ?? ''),
+        remoteBlob: String(git.remoteBlob ?? ''),
+        reason: String(git.reason ?? ''),
+        message: messages[status] ?? String(git.message ?? ''),
+        changedFiles: Array.isArray(git.changedFiles) ? git.changedFiles.slice(0, 500) : [],
+      });
     }
   }
 }
 
 export function refreshAllViews(binding) {
-  if (binding.gitWritable) {
-    for (const client of binding.clients) {
-      for (const [absolutePath, state] of client.documents) {
-        if (state.binding === binding && state.initialised) binding.syncClientView(client, absolutePath);
-      }
+  for (const client of binding.clients) {
+    for (const [absolutePath, state] of client.documents) {
+      if (state.binding === binding && (state.viewReady || (binding.gitWritable && state.initialised)))
+        binding.syncClientView(client, absolutePath);
     }
   }
   binding.emitReservations();
@@ -208,7 +209,7 @@ export function emitReview(binding, onlyClient = null) {
   const targets = [];
   for (const client of recipients) {
     for (const [absolutePath, state] of client.documents) {
-      if (state.binding !== binding || !state.initialised) continue;
+      if (state.binding !== binding || (!state.viewReady && !state.initialised)) continue;
       if (client.kind === 'review' && !onlyClient && state.reviewPositionFingerprint === positionFingerprint) continue;
       state.reviewPositionFingerprint = positionFingerprint;
       targets.push({ client, absolutePath });
@@ -306,7 +307,7 @@ export function emitHistory(binding, onlyClient = null) {
   for (const client of recipients) {
     if (client.kind !== 'review') continue;
     for (const [absolutePath, state] of client.documents) {
-      if (state.binding !== binding || !state.initialised) continue;
+      if (state.binding !== binding || (!state.viewReady && !state.initialised)) continue;
       client.send({
         type: 'history',
         path: absolutePath,
@@ -319,7 +320,7 @@ export function emitHistory(binding, onlyClient = null) {
 
 export function emitReservations(binding, onlyClient = null) {
   const recipients = onlyClient ? [onlyClient] : binding.clients;
-  const canUpdate = binding.reservationUpdates === true && binding.synced === true && binding.socket?.readyState === 1;
+  const canSend = binding.gitWritable !== false && binding.synced === true && binding.socket?.readyState === 1;
   const canonical = binding.text.toString();
   const reservations = [...binding.reservations.values()].map((reservation) => {
     const resolved = binding.resolveReservation(reservation);
@@ -340,15 +341,16 @@ export function emitReservations(binding, onlyClient = null) {
   });
   const positionFingerprint = JSON.stringify([
     binding.reservationRevision ?? 0,
-    canUpdate,
+    canSend,
     reservations.map(({ id, status, startIndex, endIndex }) => [id, status, startIndex, endIndex]),
   ]);
   for (const client of recipients) {
     for (const [absolutePath, state] of client.documents) {
-      if (state.binding !== binding || !state.initialised) continue;
-      if (client.kind === 'review' && !onlyClient && state.reservationPositionFingerprint === positionFingerprint)
-        continue;
-      state.reservationPositionFingerprint = positionFingerprint;
+      if (state.binding !== binding || (!state.viewReady && !state.initialised)) continue;
+      const canUpdate = binding.reservationUpdates === true && canSend && state.initialised;
+      const fingerprint = `${canUpdate}:${positionFingerprint}`;
+      if (client.kind === 'review' && !onlyClient && state.reservationPositionFingerprint === fingerprint) continue;
+      state.reservationPositionFingerprint = fingerprint;
       const encoded = reservations.map(({ startIndex, endIndex, ...reservation }) => ({
         ...reservation,
         startByte: byteOffsetFor(binding, canonical, startIndex),
@@ -374,7 +376,7 @@ export function emitPresences(binding, onlyClient = null) {
   const canonical = binding.text.toString();
   for (const client of recipients) {
     for (const [absolutePath, state] of client.documents) {
-      if (state.binding !== binding || !state.initialised) continue;
+      if (state.binding !== binding || (!state.viewReady && !state.initialised)) continue;
       const presences = [];
       if (client.kind !== 'review') client.send({ type: 'presenceReset', path: absolutePath });
       for (const presence of binding.presences.values()) {
@@ -436,7 +438,7 @@ export function emitReservationTargets(binding, onlyClient = null) {
   });
   for (const client of recipients) {
     for (const [absolutePath, state] of client.documents) {
-      if (state.binding !== binding || !state.initialised) continue;
+      if (state.binding !== binding || (!state.viewReady && !state.initialised)) continue;
       const items = [];
       if (client.kind !== 'review') client.send({ type: 'reservationTargetReset', path: absolutePath });
       for (const target of targets) {

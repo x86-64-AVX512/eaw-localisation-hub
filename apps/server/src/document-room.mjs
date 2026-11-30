@@ -27,6 +27,7 @@ import {
   byteLength,
   controlledString,
   controlledText,
+  sendDocumentSnapshot,
   sendWithBackpressure,
 } from './protocol-limits.mts';
 import {
@@ -97,6 +98,7 @@ export class DocumentRoom {
     canonicalSource = null,
     canonicalSnapshot = null,
     readOnly = false,
+    skipCanonical = false,
   ) {
     const hash = crypto.createHash('sha256').update(documentId).digest('hex');
     const room = new DocumentRoom(dataDirectory, documentId, hash, authStore, registry, canonicalSource, readOnly);
@@ -106,7 +108,7 @@ export class DocumentRoom {
       room.destroy();
       throw error;
     }
-    if (!readOnly && canonicalSource?.enabled) {
+    if (!readOnly && !skipCanonical && canonicalSource?.enabled) {
       try {
         await room.applyCanonicalSnapshot(canonicalSnapshot ?? (await canonicalSource.snapshot(documentId)));
       } catch (error) {
@@ -296,24 +298,28 @@ export class DocumentRoom {
     if (this.clients.size >= MAX_CLIENTS_PER_ROOM) {
       throw new ProtocolLimitError('This document already has too many connected clients', 1013);
     }
+    this.expirePresences();
     this.clients.add(socket);
     socket.presenceIds = new Set();
     this.lastAccessAt = Date.now();
     const content = this.document.getText('content');
     socket.gitWritable =
-      !this.gitBase ||
-      (!this.gitBase.stale && !this.gitConflict && Boolean(socket.localBlob && socket.localBlob === this.gitBase.blob));
+      !socket.gitChecking &&
+      (!this.gitBase ||
+        (!this.gitBase.stale &&
+          !this.gitConflict &&
+          Boolean(socket.localBlob && socket.localBlob === this.gitBase.blob)));
     const canSeed =
       !socket.automation &&
+      !socket.gitChecking &&
       canEditDocument(currentDocumentActor(this.authStore, socket.identity), this.documentId) &&
       !this.gitBase &&
       content.length === 0 &&
       !this.seedClaimed;
     if (canSeed) this.seedClaimed = true;
-    if (!sendWithBackpressure(socket, Y.encodeStateAsUpdate(this.document), { binary: true })) return;
-    this.expirePresences();
-    sendWithBackpressure(
+    sendDocumentSnapshot(
       socket,
+      Y.encodeStateAsUpdate(this.document),
       JSON.stringify({
         type: 'synced',
         protocol: PROTOCOL_VERSION,
@@ -323,9 +329,16 @@ export class DocumentRoom {
         documentId: this.documentId,
         canSeed,
         git: this.gitBase
-          ? this.gitConflict && this.pendingGitSnapshot
-            ? this.gitConflictStatusFor(socket)
-            : { ...this.gitStatusFor(socket), checkedAt: this.gitBase.checkedAt }
+          ? socket.gitChecking
+            ? {
+                status: 'checking',
+                branch: this.gitBase.branch,
+                remoteHead: this.gitBase.commit,
+                checkedAt: this.gitBase.checkedAt,
+              }
+            : this.gitConflict && !this.gitBase.stale && this.pendingGitSnapshot
+              ? this.gitConflictStatusFor(socket)
+              : { ...this.gitStatusFor(socket), checkedAt: this.gitBase.checkedAt }
           : null,
         reservations: this.activeReservations(),
         reservationUpdates: true,
@@ -356,7 +369,7 @@ export class DocumentRoom {
   }
 
   clientWritable(socket) {
-    return socket.gitWritable !== false && !this.gitConflict;
+    return !socket.gitChecking && socket.gitWritable !== false && !this.gitConflict;
   }
 
   gitStatusFor(client, snapshot = this.gitBase) {
@@ -432,34 +445,55 @@ export class DocumentRoom {
     };
   }
 
-  broadcastGitConflict(snapshot, conflicts) {
+  broadcastGitConflict(snapshot, conflicts, { gitChecked = true } = {}) {
     this.gitConflictRevision = this.canonicalConflictRevision(snapshot);
     this.gitConflicts = conflicts;
     for (const client of this.clients) {
+      if (client.gitChecking && !gitChecked) continue;
+      client.gitChecking = false;
+      client.gitWritable = false;
       if (client.readyState === WebSocket.OPEN) {
         sendWithBackpressure(client, JSON.stringify(this.gitConflictStatusFor(client, snapshot)));
       }
     }
   }
 
-  finishCanonicalSnapshot(snapshot, merged) {
+  finishCanonicalSnapshot(snapshot, merged, { gitChecked = true } = {}) {
     const replacement = merged.changed ? this.prepareReplacement(merged.text) : null;
     if (replacement) this.registry.assertStateBudget(this, replacement.stateBytes);
     this.history.updateGitBase(snapshot.text);
-    this.gitConflict = false;
-    this.gitConflicts = [];
-    this.pendingGitSnapshot = null;
-    this.gitConflictResolutions = {};
+    this.clearCanonicalConflict();
     this.gitBase = { ...snapshot };
-    for (const client of this.clients) {
-      const status = this.gitStatusFor(client, snapshot);
-      client.gitWritable = ['current', 'branch-outdated'].includes(status.status);
-      if (client.readyState === WebSocket.OPEN) sendWithBackpressure(client, JSON.stringify(status));
-    }
     if (replacement) this.replacePrepared(replacement, null, 'git-refresh');
     else {
       this.schedulePersist();
       this.broadcastHistory();
+    }
+    this.broadcastCanonicalStatus(snapshot, { gitChecked });
+  }
+
+  clearCanonicalConflict() {
+    this.gitConflict = false;
+    this.gitConflicts = [];
+    this.gitConflictRevision = '';
+    this.pendingGitSnapshot = null;
+    this.gitConflictResolutions = {};
+  }
+
+  sendCanonicalStatus(client, snapshot) {
+    client.gitChecking = false;
+    const status =
+      this.gitConflict && !snapshot.stale && this.pendingGitSnapshot
+        ? this.gitConflictStatusFor(client)
+        : this.gitStatusFor(client, snapshot);
+    client.gitWritable = ['current', 'branch-outdated'].includes(status.status);
+    if (client.readyState === WebSocket.OPEN) sendWithBackpressure(client, JSON.stringify(status));
+  }
+
+  broadcastCanonicalStatus(snapshot, { gitChecked = true } = {}) {
+    for (const client of this.clients) {
+      if (client.gitChecking && !gitChecked) continue;
+      this.sendCanonicalStatus(client, snapshot);
     }
   }
 
@@ -467,12 +501,7 @@ export class DocumentRoom {
     if (!snapshot) return;
     if (snapshot.stale) {
       this.gitBase = { ...(this.gitBase ?? snapshot), stale: true, deleted: snapshot.deleted === true };
-      for (const client of this.clients) {
-        client.gitWritable = false;
-        if (client.readyState === WebSocket.OPEN) {
-          sendWithBackpressure(client, JSON.stringify(this.gitStatusFor(client)));
-        }
-      }
+      this.broadcastCanonicalStatus(this.gitBase);
       this.schedulePersist();
       return;
     }
@@ -488,11 +517,8 @@ export class DocumentRoom {
       this.gitBase.checkedAt = snapshot.checkedAt;
       this.gitBase.stale = false;
       this.gitBase.deleted = false;
-      for (const client of this.clients) {
-        const status = this.gitStatusFor(client);
-        client.gitWritable = ['current', 'branch-outdated'].includes(status.status);
-        if (client.readyState === WebSocket.OPEN) sendWithBackpressure(client, JSON.stringify(status));
-      }
+      this.clearCanonicalConflict();
+      this.broadcastCanonicalStatus(this.gitBase);
       return;
     }
     const continuingConflict =
@@ -505,6 +531,8 @@ export class DocumentRoom {
       continuingConflict ? this.gitConflictResolutions : {},
     );
     if (merged.conflicts.length > 0) {
+      this.gitBase.stale = false;
+      this.gitBase.deleted = false;
       this.gitConflict = true;
       this.gitConflicts = merged.conflicts;
       if (!continuingConflict) this.gitConflictResolutions = {};
@@ -517,8 +545,21 @@ export class DocumentRoom {
 
   async refreshCanonical() {
     if (!this.canonicalSource?.enabled || this.clients.size === 0) return;
-    const snapshot = await this.canonicalSource.snapshot(this.documentId, { force: true });
-    await this.enqueueMessage(() => this.applyCanonicalSnapshot(snapshot));
+    this.canonicalRefresh ??= (async () => {
+      try {
+        const snapshot = await this.canonicalSource.snapshot(this.documentId, { force: true });
+        await this.enqueueMessage(() => !this.destroyed && this.applyCanonicalSnapshot(snapshot));
+        return snapshot;
+      } catch (error) {
+        await this.enqueueMessage(() => {
+          if (!this.destroyed && this.gitBase) return this.applyCanonicalSnapshot({ ...this.gitBase, stale: true });
+        });
+        throw error;
+      }
+    })().finally(() => {
+      this.canonicalRefresh = null;
+    });
+    return this.canonicalRefresh;
   }
 
   broadcastDirectory() {
@@ -940,7 +981,8 @@ export class DocumentRoom {
       return;
     }
     if (message.type === 'git-conflict-resolve') {
-      if (!this.gitConflict || !this.pendingGitSnapshot || !this.gitBase) return;
+      if (!this.gitConflict || !this.pendingGitSnapshot || !this.gitBase || this.gitBase.stale) return;
+      // Applying a previous conflict decision does not confirm Git for clients joining a newer check.
       const key = controlledString(message.key, 'Git conflict key', 512, { required: true });
       const choice = controlledString(message.choice, 'Git conflict choice', 32, { required: true });
       if (!['collaborative', 'external'].includes(choice)) {
@@ -958,7 +1000,7 @@ export class DocumentRoom {
           this.pendingGitSnapshot.text,
           this.gitConflictResolutions,
         );
-        this.broadcastGitConflict(this.pendingGitSnapshot, current.conflicts);
+        this.broadcastGitConflict(this.pendingGitSnapshot, current.conflicts, { gitChecked: false });
         return;
       }
       this.gitConflictResolutions[key] = choice;
@@ -969,9 +1011,9 @@ export class DocumentRoom {
         this.gitConflictResolutions,
       );
       if (merged.conflicts.length > 0) {
-        this.broadcastGitConflict(this.pendingGitSnapshot, merged.conflicts);
+        this.broadcastGitConflict(this.pendingGitSnapshot, merged.conflicts, { gitChecked: false });
       } else {
-        this.finishCanonicalSnapshot(this.pendingGitSnapshot, merged);
+        this.finishCanonicalSnapshot(this.pendingGitSnapshot, merged, { gitChecked: false });
       }
       return;
     }
@@ -1360,18 +1402,44 @@ export class DocumentRoom {
         conflicts: this.history.conflicts(baseText, subjectAuthorId),
         gitConflicts: this.history.personalGitConflicts(subjectAuthorId),
       };
-      if (baseRevision && previous?.revision === baseRevision) {
-        const patch = computeSingleReplace(previous.text, text) ?? {
-          positionByte: 0,
-          deleteBytes: 0,
-          insertText: '',
-        };
-        const insertBase64 = Buffer.from(patch.insertText, 'utf8').toString('base64');
-        if (Buffer.byteLength(insertBase64, 'utf8') < Buffer.byteLength(text, 'utf8')) {
-          response.baseRevision = baseRevision;
-          response.patch = { positionByte: patch.positionByte, deleteBytes: patch.deleteBytes, insertBase64 };
-        } else response.textBase64 = Buffer.from(text, 'utf8').toString('base64');
-      } else response.textBase64 = Buffer.from(text, 'utf8').toString('base64');
+      const sharedRevision = controlledString(message.sharedRevision ?? '', 'Shared projection base', 64);
+      const gitRevision = controlledString(message.gitBaseRevision ?? '', 'Git projection base', 64);
+      const bases = [
+        ...(sharedRevision ? [{ source: 'shared', revision: sharedRevision, text: this.currentText() }] : []),
+        ...(gitRevision ? [{ source: 'git', revision: gitRevision, text: baseText }] : []),
+      ].filter((base) => crypto.createHash('sha256').update(base.text).digest('hex') === base.revision);
+      const identical = bases.find((base) => base.revision === revision);
+      if (identical) {
+        response.sameAs = identical.source;
+        response.baseRevision = identical.revision;
+      } else {
+        if (baseRevision && previous?.revision === baseRevision) bases.push(previous);
+        let best = null;
+        const textBytes = Buffer.byteLength(text, 'utf8');
+        let bestBytes = Infinity;
+        for (const base of bases) {
+          const { positionByte, deleteBytes, insertText } = computeSingleReplace(base.text, text) ?? {
+            positionByte: 0,
+            deleteBytes: 0,
+            insertText: '',
+          };
+          const patch = {
+            baseRevision: base.revision,
+            ...(base.source ? { baseSource: base.source } : {}),
+            patch: { positionByte, deleteBytes, insertBase64: Buffer.from(insertText, 'utf8').toString('base64') },
+          };
+          const bytes = Buffer.byteLength(JSON.stringify(patch), 'utf8');
+          const smaller = base.source
+            ? bytes < 4 * Math.ceil(textBytes / 3)
+            : patch.patch.insertBase64.length < textBytes;
+          if (smaller && bytes < bestBytes) {
+            best = patch;
+            bestBytes = bytes;
+          }
+        }
+        if (best) Object.assign(response, best);
+        else response.textBase64 = Buffer.from(text, 'utf8').toString('base64');
+      }
       cache.delete(subjectAuthorId);
       cache.set(subjectAuthorId, { revision, text });
       while (cache.size > 8) cache.delete(cache.keys().next().value);

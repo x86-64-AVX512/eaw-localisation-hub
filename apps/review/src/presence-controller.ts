@@ -4,14 +4,14 @@ import type * as Monaco from 'monaco-editor';
 const HEARTBEAT_MILLISECONDS = 15_000;
 
 export interface PresenceControllerOptions {
-  state: { ready: boolean; path: string };
+  state: { ready: boolean; viewReady?: boolean; path: string };
   editor: Monaco.editor.IStandaloneCodeEditor;
   send: (message: { type: 'cursor'; path: string; positionByte: number; anchorByte: number }) => void;
 }
 
 export function createPresenceController({ state, editor, send }: PresenceControllerOptions) {
   function publish() {
-    if (!state.ready) return;
+    if (!(state.viewReady ?? state.ready)) return;
     const model = editor.getModel();
     const selection = editor.getSelection();
     if (!model || !selection) return;

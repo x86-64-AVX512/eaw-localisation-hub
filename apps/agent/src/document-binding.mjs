@@ -108,14 +108,10 @@ export class DocumentBinding {
         path: absolutePath,
         status: this.synced ? gitState.documentStatus(this.gitState) : 'connecting',
       });
-      if (existing.initialised && this.gitWritable) {
-        this.syncClientView(client, absolutePath);
-        this.emitReservations(client);
-        this.emitReview(client);
-        this.emitHistory(client);
-        this.emitPresences(client);
-        this.emitReservationTargets(client);
-        this.sendDocumentReady(client, absolutePath);
+      if (this.synced && (existing.viewReady || (existing.initialised && this.gitWritable))) {
+        this.publishClientView(client, absolutePath);
+        if (existing.initialised && this.gitWritable && (this.ticketId || this.personalReady))
+          this.sendDocumentReady(client, absolutePath);
       }
       return;
     }
@@ -125,6 +121,9 @@ export class DocumentBinding {
       binding: this,
       path: absolutePath,
       mirror: initialText,
+      initialDiskText: normaliseLineEndings(initialText),
+      viewReady: false,
+      readySent: false,
       initialised: false,
       initialReconciled: false,
       origin: { clientId: client.clientId },
@@ -150,11 +149,11 @@ export class DocumentBinding {
       path: absolutePath,
       status: this.synced ? gitState.documentStatus(this.gitState) : 'connecting',
     });
-    if (this.synced && this.gitWritable) this.initialiseClient(client, absolutePath);
+    if (this.synced) this.initialiseClient(client, absolutePath);
   }
 
   initialiseAttachedClients() {
-    if (!this.gitWritable) return;
+    if (!this.synced) return;
     for (const client of this.clients) {
       for (const [absolutePath, state] of client.documents) {
         if (state.binding === this) this.initialiseClient(client, absolutePath);
@@ -163,11 +162,24 @@ export class DocumentBinding {
   }
 
   initialiseClient(client, absolutePath) {
-    if (!this.gitWritable) return;
     const state = client.documents.get(absolutePath);
-    if (!state || state.binding !== this || state.initialised) return;
-    if (personalDocument.seedAttachedDocument(this)) this.requestPersonalDocument();
-    if (!this.ticketId && !this.personalReady) return; // Wait for the initial personal merge base.
+    if (!this.synced || this.paused || !state || state.binding !== this) return;
+    if (this.gitWritable && personalDocument.seedAttachedDocument(this)) this.requestPersonalDocument();
+    if (client.kind === 'review' && !state.viewReady) {
+      state.viewReady = true;
+      this.publishClientView(client, absolutePath);
+      if (this.personalReady) personalDocument.emitDocumentVariants(this, client);
+    }
+    if (!this.gitWritable || (!this.ticketId && !this.personalReady)) return;
+    if (state.initialised) {
+      if (!state.readySent) {
+        this.emitReservations(client);
+        this.sendDocumentReady(client, absolutePath);
+      }
+      return;
+    }
+    this.reconcileInitialDisk(client, absolutePath, state);
+    if (!state.initialReconciled) return;
     state.initialised = true;
     if (!this.undoManagers.has(client.clientId)) {
       this.undoManagers.set(
@@ -178,14 +190,7 @@ export class DocumentBinding {
         }),
       );
     }
-    if (this.ticketId) state.initialReconciled = true;
-    else this.reconcileInitialDisk(client, absolutePath, state);
-    this.syncClientView(client, absolutePath);
-    this.emitReservations(client);
-    this.emitReview(client);
-    this.emitHistory(client);
-    this.emitPresences(client);
-    this.emitReservationTargets(client);
+    this.publishClientView(client, absolutePath);
     this.sendDocumentReady(client, absolutePath);
     if (state.pendingCursor && client.activeDocumentPath === absolutePath) {
       this.cursor(client, absolutePath, state.pendingCursor);
@@ -193,7 +198,17 @@ export class DocumentBinding {
     console.log('[agent] document ready');
   }
 
+  publishClientView(client, absolutePath) {
+    this.syncClientView(client, absolutePath);
+    this.emitReservations(client);
+    this.emitReview(client);
+    this.emitHistory(client);
+    this.emitPresences(client);
+    this.emitReservationTargets(client);
+  }
+
   sendDocumentReady(client, absolutePath) {
+    this.requireState(client, absolutePath).readySent = true;
     client.send({
       type: 'documentReady',
       path: absolutePath,

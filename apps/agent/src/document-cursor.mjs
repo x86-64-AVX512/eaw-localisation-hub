@@ -25,7 +25,7 @@ export function cursor(binding, client, absolutePath, message) {
     throw error;
   }
   state.pendingCursor = pendingCursor;
-  if (!state.initialised) return true;
+  if (!state.viewReady && !state.initialised) return true;
   binding.localPresences.update(client, {
     type: 'presence',
     clientId: binding.hub.presenceClientId,

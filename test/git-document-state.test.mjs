@@ -13,6 +13,7 @@ test('Agent exposes a canonical conflict received in the initial room sync', asy
     initialiseAttachedClients() {},
     scheduleRefresh() {},
     emitDocumentStatus() {},
+    emitHistory() {},
   };
   const client = {
     documents: new Map([['C:\\test.yml', { binding }]]),

@@ -16,7 +16,7 @@ import { loadReviewDashFont, reviewFontFamily } from './editor-font.ts';
 import { createAvatarProfile } from './avatar-profile.ts';
 import { createCollaborationPanel } from './collaboration-panel.ts';
 import { createDecorationRenderer } from './editor-decorations.ts';
-import { applyDocumentStatus } from './document-status.ts';
+import { acceptDocumentReady, applyDocumentStatus } from './document-status.ts';
 import { createEditingModeController } from './editing-mode.ts';
 import { createEditorCoordinates } from './editor-coordinates.ts';
 import { createEnglishOriginal } from './english-original.ts';
@@ -35,7 +35,6 @@ import { createSyntaxDiagnostics } from './syntax-diagnostics.ts';
 import { configureReadOnlyReview, reportReadOnlyOpen } from './read-only-review.ts';
 import { createAgentConnection } from './agent-connection.ts';
 import { createGitConflictDiff } from './git-conflict-diff.ts';
-import { resetExternalConflicts } from './git-conflict-state.ts';
 import { applyCollaborationMessage } from './collaboration-messages.ts';
 import { createDocumentVariants } from './document-variants.ts';
 import { createRemoteDocument } from './remote-document.ts';
@@ -43,7 +42,7 @@ import { createLocalisationAuditPanel } from './localisation-audit-panel.ts';
 import { createHelpPanel } from './help-panel.ts';
 import { createNotificationCenter } from './notification-center.ts';
 import { requiredButton, requiredElement } from './dom-elements.ts';
-import { createAppState } from './app-state.ts';
+import { createAppState, resetWorkspaceCollaboration } from './app-state.ts';
 import { createCommentActions } from './comment-actions.ts';
 import { createRepositorySyncPanel } from './repository-sync-panel.ts';
 import { parseAgentMessage } from './agent-message.ts';
@@ -280,16 +279,12 @@ function handleMessage(raw: unknown): void {
     commentActions.refresh();
   } else if (message.type === 'documentStatus') {
     applyDocumentStatus(message, state, editor, setStatus);
-    if (['offline', 'unauthorized', 'syncing'].includes(message.status)) state.reservationUpdates = false;
-    collaborationPanel.refresh();
-    discussionEditor.refresh();
+    refreshWriteControls();
   } else if (message.type === 'documentReady') {
-    state.ready = true;
+    if (!acceptDocumentReady(message, state)) return;
+    activateReadView();
     spellcheck.start();
-    discussionEditor.refresh();
-    collaborationPanel.refresh();
     state.reviewDocument?.replay();
-    send({ type: 'activate', path: state.path, positionByte: 0, anchorByte: 0 });
     ticketPanel.refresh();
     editor.updateOptions({
       readOnly:
@@ -298,10 +293,12 @@ function handleMessage(raw: unknown): void {
         ['applied', 'closed'].includes(state.ticket?.status ?? ''),
     });
     setStatus(uiText('Совместный документ подключён'));
-    presenceController.publish();
+    refreshWriteControls();
     workspaceRuntime.ready();
-  } else if (message.type === 'documentSync') state.reviewDocument?.receive(message);
-  else if (message.type === 'replace') applyRemoteReplace(message);
+  } else if (message.type === 'documentSync') {
+    state.reviewDocument?.receive(message);
+    activateReadView();
+  } else if (message.type === 'replace') applyRemoteReplace(message);
   else if (message.type === 'documentVariants') documentVariants.update(message);
   else if (message.type === 'documentVariant') documentVariants.updateAuthor(message);
   else if (message.type === 'personalFileStatus') documentVariants.status(message);
@@ -315,9 +312,9 @@ function handleMessage(raw: unknown): void {
     if (!state.ticket) requiredElement('#document-name').textContent = `${state.relativePath} · ${state.workspace}`;
     if (!ready) {
       state.ready = false;
-      resetExternalConflicts(state);
       editor.updateOptions({ readOnly: true });
-      collaborationPanel.refresh();
+      resetWorkspaceCollaboration(state);
+      refreshWriteControls();
     }
     setStatus(uiMessage(message.message), !ready);
     showToast(uiMessage(message.message), !ready);
@@ -328,6 +325,22 @@ function handleMessage(raw: unknown): void {
   }
   scheduleRefresh(message.type);
 }
+function activateReadView(): void {
+  if (state.viewReady) return;
+  state.viewReady = true;
+  workspaceRuntime.ready();
+  send({ type: 'activate', path: state.path, positionByte: 0, anchorByte: 0 });
+  presenceController.publish();
+}
+
+function refreshWriteControls(): void {
+  applyDocumentPermissions(state, editor);
+  collaborationPanel.refresh();
+  discussionEditor.refresh();
+  commentActions.refresh();
+  reviewRefresh.schedule();
+}
+
 function scheduleRefresh(type: string): void {
   if (/^(presence|reservation|externalConflict)/.test(type)) collaborationRefresh.schedule(type);
   if (/^(comment|suggestion)/.test(type)) reviewRefresh.schedule();
@@ -418,19 +431,8 @@ async function start() {
   });
   gitHistoryPanel.setAvailable(true);
   workspaceTabs.confirmPath(data.path, data.relativePath, data.ticket);
-  const ticketReadOnly = ['applied', 'closed'].includes(state.ticket?.status ?? '');
-  for (const id of [
-    'mode-edit',
-    'mode-suggest',
-    'undo',
-    'redo',
-    'comment-create',
-    'reservation-create',
-    'reservation-delete-at',
-    'reservation-delete',
-  ]) {
-    requiredButton(`#${id}`).disabled = ticketReadOnly;
-  }
+  applyDocumentPermissions(state, editor);
+  commentActions.refresh();
   const contextName = data.ticket ? uiText('тикет «{0}»', data.ticket.title) : data.workspace;
   requiredElement('#document-name').textContent = `${data.relativePath} · ${contextName}`;
   editor.setValue(decodeBase64(data.textBase64));
@@ -457,11 +459,11 @@ async function start() {
       });
     },
     onWaiting: (_delay, error = '') => {
+      state.readyDocumentId = '';
       state.ready = false;
+      state.viewReady = false;
       recoveryBanner.retry();
-      discussionEditor.refresh();
-      collaborationPanel.refresh();
-      editor.updateOptions({ readOnly: true });
+      refreshWriteControls();
       setStatus(error || uiText('Desktop Agent отключён – ожидается автоматическое переподключение…'), true);
     },
   });

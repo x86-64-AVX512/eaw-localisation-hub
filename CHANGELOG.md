@@ -2,7 +2,12 @@
 
 All notable public changes to EaW Localisation Hub are recorded here. The Windows UI and packages use the same beta version format starting with `0.8.9-beta.4`.
 
-## 0.8.9-beta.5 – Unreleased
+## 0.8.9-beta.6 – Unreleased
+
+- Show the shared document, reservations, discussions, history and participants as soon as the initial sync arrives. Editing and local file writes wait for Git verification and initial disk reconciliation.
+- Open saved documents while the server checks Git in the background. Compress document traffic and reuse text the Agent already has when sending personal versions.
+
+## 0.8.9-beta.5
 
 - Add a CLI for AI agents with disabled, read-only and read/write modes in Desktop Agent settings. Agents can read documents, discussions, history, tickets and reservations within account permissions. Read/write mode also supports comments, replies, edit proposals and reservations.
 

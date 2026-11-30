@@ -24,6 +24,7 @@ export function applySyncedGit(binding, message) {
 
 export function documentStatus(gitState) {
   if (!gitState || gitState.status === 'current') return 'online';
+  if (gitState.status === 'checking') return 'git-checking';
   if (gitState.status === 'branch-outdated') return 'git-branch-outdated';
   if (gitState.status === 'branch-deleted') return 'git-branch-deleted';
   if (gitState.status === 'git-unavailable') return 'git-unavailable';
@@ -50,18 +51,14 @@ export function applySyncedMessage(binding, message) {
   binding.hub.updateDirectory(message.directory ?? []);
   binding.synced = true;
   seedAttachedDocument(binding);
-  if (binding.gitWritable) {
-    const update = documentUpdateForServer(binding.document, binding.serverStateVector, binding.localUpdatePending);
-    if (update) {
-      binding.socket.send(update);
-      binding.pendingUpdateSent = true;
-    }
-  }
-  binding.requestPersonalDocument();
-  binding.localPresences.replay();
-  if (binding.gitWritable) binding.initialiseAttachedClients();
-  binding.scheduleRefresh();
+  deliverPendingUpdate(binding);
   binding.emitDocumentStatus(documentStatus(binding.gitState));
+  binding.emitHistory();
+  binding.initialiseAttachedClients();
+  if (binding.gitState?.status !== 'checking') binding.requestPersonalDocument();
+  binding.localPresences.replay();
+  binding.scheduleRefresh();
+  if (binding.gitState?.status === 'checking') return;
   preserveChangedFile(binding, binding.gitState)
     .then((savedPath) => {
       if (!savedPath) return;
@@ -75,12 +72,18 @@ export function applySyncedMessage(binding, message) {
 }
 
 export function applyGitStatus(binding, message) {
+  const wasWritable = binding.gitWritable;
   binding.gitState = message;
   binding.gitWritable = ['current', 'branch-outdated'].includes(message.status);
-  binding.requestPersonalDocument();
-  if (binding.gitWritable) binding.initialiseAttachedClients();
   binding.emitDocumentStatus(documentStatus(binding.gitState));
   emitCanonicalConflicts(binding, message);
+  if (binding.gitWritable && !wasWritable && binding.localUpdatePending && !binding.pendingUpdateSent) {
+    deliverPendingUpdate(binding);
+  }
+  if (binding.gitWritable !== wasWritable) binding.emitReservations();
+  binding.initialiseAttachedClients();
+  if (message.status === 'checking') return;
+  binding.requestPersonalDocument();
   preserveChangedFile(binding, message)
     .then((savedPath) => {
       if (!savedPath) return;
@@ -91,6 +94,14 @@ export function applyGitStatus(binding, message) {
         });
     })
     .catch(() => {});
+}
+
+function deliverPendingUpdate(binding) {
+  if (!binding.gitWritable) return;
+  const update = documentUpdateForServer(binding.document, binding.serverStateVector, binding.localUpdatePending);
+  if (!update) return;
+  binding.socket.send(update);
+  binding.pendingUpdateSent = true;
 }
 
 function emitCanonicalConflicts(binding, message) {

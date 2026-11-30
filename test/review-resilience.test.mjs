@@ -50,8 +50,11 @@ test('mandatory training waits for server progress and Review records successful
 });
 
 test('Review waits for its personal projection before accepting the first edit', () => {
-  assert.match(documentBinding, /if \(!this\.ticketId && !this\.personalReady\) return;/u);
-  assert.doesNotMatch(documentBinding, /client\.kind !== 'review' && !this\.personalReady/u);
+  assert.match(documentBinding, /!this\.gitWritable \|\| \(!this\.ticketId && !this\.personalReady\)/u);
+  assert.match(
+    documentBinding,
+    /this\.reconcileInitialDisk\(client, absolutePath, state\);\s*if \(!state\.initialReconciled\) return;/u,
+  );
 });
 
 test('ticket panel retries transient initialisation failures and can recover controls', () => {

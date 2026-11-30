@@ -7,7 +7,7 @@ export function isWorkspaceVisible() {
   return visible;
 }
 interface RuntimeOptions {
-  state: { path: string; ready: boolean; applyingRemote: boolean; editingSuggestionId: string };
+  state: { path: string; ready: boolean; viewReady?: boolean; applyingRemote: boolean; editingSuggestionId: string };
   editor: Monaco.editor.IStandaloneCodeEditor;
   hasDraft: () => boolean;
   send: (message: { type: string; path: string; [key: string]: unknown }) => void;
@@ -23,7 +23,7 @@ export function createWorkspaceRuntime({ state, editor, hasDraft, send, onVisibl
   let position: Monaco.IPosition | null = null,
     scrollTop: number | undefined;
   function restore() {
-    if (restored || !receivedRestore || !state.ready) return;
+    if (restored || !receivedRestore || !(state.viewReady ?? state.ready)) return;
     restored = true;
     if (viewState) editor.restoreViewState(viewState);
     else {
@@ -62,7 +62,7 @@ export function createWorkspaceRuntime({ state, editor, hasDraft, send, onVisibl
       window.dispatchEvent(new Event('workspacevisibilitychange'));
       if (visible) {
         editor.layout();
-        if (state.ready) {
+        if (state.viewReady ?? state.ready) {
           send({ type: 'activate', path: state.path, positionByte: 0, anchorByte: 0 });
           onVisible();
         }

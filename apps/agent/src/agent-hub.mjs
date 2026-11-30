@@ -158,6 +158,7 @@ export class AgentHub {
   sendAgentHello(client) {
     client.send({
       type: 'agentHello',
+      documentReadyOnReconnect: true,
       version: DISPLAY_VERSION,
       protocol: PROTOCOL_VERSION,
       protocolName: PROTOCOL_NAME,
@@ -762,9 +763,8 @@ export class AgentHub {
       'personalFileMaterialize',
       'personalConflictResolve',
       'personalFileSelectionSet',
-      'documentVariantRequest',
     ]);
-    if (gitMutations.has(message.type) && message.type !== 'documentVariantRequest') {
+    if (gitMutations.has(message.type)) {
       const control = message.type.replace(/[A-Z]/gu, (letter) => `-${letter.toLowerCase()}`);
       if (!documentControlAllowed(this.identity, state.binding.relativePath, control)) {
         rejectDiscussionRequest(client, absolutePath, message, 'Недостаточно прав для изменения обсуждения.');
@@ -788,10 +788,27 @@ export class AgentHub {
     }
     // Heartbeats and cursor motion must not cancel an otherwise safe update.
     if (gitMutations.has(message.type)) this.repositoryEditEpoch += 1;
+    const resolvingCanonical =
+      message.type === 'externalConflictResolve' && state.binding.gitState?.status === 'conflict';
+    const resolvingDisk =
+      message.type === 'externalConflictResolve' && state.binding.gitWritable && state.pendingExternal;
+    // Resolving a personal Git conflict can be required before the first disk comparison.
+    const unblockingInitialReconciliation =
+      !state.initialReconciled &&
+      state.binding.synced &&
+      state.binding.gitWritable &&
+      state.binding.personalReady &&
+      ((message.type === 'personalConflictResolve' &&
+        state.binding.personalGitConflicts?.some(
+          (conflict) => conflict.key === message.key && conflict.id === message.conflictId,
+        )) ||
+        (message.type === 'personalFileMaterialize' && message.mode === 'git' && state.binding.personalSelectionStale));
     if (
-      !state.binding.gitWritable &&
       gitMutations.has(message.type) &&
-      !(message.type === 'externalConflictResolve' && state.binding.gitState?.status === 'conflict')
+      !resolvingCanonical &&
+      !resolvingDisk &&
+      !unblockingInitialReconciliation &&
+      (!state.binding.synced || !state.binding.gitWritable || (client.kind === 'review' && !state.readySent))
     ) {
       rejectDiscussionRequest(client, absolutePath, message, 'Документ недоступен для изменений. Черновик сохранён.');
       if (message.type === 'reservationUpdate')
@@ -805,8 +822,7 @@ export class AgentHub {
         });
       client.send({
         type: 'notice',
-        message:
-          'Git-версия этого файла устарела. Обновите репозиторий через GitHub Desktop; документ открыт только для чтения.',
+        message: 'Документ недоступен для изменений. Черновик сохранён.',
       });
       return;
     }

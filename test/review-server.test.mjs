@@ -215,6 +215,8 @@ test('review server is loopback-bound, bearer-protected, origin-checked, and pat
       if (message.type === 'open') {
         client.documents.set(path.resolve(message.path), {
           initialised: true,
+          initialReconciled: false,
+          diskBase: canonicalText,
           pendingExternal: null,
           binding: { synced: true, localFileText: () => canonicalText, text: { toString: () => canonicalText } },
         });
@@ -467,6 +469,11 @@ test('review server is loopback-bound, bearer-protected, origin-checked, and pat
         textBase64: Buffer.from(changed, 'utf8').toString('base64'),
       }),
     );
+    await waitUntil(() => received.some(({ type }) => type === 'snapshot'), 'projection changed');
+    const opened = hub.client.documents.get(path.resolve(tracked));
+    await hub.client.materialiseNow(tracked, opened);
+    assert.equal(await fs.readFile(tracked, 'utf8'), opened.diskBase);
+    opened.initialReconciled = true;
     await waitUntil(async () => {
       try {
         return (await fs.readFile(tracked, 'utf8')) === `\uFEFF${changed}`;

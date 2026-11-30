@@ -52,6 +52,10 @@ export interface ReviewCollaborationState {
   selectedReservation: string;
   selectedConflict: string;
   reservationUpdates?: boolean;
+  ready?: boolean;
+  reservationsLoaded?: boolean;
+  reservationTargetsLoaded?: boolean;
+  reviewLoaded?: boolean;
 }
 
 export interface ReservationUpdateResult {

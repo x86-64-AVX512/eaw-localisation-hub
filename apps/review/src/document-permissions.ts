@@ -1,11 +1,13 @@
 import { canEditDocument } from '../../../packages/shared/src/document-permissions.mts';
 
 export function applyDocumentPermissions(
-  state: { roles?: string[]; relativePath: string; ticket?: { status?: string } | null },
+  state: { roles?: string[]; relativePath: string; ticket?: { status?: string } | null; ready?: boolean },
   editor: { updateOptions(options: { readOnly: boolean }): void },
 ): void {
   const blocked =
-    !canEditDocument(state, state.relativePath) || ['applied', 'closed'].includes(state.ticket?.status ?? '');
+    state.ready === false ||
+    !canEditDocument(state, state.relativePath) ||
+    ['applied', 'closed'].includes(state.ticket?.status ?? '');
   if (blocked) editor.updateOptions({ readOnly: true });
   for (const id of [
     'mode-edit',
