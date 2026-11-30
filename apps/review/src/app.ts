@@ -327,9 +327,9 @@ function handleMessage(raw: unknown): void {
 }
 function activateReadView(): void {
   if (state.viewReady) return;
+  send({ type: 'activate', path: state.path, positionByte: 0, anchorByte: 0 });
   state.viewReady = true;
   workspaceRuntime.ready();
-  send({ type: 'activate', path: state.path, positionByte: 0, anchorByte: 0 });
   presenceController.publish();
 }
 

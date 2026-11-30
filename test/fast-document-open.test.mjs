@@ -1123,3 +1123,20 @@ test('large startup frames below 16 MiB still queue concurrent room broadcasts w
   assert.equal(sent[2].value, broadcast);
   sent[2].complete();
 });
+
+test('activateReadView sends activate before restoring workspace view state', async () => {
+  const source = await fs.readFile(path.resolve('apps/review/src/app.ts'), 'utf8');
+  const match = /function activateReadView\(\): void \{([\s\S]*?)\n\}/u.exec(source);
+  assert.ok(match, 'activateReadView should exist in apps/review/src/app.ts');
+  const body = match[1];
+  const activateIndex = body.indexOf("type: 'activate'");
+  const viewReadyIndex = body.indexOf('state.viewReady = true');
+  const restoreIndex = body.indexOf('workspaceRuntime.ready()');
+  const publishIndex = body.indexOf('presenceController.publish()');
+  assert.ok(
+    activateIndex >= 0 && viewReadyIndex > activateIndex,
+    'activate must be sent before enabling cursor events',
+  );
+  assert.ok(restoreIndex > viewReadyIndex, 'workspace view restoration must run after activate');
+  assert.ok(publishIndex > restoreIndex, 'presence publish must run after restoration');
+});
