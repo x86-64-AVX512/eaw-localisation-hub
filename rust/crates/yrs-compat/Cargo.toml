@@ -1,0 +1,18 @@
+[package]
+name = "yrs-compat"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+autotests = false
+
+[[test]]
+name = "yjs"
+path = "tests/yjs.rs"
+
+[dev-dependencies]
+serde_json = "1"
+yrs = "0.28.2"
+
+[lints]
+workspace = true
