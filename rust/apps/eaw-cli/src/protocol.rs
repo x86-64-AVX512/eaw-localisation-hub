@@ -11,6 +11,7 @@ use crate::CliError;
 const CLI_ROUTE: &str = "/api/cli/v1/";
 const OWNER_TIMEOUT: Duration = Duration::from_secs(3);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(40);
+const MAX_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Grant<'a> {
@@ -163,7 +164,7 @@ pub(crate) async fn execute(
         .map_err(|_| unavailable())?;
     accept_owner(&owner, &grant, &nonce)?;
 
-    let response = client
+    let mut response = client
         .post(format!("{base}command"))
         .timeout(COMMAND_TIMEOUT)
         .bearer_auth(token)
@@ -174,8 +175,15 @@ pub(crate) async fn execute(
     if is_redirect(response.status()) {
         return Err(incomplete(input));
     }
+    // Bound response buffering so an oversized local reply cannot exhaust CLI memory.
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| incomplete(input))? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(incomplete(input));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     // Fetch's JSON decoder strips a BOM and replaces malformed UTF-8 before parsing.
-    let bytes = response.bytes().await.map_err(|_| incomplete(input))?;
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
     serde_json::from_str(&String::from_utf8_lossy(bytes)).map_err(|_| incomplete(input))
 }

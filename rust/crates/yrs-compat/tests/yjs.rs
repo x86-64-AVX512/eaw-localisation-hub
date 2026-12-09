@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use yrs::block::ClientID;
+use yrs::branch::{Branch, BranchPtr};
 use yrs::updates::{decoder::Decode, encoder::Encode};
 use yrs::{
     Assoc, Doc, GetString, IndexedSequence, OffsetKind, Options, ReadTxn, StickyIndex, Text,
@@ -107,14 +108,24 @@ fn encode_anchors(anchors: &[StickyIndex]) -> Vec<Vec<u8>> {
     anchors.iter().map(Encode::encode_v1).collect()
 }
 
-fn offsets(doc: &Doc, anchors: &[StickyIndex]) -> Vec<(u32, i8)> {
+fn branch_ptr(text: &TextRef) -> BranchPtr {
+    let branch: &Branch = text.as_ref();
+    BranchPtr::from(branch)
+}
+
+fn offsets(doc: &Doc, expected_text: &TextRef, anchors: &[StickyIndex]) -> Vec<(u32, i8)> {
     let txn = doc.transact();
+    let expected_branch = branch_ptr(expected_text);
     anchors
         .iter()
         .map(|anchor| {
             let offset = anchor
                 .get_offset(&txn)
                 .expect("resolved anchor for content");
+            assert_eq!(
+                offset.branch, expected_branch,
+                "anchor must resolve to the target 'content' root, not another root type"
+            );
             (offset.index, offset.assoc as i8)
         })
         .collect()
@@ -140,8 +151,8 @@ fn relative_positions_round_trip_after_insertions_and_deletions() {
         .into_iter()
         .flat_map(|index| [(index, -1), (index, 0)])
         .collect();
-    assert_eq!(offsets(&doc, &from_yjs), initial);
-    assert_eq!(offsets(&doc, &from_yrs), initial);
+    assert_eq!(offsets(&doc, &text, &from_yjs), initial);
+    assert_eq!(offsets(&doc, &text, &from_yrs), initial);
 
     let before = doc.transact().state_vector();
     text.insert(&mut doc.transact_mut(), 3, "Ж🚀");
@@ -170,11 +181,40 @@ fn relative_positions_round_trip_after_insertions_and_deletions() {
     ];
     assert_eq!(edited["yjsOffsets"], json!(expected));
     assert_eq!(edited["rustOffsets"], json!(expected));
-    assert_eq!(offsets(&doc, &from_yjs), expected);
+    assert_eq!(offsets(&doc, &text, &from_yjs), expected);
     assert_eq!(
-        offsets(&doc, &decode_anchors(&edited["rustRoundTrip"])),
+        offsets(&doc, &text, &decode_anchors(&edited["rustRoundTrip"])),
         expected
     );
+}
+
+#[test]
+fn branch_identity_distinguishes_roots_of_equal_length() {
+    let (doc, content) = document(21);
+    let other = doc.get_or_insert_text("other");
+    {
+        let mut txn = doc.transact_mut();
+        content.insert(&mut txn, 0, "0123456");
+        other.insert(&mut txn, 0, "abcdefg");
+    }
+    let (content_anchor, other_anchor) = {
+        let txn = doc.transact();
+        (
+            content.sticky_index(&txn, 2, Assoc::Before).unwrap(),
+            other.sticky_index(&txn, 2, Assoc::Before).unwrap(),
+        )
+    };
+    let txn = doc.transact();
+    let content_off = content_anchor.get_offset(&txn).unwrap();
+    let other_off = other_anchor.get_offset(&txn).unwrap();
+    assert_eq!(content_off.index, other_off.index);
+    assert_eq!(content_off.branch, branch_ptr(&content));
+    assert_eq!(other_off.branch, branch_ptr(&other));
+    assert_ne!(content_off.branch, other_off.branch);
+
+    let mut roots: Vec<&str> = txn.root_refs().map(|(name, _)| name).collect();
+    roots.sort_unstable();
+    assert_eq!(roots, ["content", "other"]);
 }
 
 #[test]
