@@ -236,6 +236,25 @@ impl<'a> MonotonicUtf16Cursor<'a> {
     }
 }
 
+/// Returns true iff `visible`'s UTF-16 slice `start..end` is non-empty and consists
+/// exclusively of inline JS whitespace (so a split surrogate unit is NOT treated as whitespace).
+fn utf16_slice_is_inline_whitespace(visible: &str, start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    let mut seen = false;
+    for unit in visible.encode_utf16().skip(start).take(end - start) {
+        seen = true;
+        let Some(ch) = char::from_u32(u32::from(unit)) else {
+            return false;
+        };
+        if !is_inline_whitespace(ch) {
+            return false;
+        }
+    }
+    seen
+}
+
 /// Captures sentences intersecting `[start_utf16, end_utf16]` with offsets aligned to `text`.
 pub fn ai_sentences_in_range(
     text: &str,
@@ -244,8 +263,7 @@ pub fn ai_sentences_in_range(
     language: ProofreadingLanguage,
 ) -> Vec<AiSentence> {
     let visible = mask_for_segmentation(text);
-    let selected = slice_utf16(&visible, start, end);
-    if !selected.is_empty() && selected.chars().all(is_inline_whitespace) {
+    if utf16_slice_is_inline_whitespace(&visible, start, end) {
         let prefix = slice_utf16(&visible, 0, start);
         let trimmed = prefix.trim_end_matches(is_inline_whitespace);
         start = utf16_len(trimmed);

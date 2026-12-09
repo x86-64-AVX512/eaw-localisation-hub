@@ -9,7 +9,9 @@ use flate2::write::GzEncoder;
 use indexmap::IndexMap;
 use serde_json::json;
 
-use eaw_core::ai_localisation::{ProofreadingLanguage, ai_request, ai_sentence_at, ai_suggestions};
+use eaw_core::ai_localisation::{
+    ProofreadingLanguage, ai_request, ai_sentence_at, ai_sentences_in_range, ai_suggestions,
+};
 use eaw_core::constants::MAX_ROOM_STATE_BYTES;
 use eaw_core::localisation::language::{ReplacementLanguage, ReplacementMode};
 use eaw_core::localisation::markup::technical_insertions;
@@ -230,6 +232,7 @@ fn merge_wire_deserializes_integer_floats_and_rejects_invalid_numbers() {
         r#"{"positionByte": 1.5, "deleteBytes": 0, "insertBase64": "", "encoding": "utf8"}"#,
         r#"{"positionByte": -1, "deleteBytes": 0, "insertBase64": "", "encoding": "utf8"}"#,
         r#"{"positionByte": 2147483648, "deleteBytes": 0, "insertBase64": "", "encoding": "utf8"}"#,
+        r#"{"positionByte": 999999999999999940e-9, "deleteBytes": 0, "insertBase64": "", "encoding": "utf8"}"#,
     ] {
         assert!(
             serde_json::from_str::<MergeTextPatch>(bad).is_err(),
@@ -268,9 +271,28 @@ fn linear_time_on_pathological_brackets_and_ui_templates() {
     assert_eq!(tokens.len(), 1);
     assert_eq!(tokens[0].name, "Root.GetName");
 
+    // 50k unclosed '[' followed by a single quote must also stay linear.
+    let quoted_brackets = format!("{}'", "[".repeat(50_000));
+    assert!(technical_insertions(&quoted_brackets).is_empty());
+
+    // Empty __file_structure__ restoring hundreds of keys runs one group pass, not O(n²).
+    let mut big_git = String::from("l_russian:\n");
+    for i in 0..500 {
+        big_git.push_str(&format!(" K{i}:0 \"Значение {i}\"\n"));
+    }
+    let mut empty_struct: LocalisationVariant = IndexMap::new();
+    empty_struct.insert(FILE_STRUCTURE_KEY.into(), Some(String::new()));
+    let restored = project_localisation_variant(&big_git, Some(&empty_struct));
+    assert!(restored.contains("K499:0 \"Значение 499\""));
+
     let catalog = UiCatalog::global();
     let nasty = format!("Заменить {0} и {0} или {0} ({0}) — {0}", " — ".repeat(200));
     let _ = catalog.ui_message(UiLanguage::En, &nasty);
+
+    // Split surrogate in selection is not treated as whitespace-only.
+    let surrogate_sel =
+        ai_sentences_in_range("One.\u{2028} 😀", 4, 7, ProofreadingLanguage::English);
+    assert!(surrogate_sel.is_empty());
 }
 
 #[test]

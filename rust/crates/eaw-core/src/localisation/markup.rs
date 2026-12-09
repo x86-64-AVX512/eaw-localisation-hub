@@ -179,8 +179,9 @@ fn scan_icon_body(after_pound: &str) -> Option<&str> {
 }
 
 /// Scans for the matching `]` of a `[` at `start`, populating `memo` for all
-/// nested `[` encountered when no quotes were entered (preventing O(n²) on
-/// long runs of unclosed `[` brackets while preserving exact quote semantics).
+/// nested `[` encountered outside quotes/escapes (so their standalone scan
+/// starts in the exact same state, keeping `technical_insertions` strictly O(n)
+/// even on unclosed `[` followed by quotes).
 fn dynamic_expression_end_memo(
     text: &str,
     start: usize,
@@ -191,8 +192,6 @@ fn dynamic_expression_end_memo(
     }
     let mut stack: Vec<usize> = Vec::new();
     let mut quote: Option<char> = None;
-    let mut saw_quote = false;
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
     let mut chars = text[start..].char_indices().peekable();
     while let Some((rel, ch)) = chars.next() {
         let pos = start + rel;
@@ -207,7 +206,6 @@ fn dynamic_expression_end_memo(
             continue;
         }
         if ch == '\'' || ch == '"' {
-            saw_quote = true;
             quote = Some(ch);
             continue;
         }
@@ -216,28 +214,14 @@ fn dynamic_expression_end_memo(
         } else if ch == ']'
             && let Some(open_pos) = stack.pop()
         {
-            if !saw_quote {
-                pairs.push((open_pos, pos));
-            }
+            memo.insert(open_pos, Some(pos));
             if stack.is_empty() {
-                if !saw_quote {
-                    for (open, close) in pairs {
-                        memo.insert(open, Some(close));
-                    }
-                }
                 return Some(pos);
             }
         }
     }
-    if !saw_quote {
-        for (open, close) in pairs {
-            memo.insert(open, Some(close));
-        }
-        for unclosed in stack {
-            memo.insert(unclosed, None);
-        }
-    } else {
-        memo.insert(start, None);
+    for unclosed in stack {
+        memo.insert(unclosed, None);
     }
     None
 }

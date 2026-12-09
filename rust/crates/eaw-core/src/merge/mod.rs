@@ -304,58 +304,26 @@ fn source_key(key: &str) -> &str {
     parse_occurrence_key(key).map_or(key, |(_, inner)| inner)
 }
 
-fn line_declares_key(text: &str, line_start: usize, key: &str) -> bool {
-    let rest = &text[line_start..];
-    let line_end = rest.find('\n').unwrap_or(rest.len());
-    let line = rest[..line_end]
-        .strip_suffix('\r')
-        .unwrap_or(&rest[..line_end]);
-    declaration_key(line).as_deref() == Some(key)
+fn region_declares_key(region: &str, key: &str) -> bool {
+    region.split('\n').any(|raw| {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        declaration_key(line).as_deref() == Some(key)
+    })
 }
 
 fn later_key_exists(text: &str, start: usize, key: &str) -> bool {
-    if key.is_empty() || start > text.len() {
+    if key.is_empty() || start >= text.len() {
         return false;
     }
-    let mut search_from = start;
-    while let Some(rel) = text[search_from..].find(key) {
-        let index = search_from + rel;
-        let line_start = text[..index].rfind('\n').map_or(0, |p| p + 1);
-        if line_declares_key(text, line_start, key) {
-            return true;
-        }
-        search_from = index + key.len();
-    }
-    false
+    region_declares_key(&text[start..], key)
 }
 
 fn earlier_key_exists(text: &str, end: usize, key: &str) -> bool {
     if key.is_empty() || end == 0 {
         return false;
     }
-    let mut search_end = end.min(text.len());
-    while search_end >= key.len() {
-        let Some(index) = text[..search_end].rfind(key) else {
-            break;
-        };
-        let line_start = text[..index].rfind('\n').map_or(0, |p| p + 1);
-        if line_declares_key(text, line_start, key) {
-            return true;
-        }
-        if index == 0 {
-            break;
-        }
-        let prev_end = index + key.len() - 1;
-        let mut adjusted = prev_end;
-        while adjusted > 0 && !text.is_char_boundary(adjusted) {
-            adjusted -= 1;
-        }
-        if adjusted >= search_end {
-            break;
-        }
-        search_end = adjusted;
-    }
-    false
+    let slice_end = end.min(text.len());
+    region_declares_key(&text[..slice_end], key)
 }
 
 fn single_line_variant(previous_text: &str, current_text: &str) -> Option<LocalisationVariant> {
@@ -607,8 +575,10 @@ fn remove_restored_key_placeholder_in_place(
     template: &Analysis,
     projected: &mut Analysis,
     key: &str,
+    handled_group_keys: &mut IndexSet<String>,
 ) {
-    if git.duplicates.contains(key)
+    if handled_group_keys.contains(key)
+        || git.duplicates.contains(key)
         || template.duplicates.contains(key)
         || projected.duplicates.contains(key)
         || template.lines.contains_key(key)
@@ -747,6 +717,9 @@ fn remove_restored_key_placeholder_in_place(
                 projected
                     .records
                     .splice(projected_start..projected_end, replacement);
+                for group_key in group_keys {
+                    handled_group_keys.insert(group_key);
+                }
                 return;
             }
         }
@@ -868,7 +841,8 @@ fn remove_restored_key_placeholder(
     let git = analyse(git_text);
     let template = analyse(template_text);
     let mut projected = analyse(projected_text);
-    remove_restored_key_placeholder_in_place(&git, &template, &mut projected, key);
+    let mut handled = IndexSet::new();
+    remove_restored_key_placeholder_in_place(&git, &template, &mut projected, key, &mut handled);
     render_records(&projected.records)
 }
 
@@ -1240,12 +1214,14 @@ pub fn project_localisation_variant(
     let git_parsed = analyse(git_text);
     let template_parsed = analyse(template);
     let mut projected_parsed = analyse(&projected);
+    let mut handled_group_keys = IndexSet::new();
     for key in restored_keys {
         remove_restored_key_placeholder_in_place(
             &git_parsed,
             &template_parsed,
             &mut projected_parsed,
             key,
+            &mut handled_group_keys,
         );
     }
     render_records(&projected_parsed.records)

@@ -11,7 +11,7 @@ use crate::CliError;
 const CLI_ROUTE: &str = "/api/cli/v1/";
 const OWNER_TIMEOUT: Duration = Duration::from_secs(3);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(40);
-const MAX_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 48 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Grant<'a> {
