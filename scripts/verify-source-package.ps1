@@ -11,7 +11,8 @@ $checksumPath = "$archivePath.sha256"
 foreach ($relative in @(
     'LICENSE', 'README.md', 'CHANGELOG.md', 'SECURITY.md', 'CONTRIBUTING.md',
     'THIRD_PARTY_NOTICES.md', 'package.json', 'package-lock.json',
-    '.github\workflows\ci.yml', 'docs\RELEASING.md'
+    '.github\workflows\ci.yml', 'docs\RELEASING.md', 'rust\Cargo.toml', 'rust\Cargo.lock', 'rust\.cargo\config.toml',
+    'rust\apps\eaw-review\src\main.rs', 'rust\crates\eaw-win\src\lib.rs', 'rust\crates\yrs-compat\package-lock.json'
 )) {
     if (-not (Test-Path -LiteralPath (Join-Path $packageRoot $relative) -PathType Leaf)) {
         throw "Source package is missing $relative"
@@ -20,6 +21,7 @@ foreach ($relative in @(
 
 foreach ($relative in @(
     'apps\agent\review-web', 'data', 'dist', 'node_modules', 'output',
+    'rust\target', 'rust\crates\yrs-compat\node_modules',
     'deploy\.env', 'deploy\backups', 'deploy\rollbacks', 'deploy\docker-compose.override.yml', 'deploy\docker-compose.override.yaml', 'deploy\compose.override.yml', 'deploy\compose.override.yaml'
 )) {
     if (Test-Path -LiteralPath (Join-Path $packageRoot $relative)) {

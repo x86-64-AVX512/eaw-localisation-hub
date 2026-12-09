@@ -18,6 +18,7 @@ $required = @(
     'Launch EaW Hub Agent.cmd',
     'Launch EaW Hub Review.cmd',
     'eaw-hub.cmd',
+    'eaw-hub.exe',
     'Launch EaW Hub Admin.cmd',
     'Launch EaW Hub Team Management.cmd',
     'apps\agent\src\main.mjs',
@@ -51,7 +52,6 @@ $required = @(
     'scripts\set-backup-passphrase.ps1',
     'scripts\manage-server.mjs',
     'review\EaWReview.exe',
-    'review\WebView2Loader.dll',
     'apps\agent\review-web\index.html',
     'apps\agent\review-web\app.js',
     'apps\agent\review-web\app.css',
@@ -74,6 +74,9 @@ if ($updaterBytes.Length -lt 3 -or $updaterBytes[0] -ne 0xEF -or
 if (Test-Path -LiteralPath (Join-Path $packageRoot 'plugin')) {
     throw 'Client package must not contain the removed Notepad++ plugin.'
 }
+if (Test-Path -LiteralPath (Join-Path $packageRoot 'review\WebView2Loader.dll')) {
+    throw 'Client package contains an obsolete WebView2 loader DLL.'
+}
 $version = (Get-Content -LiteralPath (Join-Path $packageRoot 'VERSION') -Raw -Encoding utf8).Trim()
 if ($version -ne $expectedVersion) { throw "Unexpected client package version: $version" }
 if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf)) { throw "Client archive is missing: $archivePath" }
@@ -82,6 +85,23 @@ if (-not (Test-Path -LiteralPath $checksumPath -PathType Leaf)) { throw "Client 
 $expectedHash = ((Get-Content -LiteralPath $checksumPath -Raw) -split '\s+')[0]
 $actualHash = Get-EawFileSha256 -LiteralPath $archivePath
 if ($expectedHash -ne $actualHash) { throw 'Client archive checksum does not match.' }
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archive = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
+try {
+    foreach ($executable in @('eaw-hub.exe', 'review/EaWReview.exe')) {
+        $entry = $archive.Entries | Where-Object { $_.FullName.Replace('\', '/') -ceq $executable }
+        if (-not $entry -or $entry.Length -le 0) { throw "Client archive is missing $executable" }
+    }
+    if ($archive.Entries | Where-Object { $_.Name -ieq 'WebView2Loader.dll' }) {
+        throw 'Client archive contains an obsolete WebView2 loader DLL.'
+    }
+} finally { $archive.Dispose() }
 & (Join-Path $packageRoot 'node.exe') (Join-Path $PSScriptRoot 'check-node-runtime.mjs')
 if ($LASTEXITCODE -ne 0) { throw 'Packaged Node.js failed the security baseline.' }
+$help = & (Join-Path $packageRoot 'eaw-hub.exe') --help --json
+if ($LASTEXITCODE -ne 0) { throw 'Packaged eaw-hub.exe failed its help command.' }
+$payload = $help | ConvertFrom-Json
+if (-not $payload.ok -or $payload.data.help -notmatch '^Usage: eaw-hub ') {
+    throw 'Packaged eaw-hub.exe returned an unexpected help response.'
+}
 Write-Output "[client-package-smoke] verified $($required.Count) required artifact(s)"

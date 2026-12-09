@@ -14,8 +14,11 @@ EaW Localisation Hub is licensed under GPL-2.0-only. It uses or redistributes th
 | ws | WebSocket transport | MIT | <https://github.com/websockets/ws> |
 | ssh2 and its dependencies | Deployer SSH/SFTP transport | MIT-compatible licenses recorded in package metadata | <https://github.com/mscdex/ssh2> |
 | esbuild | Review web bundling | MIT | <https://github.com/evanw/esbuild> |
+| windows-rs | Windows and COM bindings | MIT or Apache-2.0 | <https://github.com/microsoft/windows-rs> |
+| webview2-com | Review Host COM bindings | MIT | <https://github.com/wravery/webview2-rs> |
+| Microsoft WebView2 Loader | Statically linked Review Host bootstrapper | Microsoft WebView2 SDK license | <https://www.nuget.org/packages/Microsoft.Web.WebView2/License> |
 | Caddy | Optional TLS reverse proxy Docker image | Apache-2.0 | <https://github.com/caddyserver/caddy> |
 
-The distributable packages retain dependency license files. The bundled Node.js runtime is accompanied by the complete `LICENSE` file from the exact Node.js distribution used for the build. `package-lock.json` records exact JavaScript dependency versions.
+The distributable packages retain dependency license files. The bundled Node.js runtime is accompanied by the complete `LICENSE` file from the exact Node.js distribution used for the build. `package-lock.json` and `rust/Cargo.lock` record exact JavaScript and Rust dependency versions.
 
 Microsoft WebView2 Runtime, GitHub Desktop, Git for Windows, Docker and Inno Setup are external prerequisites or build tools and are not relicensed by this project.

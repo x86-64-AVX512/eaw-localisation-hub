@@ -33,9 +33,30 @@ jobs:
       - name: Install exact dependencies
         run: npm ci
 
-      - name: Install pinned Zig toolchain
-        shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bootstrap-zig.ps1
+      - name: Install Yjs compatibility fixture
+        run: npm ci --prefix rust/crates/yrs-compat
+
+      - name: Set up stable Rust (MSVC)
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable-x86_64-pc-windows-msvc
+
+      - name: Check Rust formatting
+        working-directory: rust
+        run: cargo fmt --check
+
+      - name: Lint Rust workspace
+        working-directory: rust
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test Rust workspace
+        working-directory: rust
+        run: cargo test --locked
+
+      - name: Build native CLI for integration tests
+        working-directory: rust
+        run: cargo build --release --locked --package eaw-cli
 
       - name: Audit public repository contents
         run: npm run check:publication

@@ -9,6 +9,17 @@ $runtimeCheck = Join-Path $PSScriptRoot 'check-node-runtime.mjs'
 if ($LASTEXITCODE -ne 0) { throw 'Refusing to package an unsafe Node.js runtime.' }
 $version = (Get-Content -LiteralPath (Join-Path $projectRoot 'VERSION') -Raw -Encoding utf8).Trim()
 if ($version -cnotmatch '^\d+\.\d+\.\d+-beta\.\d+$') { throw "Invalid client version: $version" }
+$nodeLicense = Join-Path (Split-Path -Parent $node) 'LICENSE'
+if (-not (Test-Path -LiteralPath $nodeLicense -PathType Leaf)) { throw "Bundled Node.js license is missing: $nodeLicense" }
+$rustRoot = Join-Path $projectRoot 'rust'
+$targetRoot = Join-Path $rustRoot 'target'
+Push-Location -LiteralPath $rustRoot
+try {
+    & cargo build --release --locked --target-dir $targetRoot --package eaw-cli
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build eaw-hub.exe.' }
+} finally { Pop-Location }
+$reviewHost = Join-Path $projectRoot 'dist\EawReview\EaWReview.exe'
+if (-not (Test-Path -LiteralPath $reviewHost -PathType Leaf)) { throw 'Build EaWReview.exe with npm run build:review first.' }
 $distRoot = [System.IO.Path]::GetFullPath((Join-Path $projectRoot 'dist'))
 $packageRoot = [System.IO.Path]::GetFullPath((Join-Path $distRoot "EaW-Hub-Client-$version"))
 if (-not $packageRoot.StartsWith($distRoot + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -21,8 +32,6 @@ New-Item -ItemType Directory -Path (Join-Path $packageRoot 'apps'), (Join-Path $
 Copy-Item -LiteralPath $node -Destination (Join-Path $packageRoot 'node.exe')
 & (Join-Path $packageRoot 'node.exe') $runtimeCheck
 if ($LASTEXITCODE -ne 0) { throw 'Packaged Node.js failed the security baseline.' }
-$nodeLicense = Join-Path (Split-Path -Parent $node) 'LICENSE'
-if (-not (Test-Path -LiteralPath $nodeLicense -PathType Leaf)) { throw "Bundled Node.js license is missing: $nodeLicense" }
 Copy-Item -LiteralPath $nodeLicense -Destination (Join-Path $packageRoot 'THIRD-PARTY-NODE-LICENSE.txt')
 Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE') -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $projectRoot 'THIRD_PARTY_NOTICES.md') -Destination $packageRoot
@@ -67,8 +76,10 @@ foreach ($scriptName in @(
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $scriptName) `
         -Destination (Join-Path (Join-Path $packageRoot 'scripts') $scriptName)
 }
-Copy-Item -LiteralPath (Join-Path $projectRoot 'dist\EawReview') `
-    -Destination (Join-Path $packageRoot 'review') -Recurse
+$reviewRoot = Join-Path $packageRoot 'review'
+New-Item -ItemType Directory -Path $reviewRoot -Force | Out-Null
+Copy-Item -LiteralPath $reviewHost -Destination $reviewRoot
+Copy-Item -LiteralPath (Join-Path $targetRoot 'release\eaw-hub.exe') -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $projectRoot 'VERSION') -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $projectRoot 'Launch EaW Hub Agent.cmd') -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $projectRoot 'Launch EaW Hub Review.cmd') -Destination $packageRoot

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile, readdir } from 'node:fs/promises';
+import { access, readFile, readdir } from 'node:fs/promises';
 import test from 'node:test';
 import { DISPLAY_VERSION, SEMVER_VERSION } from '../packages/shared/src/constants.mts';
 
@@ -51,7 +51,15 @@ test('public repository metadata declares GPL-2.0-only and publication safeguard
     const next = workflowLines.slice(index + 1).find((candidate) => candidate.trim());
     assert.ok(next && /^\s*/u.exec(next)[0].length > parent[1].length, `empty mapping at ci.yml:${index + 1}`);
   });
-  assert.match(workflow, /scripts\/bootstrap-zig\.ps1/);
+  assert.match(workflow, /rustup toolchain install stable-x86_64-pc-windows-msvc/);
+  assert.match(workflow, /npm ci --prefix rust\/crates\/yrs-compat/);
+  assert.match(workflow, /cargo fmt --check/);
+  assert.match(workflow, /cargo clippy --locked --all-targets -- -D warnings/);
+  assert.match(workflow, /cargo test --locked/);
+  assert.match(workflow, /cargo build --release --locked --package eaw-cli/);
+  assert.doesNotMatch(workflow, /zig/i);
+  await assert.rejects(access(new URL('../scripts/bootstrap-zig.ps1', import.meta.url)), { code: 'ENOENT' });
+  await assert.rejects(access(new URL('../apps/review-host/src/main.cpp', import.meta.url)), { code: 'ENOENT' });
   assert.match(workflow, /npm run check:publication/);
   assert.match(audit, /Public infrastructure IP detected/);
 
@@ -62,4 +70,20 @@ test('public repository metadata declares GPL-2.0-only and publication safeguard
   );
   assert.doesNotMatch(powershellSources.join('\n'), /\bGet-FileHash\b/u);
   assert.match(powershellSources.join('\n'), /Get-EawFileSha256/u);
+});
+
+test('Windows and source packages carry the Rust client artifacts', async () => {
+  const [host, client, source, check] = await Promise.all([
+    read('scripts/build-review-host.ps1'),
+    read('scripts/build-client-package.ps1'),
+    read('scripts/build-source-package.ps1'),
+    read('scripts/verify-client-package.ps1'),
+  ]);
+  assert.match(host, /cargo build --release --locked[\s\S]+--package eaw-review/u);
+  assert.match(host, /Copy-Item.+eaw-review\.exe/u);
+  assert.match(client, /cargo build --release --locked[\s\S]+--package eaw-cli/u);
+  assert.match(client, /Copy-Item.+eaw-hub\.exe/u);
+  assert.match(check, /'eaw-hub\.exe', 'review\/EaWReview\.exe'/u);
+  assert.match(source, /\$sourceDirectories = .+'rust'/u);
+  assert.match(source, /\$excludedDirectoryNames = .+'target'/u);
 });

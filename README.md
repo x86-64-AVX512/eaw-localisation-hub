@@ -174,10 +174,12 @@ Desktop Agent отвечает за путь репозитория, имя по
 
 ### Ручной запуск защищённого сервера
 
+Для сборки Windows-клиента нужны стабильный Rust `x86_64-pc-windows-msvc`, инструменты MSVC и Windows SDK.
+
 ```powershell
 cd "C:\Users\AVX\Documents\eaw-localisation-hub"
 npm ci
-powershell -ExecutionPolicy Bypass -File .\scripts\bootstrap-zig.ps1
+npm ci --prefix rust/crates/yrs-compat
 npm run check
 ```
 

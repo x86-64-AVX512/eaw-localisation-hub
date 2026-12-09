@@ -32,8 +32,8 @@ foreach ($relative in $rootFiles) {
     }
 }
 
-$sourceDirectories = @('.github', 'apps', 'deploy', 'docs', 'installer', 'packages', 'scripts', 'test')
-$excludedDirectoryNames = @('.git', '.tools', 'backups', 'data', 'dist', 'node_modules', 'review-web', 'rollbacks')
+$sourceDirectories = @('.github', 'apps', 'deploy', 'docs', 'installer', 'packages', 'rust', 'scripts', 'test')
+$excludedDirectoryNames = @('.git', '.tools', 'backups', 'data', 'dist', 'node_modules', 'review-web', 'rollbacks', 'target')
 $excludedFileNames = @('.env', 'auth.json', 'bootstrap-invite.txt', 'docker-compose.override.yml', 'docker-compose.override.yaml', 'compose.override.yml', 'compose.override.yaml')
 foreach ($directoryName in $sourceDirectories) {
     $sourceDirectory = Join-Path $projectRoot $directoryName

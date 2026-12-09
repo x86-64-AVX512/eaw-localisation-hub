@@ -554,14 +554,49 @@ test('Git history, document history, and localisation audit share the compact wr
 });
 
 test('English original uses one reusable foreground native window', () => {
-  const host = source('apps/review-host/src/main.cpp');
-  assert.match(host, /kEnglishWindowTitle/u);
-  assert.match(host, /FragmentParameter\(fragment, L"readOnly"\) == L"english"/u);
-  assert.match(host, /kEnglishMutexName/u);
-  assert.match(host, /EnumWindows\(FindEnglishWindow/u);
-  assert.match(host, /SendMessageTimeoutW\(window, WM_COPYDATA/u);
-  assert.match(host, /case WM_COPYDATA/u);
-  assert.match(host, /SameSignature\(payload\.substr\(0, separator\), SignWindowMessage\(L"navigate", fragment\)\)/u);
-  assert.match(host, /g_webview->Navigate\(g_url\.c_str\(\)\)/u);
-  assert.match(host, /SetWindowPos\(window, HWND_TOPMOST/u);
+  const launch = source('rust/apps/eaw-review/src/launch.rs');
+  const singleton = source('rust/apps/eaw-review/src/singleton.rs');
+  const window = source('rust/apps/eaw-review/src/window.rs');
+  assert.match(launch, /verify\(proof, "navigate", fragment\)/u);
+  assert.match(launch, /verify_slice\(&signature\)/u);
+  assert.match(singleton, /CreateMutexW[\s\S]+EnumWindows\(/u);
+  assert.match(singleton, /QueryFullProcessImageNameW[\s\S]+CompareStringOrdinal\(/u);
+  assert.match(singleton, /SendMessageTimeoutW\([\s\S]+WM_COPYDATA/u);
+  assert.match(window, /WM_COPYDATA =>/u);
+  assert.match(window, /launch\.navigation_fragment\(payload\)/u);
+  assert.match(window, /HWND_TOPMOST[\s\S]+HWND_NOTOPMOST[\s\S]+SetForegroundWindow\(/u);
+});
+
+test('native Review configures navigation, download and permission handlers before opening the agent', () => {
+  const host = source('rust/apps/eaw-review/src/webview.rs');
+  assert.match(
+    host,
+    /apply_settings\(&browser.view\)\?[\s\S]+register_handlers\(&browser.view,[\s\S]+reset_file_permission\(state, &view\)/u,
+  );
+  assert.match(host, /view\.add_NavigationStarting\(&navigation[\s\S]+view\.add_FrameNavigationStarting\(&navigation/u);
+  for (const handler of [
+    'NewWindowRequested',
+    'PermissionRequested',
+    'WebMessageReceived',
+    'DownloadStarting',
+    'LaunchingExternalUriScheme',
+    'WebResourceRequested',
+  ]) {
+    assert.ok(host.includes(`add_${handler}(`));
+  }
+  for (const setting of [
+    'AreDefaultContextMenusEnabled',
+    'AreDevToolsEnabled',
+    'AreHostObjectsAllowed',
+    'IsStatusBarEnabled',
+    'IsGeneralAutofillEnabled',
+    'IsPasswordAutosaveEnabled',
+    'SavesInProfile',
+  ]) {
+    assert.ok(host.includes(`Set${setting}(false)`));
+  }
+  assert.match(
+    host,
+    /AddWebResourceRequestedFilterWithRequestSourceKinds\([\s\S]+COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL/u,
+  );
 });
