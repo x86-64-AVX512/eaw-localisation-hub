@@ -320,4 +320,29 @@ fn classic_batch_rejects_escaped_closing_quote_and_utf16_range_converts_offsets(
     let (start_u16, end_u16) = entries[1].utf16_range(doc).unwrap();
     let expected_start = doc[..doc.find('Б').unwrap()].encode_utf16().count();
     assert_eq!((start_u16, end_u16), (expected_start, expected_start + 1));
+
+    // Non-UTF-8 boundary or non-'[' offset returns None without panicking.
+    assert_eq!(
+        eaw_core::localisation::markup::dynamic_expression_end("Я[x]", 1),
+        None
+    );
+    assert_eq!(
+        eaw_core::localisation::markup::dynamic_expression_end("Я[x]", 2),
+        Some(4)
+    );
+
+    // Trailing space before ':' in '# Оригинал :' still marks original-section.
+    let spaced_orig = parse_key_replacement_batch(
+        "# Оригинал :\nA: \"Hello\"\n# Перевод :\nB: \"Привет\"\n",
+        ReplacementMode::LanguageFiltered,
+        ReplacementLanguage::Russian,
+    );
+    assert_eq!(spaced_orig.entries.len(), 1);
+    assert_eq!(spaced_orig.entries[0].key, "B");
+    let ignored = spaced_orig.ignored_entries.unwrap();
+    assert_eq!(ignored.len(), 1);
+    assert_eq!(
+        ignored[0].reason,
+        eaw_core::localisation::language::IgnoreReason::OriginalSection
+    );
 }

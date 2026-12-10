@@ -1,0 +1,80 @@
+# План переноса EaW Localisation Hub на Rust (ветка `rust`)
+
+Живой документ-трекер миграции. Предназначен для быстрого входа в контекст в любой новой сессии без чтения истории чата.
+
+## Стратегия и приоритеты
+
+1. **Приоритет №1 — клиент (убрать `node.exe` ~80 МБ и `node_modules` из поставки).**
+   Сервер синхронизации и протокол **EHSP 21** (`docs/PROTOCOL.md`) на клиентских этапах не меняются; новый Rust-агент обязан быть полностью совместим с текущим Node.js-сервером и фронтендом Review (`apps/review`).
+2. **Приоритет №2 — убрать PowerShell/WinForms-оболочку клиента** (лаунчеры, трей, окно настроек, админка, апдейтер, `deployer`) в пользу нативного Rust + WebView2.
+3. **Приоритет №3 (позже) — сервер синхронизации (`apps/server`)** на `axum` + `tokio` + `yrs` + `eaw-core` для радикального снижения RAM (сейчас лимит Docker 384 МБ) и удаления Node.js из контейнера.
+4. **Что НЕ переписываем на Rust:**
+   - UI редактора `apps/review` (Monaco + TypeScript + CSS) — остаётся на TS/HTML/CSS внутри WebView2.
+   - Мутирующие/сетевые Git-операции (`fetch`, `checkout`, `sparse-checkout`, `log`, `show`) — остаются через системный `git.exe` (`CREATE_NO_WINDOW`) ради 100% совместимости с GitHub Desktop, `.gitattributes` и credential helpers.
+
+---
+
+## Текущий статус по этапам
+
+### Завершено
+
+- [x] **Этап 1A — Cargo workspace, нативный CLI `eaw-hub.exe` и PoC `yrs` ↔ `yjs`**
+  - Workspace `rust/Cargo.toml` (edition 2024, `unsafe_code = "forbid"` по умолчанию, `+crt-static` в `rust/.cargo/config.toml`).
+  - `rust/apps/eaw-cli` → `eaw-hub.exe`: 1-в-1 замена `apps/agent/src/cli.mjs` (14 команд, loopback-only, `.no_proxy()`, без редиректов, constant-time HMAC `X-EaW-CLI-Owner`, потоковый лимит ответа `48 MiB`, сквозные тесты `test/eaw-hub-native.test.mjs`).
+  - `rust/crates/yrs-compat`: подтверждена 1-в-1 совместимость `yrs 0.28.2` ↔ `yjs 13.6.27` при `OffsetKind::Utf16` (v1-апдейты с кириллицей и emoji, `RelativePosition`/`StickyIndex` с `assoc = 0/-1` + проверка `BranchPtr`, `UndoManager` с `tracked_origins` и 500 мс).
+- [x] **Этап 1B — Нативный `EaWReview.exe`, крейт `eaw-win` и удаление Zig/C++**
+  - `rust/apps/eaw-review` → `EaWReview.exe`: замена `apps/review-host/src/main.cpp`, статическая линковка `WebView2LoaderStatic` и CRT, Per-Monitor DPI V2, тёмная подложка до загрузки, размер окна по work area монитора, все ограничения WebView2 и синглтон английского оригинала.
+  - `rust/crates/eaw-win`: пути `%LOCALAPPDATA%\EaWLocalisationHub`, чтение `ui-language.json`, Windows Credential Manager (`CredReadW`/`CredWriteW`/`CredDeleteW` с `Zeroizing` и очисткой `CredentialBlob`), проверка PID слушателя через `GetExtendedTcpTable`.
+  - Удалены `apps/review-host/` и `scripts/bootstrap-zig.ps1`; CI (`.github/workflows/ci.yml`) и сборка пакетов переведены на Cargo (`--locked`).
+- [x] **Этап 2A — Доменное ядро `rust/crates/eaw-core` (`9cc4604`, `fb52d99`)**
+  - Чистый safe Rust (`unsafe_code = "forbid"`, без `regex`, `flate2` на `rust_backend` `miniz_oxide`, `serde_json/float_roundtrip`).
+  - Перенесены и сверены дифференциальными тестами против `packages/shared/src/*.mts`: `constants`, `permissions`, `text`, `localisation/{keys,records,markup,language,replace}`, `ai_localisation`, `merge/{mod,state,wire}`, `protocol`, `ui_language` (встроенный `en.json`).
+  - Закрыты находки код-ревью: паника перевёрнутых якорей в `merge`, `MultiGzDecoder` + ограничение суммарного размера, линейная сложность в `markup`/`ai_localisation`/`ui_language`/`merge`, `occ:N:` при пробелах перед `:`, path traversal в `is_tracked_relative_path`.
+
+### В работе
+
+- [ ] **Этап 2B — Перенос Desktop Agent (`apps/agent` → `rust/apps/eaw-agent`) и удаление `node.exe`**
+  - [x] **2B-1:** каркас `rust/apps/eaw-agent` (`unsafe_code = "forbid"`), Named Pipe instance lock (`CreateNamedPipeW`) и файловая идентичность (`GetFileInformationByHandle` + `GetFinalPathNameByHandleW`) в `eaw-win`, `tracked_fs` (handle-verified чтение/запись + `.gitattributes`/EOL + атомарная замена без удаления цели при ошибке), `config`, `instance_registry`, обёртка `git` (поиск Git / GitHub Desktop, `history`, `context`, `recovery`), `diff_cache` (gzip JSON + LRU pruning), параллельный индекс ключей (`rayon` + `scripted_localisation` + HOI4 getters), `localisation::analysis`, `localisation::audit`, `localisation::replace_workflow`.
+  - [ ] **2B-2 (следующий):** локальный loopback HTTP/WS сервер (`axum` + `tokio`) для Review со строгим CSP (`frame-src 'self'`), статика `review-web`, `review-endpoint` + `review-host-launch`, `cli-api` / `cli-commands`, `watchAgentSession` + чтение токена напрямую через `eaw-win::credentials`, `repository-sync`, `codex-rpc` / `codex-localisation`.
+  - [ ] **2B-3:** CRDT-клиент и материализация — защищённое декодирование входящих `yrs` v1-апдейтов (защита от глубоко вложенного `Any` и посторонних root-типов), `document-connection`, `document-binding`, `document-delivery`, `document-server-messages`, `document-actions`, `discussion-actions`, `document-view`, `disk-reconciliation`, `personal-document`, `ticket-workflow`, `workspace-transition`, `notify` file watcher.
+  - [ ] **2B-4:** сквозные интеграционные тесты `eaw-agent.exe` против текущего Node-сервера и Review, переключение `scripts/build-client-package.ps1` / `installer/EaWLocalisationHub.iss` на нативный `eaw-agent.exe` и удаление `node.exe` + `node_modules` из клиентской поставки.
+
+### Запланировано далее
+
+- [ ] **Этап 3 — Убрать PowerShell/WinForms-оболочку клиента**
+  - Замена `start-hub.ps1`, `start-review.ps1`, `update-client.ps1`, `credential-store.ps1` на нативный Rust.
+  - Замена WinForms-окон (`start-agent-ui.ps1`, `server-admin-ui.ps1`, `admin-audit-ui.ps1`, `deploy-server-ui.ps1`) на трей (`tray-icon`) + WebView2-окна в едином стиле с Review.
+  - Перенос `apps/deployer` (~390 строк) на `russh` + `russh-sftp`.
+- [ ] **Этап 4 — Сервер синхронизации (`apps/server` → `rust/apps/eaw-server`)**
+  - `axum` + `tokio-tungstenite` + `yrs` (с ограниченным декодером) + `eaw-core` + `scrypt` + минимальный Docker-образ без Node.js.
+  - Совместимость формата `/data` (`auth.json`, `documents/*.yjs` + metadata JSON, `audit/`, `tickets/`).
+
+---
+
+## Обязательные инварианты (не нарушать на всех этапах)
+
+1. **`yrs` всегда с `OffsetKind::Utf16`:** по умолчанию `yrs` считает в UTF-8, а Yjs/Monaco работают в UTF-16.
+2. **Безопасное декодирование CRDT v1:** в `yrs 0.28.2` декодер `Any` рекурсивен — входящие сетевые апдейты в `eaw-agent` (Этап 2B-3) и `eaw-server` (Этап 4) нельзя отдавать напрямую в `Update::decode_v1` без предварительного сканера с лимитом глубины/элементов или изоляции, плюс проверять, что добавляется только root `"content"`.
+3. **Безопасный tracked-file I/O:** строкового фильтра `is_tracked_relative_path` недостаточно — любое чтение/запись локализации обязано открывать файл, проверять каноническую принадлежность корню репозитория и совпадение файловой идентичности (`BY_HANDLE_FILE_INFORMATION`: volume serial + file index) до чтения и перед атомарной заменой.
+4. **Авторизация ≠ проверка роли:** `eaw_core::permissions::document_control_allowed(None, ...)` разрешает операции, когда роли не переданы — `eaw-agent` обязан отдельно требовать подтверждённую `synced.identity` до вызова ролевых предикатов.
+5. **Изоляция Review и локального API:** все HTML-ответы Review обязаны отдавать строгий CSP (`frame-src 'self'`), `127.0.0.1` loopback-only, проверка `Origin` и capability-token, очищенное окружение при запуске `EaWReview.exe` (чтобы `WEBVIEW2_USER_DATA_FOLDER` и аналогичные переменные не переопределяли профиль).
+6. **Дисциплина `unsafe`:** чистые крейты (`eaw-cli`, `eaw-core`, `eaw-agent`, `yrs-compat`) остаются под `unsafe_code = "forbid"`; Win32/COM FFI изолируется в `eaw-win` / `eaw-review` узкими обёртками с комментариями `// SAFETY:`.
+
+---
+
+## Команды проверки
+
+```powershell
+# Rust workspace
+Push-Location rust
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+Pop-Location
+
+# Node / упаковка / публикации
+npm run typecheck
+npm run check:publication
+npm run check:format
+node --test test/eaw-hub-native.test.mjs test/architecture.test.mjs test/publication.test.mjs
+```

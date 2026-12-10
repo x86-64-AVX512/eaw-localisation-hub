@@ -41,9 +41,13 @@ pub struct TechnicalInsertion {
 
 /// Finds the matching `]` for a balanced `[...]` expression starting at `start` (UTF-8 byte offset).
 pub fn dynamic_expression_end(text: &str, start: usize) -> Option<usize> {
+    let slice = text.get(start..)?;
+    if !slice.starts_with('[') {
+        return None;
+    }
     let mut depth = 0usize;
     let mut quote: Option<char> = None;
-    let mut chars = text[start..].char_indices().peekable();
+    let mut chars = slice.char_indices().peekable();
     while let Some((rel, ch)) = chars.next() {
         let pos = start + rel;
         if ch == '\\' {

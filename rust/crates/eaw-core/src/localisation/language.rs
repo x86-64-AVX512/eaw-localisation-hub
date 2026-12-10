@@ -140,7 +140,7 @@ pub fn russian_review_section(line: &str) -> Option<ReviewSection> {
     let trimmed = trim_js(line);
     let after_hash = trimmed.strip_prefix('#')?;
     let body = trim_js(after_hash);
-    let body = body.strip_suffix(':').unwrap_or(body);
+    let body = trim_js(body.strip_suffix(':').unwrap_or(body));
     let lower = body.to_lowercase();
     match lower.as_str() {
         "оригинал" | "original" => Some(ReviewSection::Original),

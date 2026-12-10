@@ -1,0 +1,94 @@
+//! Agent single-instance lock and `agent-instance.json` registration
+//! (`apps/agent/src/instance-registry.mts`).
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+
+use crate::format_utc_iso;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInstanceRecord {
+    pub schema: u32,
+    pub pid: u32,
+    pub started_at: String,
+    pub server: String,
+    pub repository: String,
+    pub version: String,
+}
+
+#[derive(Debug)]
+pub struct AgentInstanceRegistration {
+    pub target: PathBuf,
+    pub record: AgentInstanceRecord,
+}
+
+pub fn instance_registry_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("agent-instance.json")
+}
+
+/// Acquires the OS-enforced exclusive lock for `state_dir`.
+#[cfg(windows)]
+pub fn acquire_instance_lock(
+    state_dir: &Path,
+) -> io::Result<eaw_win::instance_lock::AgentInstanceLock> {
+    eaw_win::instance_lock::AgentInstanceLock::acquire(state_dir)
+}
+
+/// Atomically writes `agent-instance.json` in `state_dir`.
+pub fn register_instance(
+    state_dir: &Path,
+    server: &str,
+    repo: &Path,
+    version: &str,
+) -> io::Result<AgentInstanceRegistration> {
+    let target = instance_registry_path(state_dir);
+    fs::create_dir_all(state_dir)?;
+    let pid = std::process::id();
+    let record = AgentInstanceRecord {
+        schema: 1,
+        pid,
+        started_at: format_utc_iso(SystemTime::now()),
+        server: server.to_owned(),
+        repository: repo.to_string_lossy().into_owned(),
+        version: version.to_owned(),
+    };
+    let mut payload = serde_json::to_string(&record)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    payload.push('\n');
+
+    let tmp = state_dir.join(format!("agent-instance.json.{pid}.tmp"));
+    fs::write(&tmp, payload.as_bytes())?;
+    if let Err(err) = fs::rename(&tmp, &target) {
+        if matches!(
+            err.kind(),
+            io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+        ) {
+            let _ = fs::remove_file(&target);
+            fs::rename(&tmp, &target)?;
+        } else {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    Ok(AgentInstanceRegistration { target, record })
+}
+
+/// Removes `agent-instance.json` only if it still belongs to this process and start time.
+pub fn unregister_instance(registration: &AgentInstanceRegistration) {
+    let Ok(raw) = fs::read_to_string(&registration.target) else {
+        return;
+    };
+    let Ok(current) = serde_json::from_str::<AgentInstanceRecord>(&raw) else {
+        return;
+    };
+    if current.pid == registration.record.pid
+        && current.started_at == registration.record.started_at
+    {
+        let _ = fs::remove_file(&registration.target);
+    }
+}
