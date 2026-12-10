@@ -797,4 +797,172 @@ async fn repository_sync_fast_forwards_clean_branch_and_blocks_dirty_worktree() 
     let blocked = svc.review_status();
     assert_eq!(blocked.status.stage, "blocked");
     assert_eq!(blocked.status.reason.as_deref(), Some("dirty"));
+
+    // Disable automation, run another manual tick -> manual blocked result stays visible
+    // across a subsequent idle tick (matching JS repository-sync.mjs parity).
+    fs::write(
+        sync_dir.join("settings.json"),
+        json!({ "autoFetch": false, "autoPull": false, "intervalMinutes": 5 }).to_string(),
+    )
+    .unwrap();
+    // First tick after turning automation off clears to `disabled`, then a manual update
+    // while automation is off produces `blocked` which survives the next idle tick.
+    svc.tick().await.expect("disable tick");
+    assert_eq!(svc.review_status().status.stage, "disabled");
+    let expected2 = repository_snapshot(&work_b).unwrap();
+    let _ = svc.request_update(&expected2).expect("manual while off");
+    for _ in 0..40 {
+        if !svc.review_status().busy && svc.review_status().status.stage == "blocked" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(svc.review_status().status.stage, "blocked");
+    svc.tick().await.expect("idle tick preserves manual result");
+    assert_eq!(svc.review_status().status.stage, "blocked");
+    assert_eq!(svc.review_status().status.reason.as_deref(), Some("dirty"));
+}
+
+struct SlowCliHub {
+    repo: PathBuf,
+    started_tx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl CliHubAccess for SlowCliHub {
+    fn repository_path(&self) -> PathBuf {
+        self.repo.clone()
+    }
+    fn session_revision(&self) -> u64 {
+        1
+    }
+    fn signed_in_account_id(&self) -> Option<String> {
+        Some("acc-1".into())
+    }
+    fn review_access_allowed(&self) -> bool {
+        true
+    }
+    fn has_hub_token(&self) -> bool {
+        true
+    }
+    fn require_review_access(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn execute_cli_command<'a>(
+        &'a self,
+        _grant: &'a CliGrantRecord,
+        _input: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, CliError>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(tx) = self.started_tx.lock().await.take() {
+                let _ = tx.send(());
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Ok(json!({ "done": true }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn regression_cancel_safety_for_ai_busy_guard_and_cli_in_flight_revocation() {
+    // 1. Cancelling an in-flight AI provider request releases BusyGuard immediately.
+    let delay_ms = Arc::new(AtomicU64::new(500));
+    let app = Router::new()
+        .route(
+            "/models",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({ "data": [{ "id": "deepseek-flash" }] })),
+                )
+            }),
+        )
+        .route(
+            "/chat/completions",
+            post(|State(ms): State<Arc<AtomicU64>>| async move {
+                let wait = ms.load(Ordering::Relaxed);
+                if wait > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                }
+                let content = json!({ "suggestions": [] }).to_string();
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": { "content": content }
+                        }],
+                        "usage": { "prompt_tokens": 5, "completion_tokens": 2 }
+                    })),
+                )
+            }),
+        )
+        .with_state(Arc::clone(&delay_ms));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let assistant = CodexLocalisationAssistant::new(None, Some(format!("http://{addr}/")), None);
+    assistant
+        .set_provider_key(CoreProvider::Deepseek, Some("sk-cancel-test"))
+        .await
+        .expect("set key");
+
+    let req = json!({
+        "mode": "review",
+        "language": "russian",
+        "entries": [{ "key": "k1", "text": "Проверка отмены." }]
+    });
+    // Cancel the first run mid-flight.
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(40),
+        assistant.run(&req, CoreProvider::Deepseek),
+    )
+    .await;
+    assert!(cancelled.is_err());
+
+    // Immediately running a second request must NOT be stuck on `busy == true`.
+    delay_ms.store(0, Ordering::Relaxed);
+    let second = assistant
+        .run(&req, CoreProvider::Deepseek)
+        .await
+        .expect("second run succeeds immediately after cancellation");
+    assert_eq!(second["suggestions"].as_array().unwrap().len(), 0);
+    server_task.abort();
+
+    // 2. Downgrading CLI write -> read immediately aborts an in-flight write command.
+    let tmp = TempDir::new("cli-cancel");
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let slow_hub = Arc::new(SlowCliHub {
+        repo: tmp.path().to_path_buf(),
+        started_tx: tokio::sync::Mutex::new(Some(started_tx)),
+    });
+    let cli = CliApi::new(slow_hub, tmp.path().join("state"));
+    cli.change_settings(Some("write")).await.unwrap();
+    let minted = cli
+        .create_grant(&json!({ "minutes": 15, "label": "abort-test" }), 43210)
+        .await
+        .unwrap();
+    let token = minted["token"].as_str().unwrap().to_owned();
+
+    let cli_exec = cli.clone();
+    let exec_task = tokio::spawn(async move {
+        cli_exec
+            .execute_command(&token, 43210, json!({ "command": "preview" }))
+            .await
+    });
+    started_rx.await.expect("command entered executor");
+    // Downgrade mode to `read` while command is sleeping for 30s -> must abort immediately.
+    cli.change_settings(Some("read")).await.unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(2), exec_task)
+        .await
+        .expect("aborted within 2s")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, "READ_ONLY");
+    assert_eq!(err.status, 403);
 }

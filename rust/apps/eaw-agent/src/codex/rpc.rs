@@ -163,6 +163,7 @@ impl CodexRpc {
         let closed_child = Arc::clone(&closed);
         let pending_child = Arc::clone(&pending);
         let notif_child = notif_tx.clone();
+        let close_tx_holder = Arc::clone(&rpc.close_tx);
         tokio::spawn(async move {
             tokio::select! {
                 _ = close_rx => {
@@ -171,10 +172,11 @@ impl CodexRpc {
                 }
                 _ = child.wait() => {}
             }
-            fail_all(
+            close_and_fail(
                 &closed_child,
                 &pending_child,
                 &notif_child,
+                &close_tx_holder,
                 &codex_failure(""),
             );
             if cleanup_cwd.parent() == Some(std::env::temp_dir().as_path())
@@ -192,11 +194,12 @@ impl CodexRpc {
             }
         });
 
-        // Reader task (bounded per-line read).
+        // Reader task (bounded per-line read; kills child on protocol/size error).
         let closed_reader = Arc::clone(&closed);
         let pending_reader = Arc::clone(&pending);
         let notif_reader = notif_tx;
         let outbound_reader = outbound_tx;
+        let close_tx_reader = Arc::clone(&rpc.close_tx);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::new();
@@ -220,10 +223,11 @@ impl CodexRpc {
                         let take = nl + 1;
                         total += take;
                         if total > MAX_RPC_LINE_BYTES {
-                            fail_all(
+                            close_and_fail(
                                 &closed_reader,
                                 &pending_reader,
                                 &notif_reader,
+                                &close_tx_reader,
                                 "Ответ Codex слишком большой.",
                             );
                             return;
@@ -235,10 +239,11 @@ impl CodexRpc {
                     let len = available.len();
                     total += len;
                     if total > MAX_RPC_LINE_BYTES {
-                        fail_all(
+                        close_and_fail(
                             &closed_reader,
                             &pending_reader,
                             &notif_reader,
+                            &close_tx_reader,
                             "Ответ Codex слишком большой.",
                         );
                         return;
@@ -247,10 +252,11 @@ impl CodexRpc {
                     reader.consume(len);
                 }
                 if eof && buf.is_empty() {
-                    fail_all(
+                    close_and_fail(
                         &closed_reader,
                         &pending_reader,
                         &notif_reader,
+                        &close_tx_reader,
                         &codex_failure(""),
                     );
                     return;
@@ -259,10 +265,11 @@ impl CodexRpc {
                     buf.pop();
                 }
                 let Ok(message) = serde_json::from_slice::<Value>(&buf) else {
-                    fail_all(
+                    close_and_fail(
                         &closed_reader,
                         &pending_reader,
                         &notif_reader,
+                        &close_tx_reader,
                         &codex_failure(""),
                     );
                     return;
@@ -518,28 +525,34 @@ impl CodexRpc {
     }
 
     pub fn close(&self, error_msg: &str) {
-        fail_all(&self.closed, &self.pending, &self.notifications, error_msg);
-        if let Ok(mut guard) = self.close_tx.lock()
-            && let Some(tx) = guard.take()
-        {
-            let _ = tx.send(());
-        }
+        close_and_fail(
+            &self.closed,
+            &self.pending,
+            &self.notifications,
+            &self.close_tx,
+            error_msg,
+        );
     }
 }
 
-fn fail_all(
+fn close_and_fail(
     closed: &AtomicBool,
     pending: &Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     notifications: &broadcast::Sender<Value>,
+    close_tx: &Mutex<Option<oneshot::Sender<()>>>,
     error_msg: &str,
 ) {
-    if closed.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    if let Ok(mut map) = pending.lock() {
-        for (_, tx) in map.drain() {
-            let _ = tx.send(Err(error_msg.to_owned()));
+    if !closed.swap(true, Ordering::AcqRel) {
+        if let Ok(mut map) = pending.lock() {
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err(error_msg.to_owned()));
+            }
         }
+        let _ = notifications.send(json!({ "method": "local/closed", "error": error_msg }));
     }
-    let _ = notifications.send(json!({ "method": "local/closed", "error": error_msg }));
+    if let Ok(mut guard) = close_tx.lock()
+        && let Some(tx) = guard.take()
+    {
+        let _ = tx.send(());
+    }
 }

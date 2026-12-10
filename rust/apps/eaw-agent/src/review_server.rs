@@ -41,7 +41,7 @@ use crate::codex::assistant::CodexLocalisationAssistant;
 use crate::diff_cache::DiffCache;
 use crate::format_utc_iso;
 use crate::git::context::{
-    EnglishOriginalResult, current_git_commit, current_git_commit_async, english_original_at_commit,
+    EnglishOriginalResult, current_git_commit_async, english_original_at_commit,
 };
 use crate::git::history::{file_history_diff, is_valid_commit_sha, list_file_history};
 use crate::git::run_git_sync_bounded;
@@ -240,7 +240,7 @@ struct ReviewServerState {
     repo_sync: Option<RepositorySyncService>,
     assistant: CodexLocalisationAssistant,
     host_launcher: ReviewHostLauncher,
-    key_index: Mutex<CachedKeyIndex>,
+    key_index: Arc<Mutex<CachedKeyIndex>>,
     access_lost_tx: broadcast::Sender<()>,
 }
 
@@ -302,11 +302,11 @@ impl ReviewServerHandle {
             repo_sync,
             assistant,
             host_launcher: ReviewHostLauncher::default(),
-            key_index: Mutex::new(CachedKeyIndex {
+            key_index: Arc::new(Mutex::new(CachedKeyIndex {
                 state: KeyIndexState::default(),
                 snapshot: None,
                 etag: String::new(),
-            }),
+            })),
             access_lost_tx,
         });
 
@@ -369,7 +369,11 @@ impl ReviewServerHandle {
 fn write_discovery(state_dir: &Path, value: &ReviewDiscoveryRecord) -> std::io::Result<PathBuf> {
     fs::create_dir_all(state_dir)?;
     let target = state_dir.join("review-session.json");
-    let temp = state_dir.join(format!("review-session.json.{}.tmp", std::process::id()));
+    let temp = state_dir.join(format!(
+        "review-session.json.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
     struct TmpGuard(Option<PathBuf>);
     impl Drop for TmpGuard {
         fn drop(&mut self) {
@@ -504,10 +508,19 @@ async fn handle_request(
         return status_only(StatusCode::FORBIDDEN);
     }
 
+    if parts.uri.scheme().is_some()
+        || parts.uri.authority().is_some()
+        || !parts.uri.path().starts_with('/')
+    {
+        return status_only(StatusCode::BAD_REQUEST);
+    }
     let full_url_str = format!("http://127.0.0.1:{port}{}", parts.uri);
     let Ok(url) = Url::parse(&full_url_str) else {
         return status_only(StatusCode::BAD_REQUEST);
     };
+    if url.host_str() != Some("127.0.0.1") || url.port() != Some(port) {
+        return status_only(StatusCode::BAD_REQUEST);
+    }
     let pathname = url.path();
     let params = query_params(&url);
     let method = parts.method;
@@ -1017,40 +1030,42 @@ async fn handle_authenticated_api(
         };
     }
 
-    // `/api/localisation-key-index` with ETag / 304
+    // `/api/localisation-key-index` with ETag / 304 (cancel-safe owned lock inside spawn_blocking)
     if pathname == "/api/localisation-key-index" && method == Method::GET {
         let repo_clone = repo.clone();
-        let mut guard = state.key_index.lock().await;
-        let mut state_clone = std::mem::take(&mut guard.state);
-        let refresh = tokio::task::spawn_blocking(move || {
-            let res = state_clone.refresh(&repo_clone);
-            (state_clone, res)
-        })
+        let guard = Arc::clone(&state.key_index).lock_owned().await;
+        let refresh = tokio::task::spawn_blocking(
+            move || -> Result<(LocalisationKeyIndex, String), String> {
+                let mut guard = guard;
+                let (index, changed) = guard
+                    .state
+                    .refresh(&repo_clone)
+                    .map_err(|e| e.to_string())?;
+                if changed || guard.etag.is_empty() {
+                    guard.snapshot = Some(index.clone());
+                    guard.etag = format!("\"{}\"", Uuid::new_v4());
+                }
+                Ok((index, guard.etag.clone()))
+            },
+        )
         .await;
-        let Ok((next_state, res)) = refresh else {
-            return json_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                port,
-                &json!({ "error": "Key index worker failed" }),
-            );
-        };
-        guard.state = next_state;
-        let (index, changed) = match res {
-            Ok(pair) => pair,
-            Err(e) => {
+        let (index, etag) = match refresh {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
                 return json_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     port,
-                    &json!({ "error": e.to_string() }),
+                    &json!({ "error": e }),
+                );
+            }
+            Err(_) => {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    port,
+                    &json!({ "error": "Key index worker failed" }),
                 );
             }
         };
-        if changed || guard.etag.is_empty() {
-            guard.snapshot = Some(index.clone());
-            guard.etag = format!("\"{}\"", Uuid::new_v4());
-        }
-        let etag = guard.etag.clone();
-        drop(guard);
 
         let if_none_match = headers
             .get(header::IF_NONE_MATCH)
@@ -1747,7 +1762,7 @@ async fn handle_ticket_route(
         let outcome = if method == Method::POST {
             match read_json_body(body, 64 * 1024, "Request body is too large").await {
                 Ok(mut v) => {
-                    let base_commit = current_git_commit(&state.options.repo);
+                    let base_commit = current_git_commit_async(&state.options.repo).await;
                     match base_commit {
                         Ok(sha) => {
                             if let Some(obj) = v.as_object_mut() {

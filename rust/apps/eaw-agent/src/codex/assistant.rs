@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eaw_core::ai_localisation::{
@@ -76,6 +77,22 @@ struct Conversation {
     estimated: bool,
 }
 
+struct BusyGuard(Arc<AtomicBool>);
+
+impl BusyGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 struct AssistantState {
     worker: Option<Arc<CodexRpc>>,
     thread_config: Value,
@@ -86,7 +103,6 @@ struct AssistantState {
     login_failed: bool,
     last_generation: Option<Instant>,
     automatic_results: IndexMap<String, Option<CachedCorrection>>,
-    busy: bool,
     closed: bool,
 }
 
@@ -159,6 +175,8 @@ pub struct CodexLocalisationAssistant {
     profile_dir: Option<PathBuf>,
     deepseek: ProofreadingProvider,
     kimi: ProofreadingProvider,
+    busy: Arc<AtomicBool>,
+    start_lock: Arc<Mutex<()>>,
     state: Arc<Mutex<AssistantState>>,
 }
 
@@ -187,6 +205,8 @@ impl CodexLocalisationAssistant {
             profile_dir,
             deepseek: ProofreadingProvider::new(CoreProvider::Deepseek, deepseek_url),
             kimi: ProofreadingProvider::new(CoreProvider::Kimi, kimi_url),
+            busy: Arc::new(AtomicBool::new(false)),
+            start_lock: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(AssistantState {
                 worker: None,
                 thread_config: Value::Object(Default::default()),
@@ -197,7 +217,6 @@ impl CodexLocalisationAssistant {
                 login_failed: false,
                 last_generation: None,
                 automatic_results: IndexMap::new(),
-                busy: false,
                 closed: false,
             })),
         }
@@ -225,29 +244,23 @@ impl CodexLocalisationAssistant {
         let Some(ext) = self.provider(provider) else {
             return Err("Неизвестный провайдер ИИ.".into());
         };
-        {
-            let mut g = self.state.lock().await;
-            if g.closed {
-                return Err("Запрос ИИ отменён.".into());
-            }
-            if g.busy {
-                return Err("Дождитесь завершения текущего запроса ИИ.".into());
-            }
-            g.busy = true;
+        if self.state.lock().await.closed {
+            return Err("Запрос ИИ отменён.".into());
         }
+        let Some(_busy_guard) = BusyGuard::try_acquire(&self.busy) else {
+            return Err("Дождитесь завершения текущего запроса ИИ.".into());
+        };
         let outcome = ext.set_key(key).await;
-        {
+        if outcome.is_ok() {
             let mut g = self.state.lock().await;
-            g.busy = false;
-            if outcome.is_ok() {
-                let prefix = format!("{}\0", provider_name(provider));
-                g.automatic_results.retain(|k, _| !k.starts_with(&prefix));
-            }
+            let prefix = format!("{}\0", provider_name(provider));
+            g.automatic_results.retain(|k, _| !k.starts_with(&prefix));
         }
         outcome
     }
 
     async fn start_worker(&self) -> Result<Arc<CodexRpc>, String> {
+        let _start_guard = self.start_lock.lock().await;
         {
             let g = self.state.lock().await;
             if g.closed {
@@ -347,14 +360,10 @@ impl CodexLocalisationAssistant {
     }
 
     pub async fn usage(&self) -> CodexUsageStatus {
-        let (worker_opt, signed_in, busy, pending) = {
+        let busy = self.busy.load(Ordering::Acquire);
+        let (worker_opt, signed_in, pending) = {
             let g = self.state.lock().await;
-            (
-                g.worker.clone(),
-                g.signed_in,
-                g.busy,
-                g.login_pending_id.is_some(),
-            )
+            (g.worker.clone(), g.signed_in, g.login_pending_id.is_some())
         };
         if let Some(worker) = worker_opt
             && !worker.is_closed()
@@ -392,24 +401,15 @@ impl CodexLocalisationAssistant {
         if self.profile_dir.is_none() {
             return Err("Отдельный профиль Codex для Review недоступен.".into());
         }
-        {
-            let mut g = self.state.lock().await;
-            if g.busy {
-                return Err("Дождитесь завершения текущего запроса ИИ.".into());
-            }
-            g.busy = true;
-        }
-        let outcome = match action {
+        let Some(_busy_guard) = BusyGuard::try_acquire(&self.busy) else {
+            return Err("Дождитесь завершения текущего запроса ИИ.".into());
+        };
+        match action {
             "login" => self.login_codex().await,
             "cancel-login" => self.cancel_codex_login().await,
             "logout" => self.logout_codex().await,
             _ => Err("Неизвестная команда аккаунта Codex.".into()),
-        };
-        {
-            let mut g = self.state.lock().await;
-            g.busy = false;
         }
-        outcome
     }
 
     async fn login_codex(&self) -> Result<CodexAccountStatus, String> {
@@ -418,6 +418,8 @@ impl CodexLocalisationAssistant {
             return Ok(current);
         }
         let worker = self.start_worker().await?;
+        // Subscribe BEFORE `account/login/start` so fast completion notifications are never missed.
+        let mut rx = worker.subscribe();
         let res = worker
             .call(
                 "account/login/start",
@@ -448,11 +450,11 @@ impl CodexLocalisationAssistant {
             return Err(err);
         }
 
-        // Watch completion notification asynchronously.
-        let mut rx = worker.subscribe();
+        // Watch completion notification asynchronously with 5-minute timeout.
         let state = Arc::clone(&self.state);
+        let worker_for_timeout = Arc::clone(&worker);
         tokio::spawn(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(5 * 60), async {
+            let watched = tokio::time::timeout(Duration::from_secs(5 * 60), async {
                 while let Ok(msg) = rx.recv().await {
                     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
                     if method == "local/closed" {
@@ -479,6 +481,14 @@ impl CodexLocalisationAssistant {
                 }
             })
             .await;
+            if watched.is_err() {
+                let mut g = state.lock().await;
+                if g.login_pending_id.as_deref() == Some(login_id.as_str()) {
+                    g.login_pending_id = None;
+                    g.login_failed = true;
+                }
+                worker_for_timeout.close("Превышено время ожидания входа в Codex.");
+            }
         });
 
         self.status().await
@@ -562,7 +572,7 @@ impl CodexLocalisationAssistant {
                     let out = collect_automatic_suggestions(&request, &suggestions_by_text);
                     return Ok(format_run_output(provider, out, 0, None));
                 }
-                if g.busy {
+                if self.busy.load(Ordering::Acquire) {
                     return Ok(json!({ "retryAfterMs": AI_AUTO_INTERVAL_MS }));
                 }
                 if let Some(last) = g.last_generation {
@@ -572,11 +582,14 @@ impl CodexLocalisationAssistant {
                     }
                 }
             }
-            if g.busy {
-                return Err("Дождитесь завершения текущего запроса ИИ.".into());
-            }
-            g.busy = true;
         }
+        let Some(_busy_guard) = BusyGuard::try_acquire(&self.busy) else {
+            return if is_automatic {
+                Ok(json!({ "retryAfterMs": AI_AUTO_INTERVAL_MS }))
+            } else {
+                Err("Дождитесь завершения текущего запроса ИИ.".into())
+            };
+        };
 
         let entries = if is_automatic {
             to_check
@@ -596,46 +609,27 @@ impl CodexLocalisationAssistant {
         }))
         .map_err(|e| e.to_string())?;
 
-        let gen_result = if let Some(ext) = self.provider(provider) {
+        let gen_output = if let Some(ext) = self.provider(provider) {
             {
                 self.state.lock().await.last_generation = Some(Instant::now());
             }
-            ext.generate(&input_json).await
+            ext.generate(&input_json).await?
         } else {
-            self.generate_codex(&input_json).await
+            self.generate_codex(&input_json).await?
         };
 
-        let gen_output = match gen_result {
-            Ok(o) => o,
-            Err(err) => {
-                self.state.lock().await.busy = false;
-                return Err(err);
+        let parsed_json: Value = serde_json::from_str(&gen_output.text).map_err(|_| {
+            if provider == CoreProvider::Codex {
+                "Codex вернул некорректный ответ. Повторите запрос.".to_owned()
+            } else {
+                "Провайдер ИИ вернул некорректный ответ.".to_owned()
             }
-        };
+        })?;
 
-        let parsed_json: Value = match serde_json::from_str(&gen_output.text) {
-            Ok(v) => v,
-            Err(_) => {
-                self.state.lock().await.busy = false;
-                return Err(if provider == CoreProvider::Codex {
-                    "Codex вернул некорректный ответ. Повторите запрос.".into()
-                } else {
-                    "Провайдер ИИ вернул некорректный ответ.".into()
-                });
-            }
-        };
-
-        let validated = match ai_suggestions(&parsed_json, &prompt_req) {
-            Ok(list) => list,
-            Err(err) => {
-                self.state.lock().await.busy = false;
-                return Err(err);
-            }
-        };
+        let validated = ai_suggestions(&parsed_json, &prompt_req)?;
         let duration_ms = started.elapsed().as_millis() as u64;
 
         let mut g = self.state.lock().await;
-        g.busy = false;
         if !is_automatic {
             return Ok(format_run_output(
                 provider,

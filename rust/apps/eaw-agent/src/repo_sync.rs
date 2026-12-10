@@ -382,6 +382,7 @@ impl SyncHubBridge for StandaloneSyncBridge {}
 struct SyncInner {
     status: RepositorySyncStatus,
     settings: RepositorySyncSettings,
+    automation_enabled: bool,
     active_block: String,
     alert_id: String,
     last_checked_at: String,
@@ -457,6 +458,7 @@ impl RepositorySyncService {
             bridge,
             inner: Arc::new(Mutex::new(SyncInner {
                 status: initial_status,
+                automation_enabled: settings.auto_fetch || settings.auto_pull,
                 settings,
                 active_block: String::new(),
                 alert_id: String::new(),
@@ -534,7 +536,7 @@ impl RepositorySyncService {
 
         let svc = self.clone();
         tokio::spawn(async move {
-            let _ = svc.tick().await;
+            let _ = svc.tick_wait().await;
         });
         Ok(id)
     }
@@ -631,9 +633,21 @@ impl RepositorySyncService {
     }
 
     pub async fn tick(&self) -> Result<(), String> {
-        let Ok(_op_guard) = self.op_lock.try_lock() else {
+        let Ok(op_guard) = self.op_lock.try_lock() else {
             return Ok(());
         };
+        self.run_locked_tick(op_guard).await
+    }
+
+    async fn tick_wait(&self) -> Result<(), String> {
+        let op_guard = self.op_lock.lock().await;
+        self.run_locked_tick(op_guard).await
+    }
+
+    async fn run_locked_tick(
+        &self,
+        op_guard: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<(), String> {
         {
             let mut g = self.inner.lock().expect("sync inner lock");
             if g.stopped || self.bridge.is_closing() {
@@ -642,19 +656,27 @@ impl RepositorySyncService {
             g.in_flight = true;
         }
         let outcome = self.run_check().await;
+        if outcome.is_err() {
+            self.publish("error", None, Some("error"), None, None);
+        }
         {
             let mut g = self.inner.lock().expect("sync inner lock");
-            g.in_flight = false;
             if g.status.stage != "blocked"
                 || !matches!(g.status.reason.as_deref(), Some("syncing" | "saving"))
             {
                 g.pending_manual_checkout = None;
             }
+            g.in_flight = false;
         }
-        if outcome.is_err() {
-            self.publish("error", None, Some("error"), None, None);
-        }
+        drop(op_guard);
         outcome
+    }
+
+    async fn snapshot_async(&self) -> Result<RepositorySnapshot, String> {
+        let repo = self.repo.clone();
+        tokio::task::spawn_blocking(move || repository_snapshot(&repo))
+            .await
+            .map_err(|_| "Git snapshot task failed".to_owned())?
     }
 
     async fn run_check(&self) -> Result<(), String> {
@@ -662,9 +684,11 @@ impl RepositorySyncService {
             read_json_file(&self.directory.join("settings.json")).as_ref(),
         );
         let req_json = read_json_file(&self.directory.join("request.json"));
-        let (manual_action, expected_manual) = {
+        let (manual_action, expected_manual, was_automated, prev_stage) = {
             let mut g = self.inner.lock().expect("sync inner lock");
+            let was_auto = g.automation_enabled;
             g.settings = settings.clone();
+            g.automation_enabled = settings.auto_fetch || settings.auto_pull;
             let fresh = req_json.as_ref().and_then(|v| {
                 let id = v.get("id")?.as_str()?;
                 let pid = v.get("pid")?.as_u64()? as u32;
@@ -684,23 +708,43 @@ impl RepositorySyncService {
             {
                 g.last_request_id = id.to_owned();
             }
-            if let Some((id, action)) = fresh {
+            let pair = if let Some((id, action)) = fresh {
                 g.current_request_id = id;
                 (Some(action), g.pending_manual_checkout.clone())
             } else if g.pending_manual_checkout.is_some() {
                 (Some("update".to_owned()), g.pending_manual_checkout.clone())
             } else {
                 (None, None)
-            }
+            };
+            (pair.0, pair.1, was_auto, g.status.stage.clone())
         };
 
         let automation = settings.auto_fetch || settings.auto_pull;
         if !automation && manual_action.is_none() {
-            self.publish("disabled", None, Some("disabled"), None, None);
+            // Preserve the last manual result when automation was already disabled (JS parity).
+            if was_automated
+                || matches!(
+                    prev_stage.as_str(),
+                    "idle" | "disabled" | "checking" | "fetching" | "updating"
+                )
+            {
+                self.publish("disabled", None, Some("disabled"), None, None);
+            } else {
+                let updated = {
+                    let mut g = self.inner.lock().expect("sync inner lock");
+                    g.status.updated_at = format_utc_iso(SystemTime::now());
+                    g.status.settings = settings;
+                    g.status.clone()
+                };
+                let _ = write_json_atomic(
+                    &self.directory.join("status.json"),
+                    &serde_json::to_value(&updated).unwrap_or_default(),
+                );
+            }
             return Ok(());
         }
 
-        let Ok(checkout) = repository_snapshot(&self.repo) else {
+        let Ok(checkout) = self.snapshot_async().await else {
             self.publish("blocked", None, Some("changed"), None, None);
             return Ok(());
         };
@@ -786,21 +830,32 @@ impl RepositorySyncService {
             self.publish("error", Some(&checkout), Some("error"), None, None);
             return Ok(());
         }
-        if !checkout.same_checkout(&repository_snapshot(&self.repo)?) {
+        if !checkout.same_checkout(&self.snapshot_async().await?) {
             self.publish("blocked", Some(&checkout), Some("changed"), None, None);
             return Ok(());
         }
 
-        let target_spec = format!("{}^{{commit}}", checkout.upstream);
-        let target = run_sync_git(&self.repo, &["rev-parse", "--verify", &target_spec])?;
-        let range = format!("{}...{target}", checkout.head);
-        let counts_raw =
-            run_sync_git(&self.repo, &["rev-list", "--left-right", "--count", &range])?;
-        let mut nums = counts_raw
-            .split_whitespace()
-            .filter_map(|s| s.parse::<u64>().ok());
-        let ahead = nums.next().unwrap_or(0);
-        let behind = nums.next().unwrap_or(0);
+        let repo_counts = self.repo.clone();
+        let upstream_ref = checkout.upstream.clone();
+        let head_sha = checkout.head.clone();
+        let (target, ahead, behind) =
+            tokio::task::spawn_blocking(move || -> Result<(String, u64, u64), String> {
+                let target_spec = format!("{upstream_ref}^{{commit}}");
+                let target = run_sync_git(&repo_counts, &["rev-parse", "--verify", &target_spec])?;
+                let range = format!("{head_sha}...{target}");
+                let counts_raw = run_sync_git(
+                    &repo_counts,
+                    &["rev-list", "--left-right", "--count", &range],
+                )?;
+                let mut nums = counts_raw
+                    .split_whitespace()
+                    .filter_map(|s| s.parse::<u64>().ok());
+                let ahead = nums.next().unwrap_or(0);
+                let behind = nums.next().unwrap_or(0);
+                Ok((target, ahead, behind))
+            })
+            .await
+            .map_err(|_| "Git rev-list task failed".to_owned())??;
 
         if behind == 0 {
             self.publish("current", Some(&checkout), None, Some(ahead), Some(0));
@@ -829,7 +884,10 @@ impl RepositorySyncService {
             return Ok(());
         }
 
-        let blocker = self.current_blocker()?;
+        let svc_blocker = self.clone();
+        let blocker = tokio::task::spawn_blocking(move || svc_blocker.current_blocker())
+            .await
+            .map_err(|_| "Worktree check task failed".to_owned())??;
         if !blocker.is_empty() {
             self.publish(
                 "blocked",
@@ -854,7 +912,7 @@ impl RepositorySyncService {
             );
             return Ok(());
         }
-        if !checkout.same_checkout(&repository_snapshot(&self.repo)?) {
+        if !checkout.same_checkout(&self.snapshot_async().await?) {
             self.publish(
                 "blocked",
                 Some(&checkout),
@@ -865,37 +923,44 @@ impl RepositorySyncService {
             return Ok(());
         }
 
+        let repo_merge = self.repo.clone();
         let disabled_hooks = format!(
             "core.hooksPath={}",
             self.directory.join("disabled-hooks").display()
         );
-        let merge_res = run_git_sync_non_interactive(
-            &[
-                "-c",
-                &disabled_hooks,
-                "-c",
-                "submodule.recurse=false",
-                "-c",
-                "merge.autoStash=false",
-                "merge",
-                "--ff-only",
-                "--no-autostash",
-                "--no-overwrite-ignore",
-                "--no-edit",
-                &target,
-            ],
-            &self.repo,
-            MAX_SYNC_GIT_STDOUT,
-        );
-        let after = repository_snapshot(&self.repo)?;
+        let target_merge = target.clone();
+        let (merge_ok, after) =
+            tokio::task::spawn_blocking(move || -> Result<(bool, RepositorySnapshot), String> {
+                let merge_res = run_git_sync_non_interactive(
+                    &[
+                        "-c",
+                        &disabled_hooks,
+                        "-c",
+                        "submodule.recurse=false",
+                        "-c",
+                        "merge.autoStash=false",
+                        "merge",
+                        "--ff-only",
+                        "--no-autostash",
+                        "--no-overwrite-ignore",
+                        "--no-edit",
+                        &target_merge,
+                    ],
+                    &repo_merge,
+                    MAX_SYNC_GIT_STDOUT,
+                );
+                let after = repository_snapshot(&repo_merge)?;
+                Ok((merge_res.is_ok_and(|o| o.status == 0), after))
+            })
+            .await
+            .map_err(|_| "Git merge task failed".to_owned())??;
+
         let updated = after.head != checkout.head;
         if updated {
             clear_tracked_line_ending_preferences();
             self.bridge.on_fast_forward_completed(&after.head);
         }
-        let succeeded = merge_res.is_ok_and(|o| o.status == 0)
-            && after.head == target
-            && after.branch == checkout.branch;
+        let succeeded = merge_ok && after.head == target && after.branch == checkout.branch;
         if succeeded {
             self.publish("updated", Some(&after), None, Some(ahead), Some(0));
         } else {

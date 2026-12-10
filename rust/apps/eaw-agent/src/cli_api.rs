@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
 use crate::format_utc_iso;
@@ -163,6 +163,23 @@ pub struct CliGrantRecord {
     pub expires_at: SystemTime,
 }
 
+struct LiveGrant {
+    record: CliGrantRecord,
+    revoked_tx: watch::Sender<bool>,
+    write_revoked_tx: watch::Sender<bool>,
+}
+
+impl LiveGrant {
+    fn revoke(&self) {
+        let _ = self.revoked_tx.send(true);
+        let _ = self.write_revoked_tx.send(true);
+    }
+
+    fn revoke_write(&self) {
+        let _ = self.write_revoked_tx.send(true);
+    }
+}
+
 impl CliGrantRecord {
     pub fn summary(&self) -> CliGrantSummary {
         CliGrantSummary {
@@ -198,7 +215,7 @@ pub trait CliHubAccess: Send + Sync {
 struct CliState {
     mode: CliMode,
     settings_revision: u64,
-    grants: HashMap<String, CliGrantRecord>,
+    grants: HashMap<String, LiveGrant>,
     closed: bool,
 }
 
@@ -245,7 +262,13 @@ impl CliApi {
         let removed: Vec<String> = {
             let mut g = self.state.lock().expect("cli state lock");
             g.closed = true;
-            g.grants.drain().map(|(id, _)| id).collect()
+            g.grants
+                .drain()
+                .map(|(id, live)| {
+                    live.revoke();
+                    id
+                })
+                .collect()
         };
         for id in removed {
             self.hub.remove_cli_grant(&id);
@@ -255,39 +278,57 @@ impl CliApi {
     pub fn clear_grants(&self) {
         let removed: Vec<String> = {
             let mut g = self.state.lock().expect("cli state lock");
-            g.grants.drain().map(|(id, _)| id).collect()
+            g.grants
+                .drain()
+                .map(|(id, live)| {
+                    live.revoke();
+                    id
+                })
+                .collect()
         };
         for id in removed {
             self.hub.remove_cli_grant(&id);
         }
     }
 
-    fn lookup_locked(&self, g: &mut CliState, id: &str) -> Option<CliGrantRecord> {
+    fn lookup_locked(
+        &self,
+        g: &mut CliState,
+        id: &str,
+    ) -> Option<(CliGrantRecord, watch::Receiver<bool>, watch::Receiver<bool>)> {
         let now = SystemTime::now();
         let current_session = self.hub.session_revision();
         let current_account = self.hub.signed_in_account_id();
         let access_ok = self.hub.review_access_allowed();
 
-        let expired = g.grants.get(id).is_some_and(|grant| {
+        let expired = g.grants.get(id).is_some_and(|live| {
             g.mode == CliMode::Off
-                || grant.expires_at <= now
-                || grant.session_revision != current_session
-                || current_account.as_deref() != Some(grant.account.as_str())
+                || live.record.expires_at <= now
+                || live.record.session_revision != current_session
+                || current_account.as_deref() != Some(live.record.account.as_str())
                 || !access_ok
         });
         if expired {
-            g.grants.remove(id);
+            if let Some(live) = g.grants.remove(id) {
+                live.revoke();
+            }
             self.hub.remove_cli_grant(id);
             return None;
         }
-        g.grants.get(id).cloned()
+        g.grants.get(id).map(|live| {
+            (
+                live.record.clone(),
+                live.revoked_tx.subscribe(),
+                live.write_revoked_tx.subscribe(),
+            )
+        })
     }
 
     fn prune_grants_locked(&self, g: &mut CliState) -> Vec<CliGrantSummary> {
         let ids: Vec<String> = g.grants.keys().cloned().collect();
         let mut live = Vec::new();
         for id in ids {
-            if let Some(grant) = self.lookup_locked(g, &id) {
+            if let Some((grant, _, _)) = self.lookup_locked(g, &id) {
                 live.push(grant.summary());
             }
         }
@@ -314,7 +355,7 @@ impl CliApi {
                 400,
             ));
         };
-        let _guard = self.settings_lock.lock().await;
+        let guard = Arc::clone(&self.settings_lock).lock_owned().await;
         {
             let mut g = self.state.lock().expect("cli state lock");
             if g.mode == new_mode {
@@ -333,57 +374,79 @@ impl CliApi {
             CliMode::Read => "read",
             CliMode::Write => "write",
         };
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            fs::create_dir_all(&state_dir)?;
-            let temp = state_dir.join(format!("cli-access.json.{}.tmp", Uuid::new_v4()));
-            struct TmpGuard(Option<PathBuf>);
-            impl Drop for TmpGuard {
-                fn drop(&mut self) {
-                    if let Some(p) = &self.0 {
-                        let _ = fs::remove_file(p);
+        let state_ref = Arc::clone(&self.state);
+        let hub_ref = Arc::clone(&self.hub);
+        let snapshot =
+            tokio::task::spawn_blocking(move || -> Result<CliSettingsSnapshot, CliError> {
+                let _guard = guard;
+                fs::create_dir_all(&state_dir).map_err(|_| {
+                    CliError::new("REQUEST_FAILED", "Could not persist CLI settings.", 500)
+                })?;
+                let temp = state_dir.join(format!("cli-access.json.{}.tmp", Uuid::new_v4()));
+                struct TmpGuard(Option<PathBuf>);
+                impl Drop for TmpGuard {
+                    fn drop(&mut self) {
+                        if let Some(p) = &self.0 {
+                            let _ = fs::remove_file(p);
+                        }
                     }
                 }
-            }
-            let mut cleanup = TmpGuard(Some(temp.clone()));
-            {
-                let mut f = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&temp)?;
-                f.write_all(json!({ "mode": mode_str }).to_string().as_bytes())?;
-            }
-            fs::rename(&temp, &settings_path)?;
-            cleanup.0 = None;
-            Ok(())
-        })
-        .await
-        .map_err(|_| CliError::new("REQUEST_FAILED", "Could not persist CLI settings.", 500))?
-        .map_err(|_| CliError::new("REQUEST_FAILED", "Could not persist CLI settings.", 500))?;
+                let mut cleanup = TmpGuard(Some(temp.clone()));
+                {
+                    let mut f = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&temp)
+                        .map_err(|_| {
+                            CliError::new("REQUEST_FAILED", "Could not persist CLI settings.", 500)
+                        })?;
+                    f.write_all(json!({ "mode": mode_str }).to_string().as_bytes())
+                        .map_err(|_| {
+                            CliError::new("REQUEST_FAILED", "Could not persist CLI settings.", 500)
+                        })?;
+                }
+                fs::rename(&temp, &settings_path).map_err(|_| {
+                    CliError::new("REQUEST_FAILED", "Could not persist CLI settings.", 500)
+                })?;
+                cleanup.0 = None;
 
-        let mut removed_for_downgrade = Vec::new();
-        let snapshot = {
-            let mut g = self.state.lock().expect("cli state lock");
-            g.mode = new_mode;
-            g.settings_revision += 1;
-            if new_mode == CliMode::Off {
-                removed_for_downgrade.extend(g.grants.drain().map(|(id, _)| id));
-            } else if new_mode == CliMode::Read {
-                for grant in g.grants.values_mut() {
-                    if grant.scope == CliScope::Propose {
-                        grant.scope = CliScope::Read;
-                        removed_for_downgrade.push(grant.id.clone());
+                let mut removed_for_downgrade = Vec::new();
+                let grants_out = {
+                    let mut g = state_ref.lock().expect("cli state lock");
+                    g.mode = new_mode;
+                    g.settings_revision += 1;
+                    if new_mode == CliMode::Off {
+                        for (id, live) in g.grants.drain() {
+                            live.revoke();
+                            removed_for_downgrade.push(id);
+                        }
+                    } else if new_mode == CliMode::Read {
+                        for live in g.grants.values_mut() {
+                            if live.record.scope == CliScope::Propose {
+                                live.record.scope = CliScope::Read;
+                                live.revoke_write();
+                                removed_for_downgrade.push(live.record.id.clone());
+                            }
+                        }
                     }
+                    g.grants
+                        .values()
+                        .map(|l| l.record.summary())
+                        .collect::<Vec<_>>()
+                };
+                for id in removed_for_downgrade {
+                    hub_ref.remove_cli_grant(&id);
                 }
-            }
-            let grants = self.prune_grants_locked(&mut g);
-            CliSettingsSnapshot {
-                mode: g.mode,
-                grants,
-            }
-        };
-        for id in removed_for_downgrade {
-            self.hub.remove_cli_grant(&id);
-        }
+                Ok(CliSettingsSnapshot {
+                    mode: new_mode,
+                    grants: grants_out,
+                })
+            })
+            .await
+            .map_err(|_| {
+                CliError::new("REQUEST_FAILED", "Could not persist CLI settings.", 500)
+            })??;
+
         Ok(snapshot)
     }
 
@@ -399,7 +462,12 @@ impl CliApi {
         };
         let existed = {
             let mut g = self.state.lock().expect("cli state lock");
-            g.grants.remove(id).is_some()
+            if let Some(live) = g.grants.remove(id) {
+                live.revoke();
+                true
+            } else {
+                false
+            }
         };
         if existed {
             self.hub.remove_cli_grant(id);
@@ -522,7 +590,16 @@ impl CliApi {
             expires_at: SystemTime::now() + Duration::from_secs(minutes * 60),
         };
         let summary = grant.summary();
-        g.grants.insert(id.clone(), grant);
+        let (revoked_tx, _) = watch::channel(false);
+        let (write_revoked_tx, _) = watch::channel(false);
+        g.grants.insert(
+            id.clone(),
+            LiveGrant {
+                record: grant,
+                revoked_tx,
+                write_revoked_tx,
+            },
+        );
         Ok(json!({
             "id": summary.id,
             "scope": summary.scope,
@@ -559,17 +636,18 @@ impl CliApi {
         }
         Ok(self
             .lookup_locked(&mut g, id)
-            .map(|grant| cli_proof(&grant.digest, id, nonce)))
+            .map(|(grant, _, _)| cli_proof(&grant.digest, id, nonce)))
     }
 
-    /// Executes `POST /api/cli/v1/command` after authenticating bearer token & grant scope.
+    /// Executes `POST /api/cli/v1/command` after authenticating bearer token & grant scope,
+    /// aborting immediately if the grant is revoked or downgraded while in-flight.
     pub async fn execute_command(
         &self,
         bearer: &str,
         port: u16,
         input: Value,
     ) -> Result<Value, CliError> {
-        let grant = {
+        let (grant, mut revoked_rx, mut write_revoked_rx) = {
             let mut g = self.state.lock().expect("cli state lock");
             if g.closed {
                 return Err(CliError::new(
@@ -593,7 +671,7 @@ impl CliApi {
                     401,
                 ));
             };
-            let Some(grant) = self.lookup_locked(&mut g, &parsed.id) else {
+            let Some((grant, rev_rx, w_rx)) = self.lookup_locked(&mut g, &parsed.id) else {
                 return Err(CliError::new(
                     "GRANT_REQUIRED",
                     "A valid CLI grant is required.",
@@ -609,7 +687,7 @@ impl CliApi {
                     401,
                 ));
             }
-            grant
+            (grant, rev_rx, w_rx)
         };
 
         let Ok(_permit) = self.request_slots.try_acquire() else {
@@ -633,7 +711,7 @@ impl CliApi {
         );
         {
             let mut g = self.state.lock().expect("cli state lock");
-            let Some(live) = self.lookup_locked(&mut g, &grant.id) else {
+            let Some((live, _, _)) = self.lookup_locked(&mut g, &grant.id) else {
                 return Err(CliError::new(
                     "GRANT_REVOKED",
                     "This grant has expired or was revoked.",
@@ -649,12 +727,37 @@ impl CliApi {
             }
         }
 
-        let result = self.hub.execute_cli_command(&grant, input).await?;
+        let cmd_fut = self.hub.execute_cli_command(&grant, input);
+        let result = tokio::select! {
+            res = cmd_fut => res?,
+            _ = async {
+                while !*revoked_rx.borrow() {
+                    if revoked_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {
+                return Err(CliError::new(
+                    "GRANT_REVOKED",
+                    "This grant has expired or was revoked.",
+                    401,
+                ));
+            }
+            _ = async {
+                while !*write_revoked_rx.borrow() {
+                    if write_revoked_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }, if is_write => {
+                return Err(CliError::new("READ_ONLY", "CLI is now read-only.", 403));
+            }
+        };
 
         // Re-verify grant is still active after command finishes.
         {
             let mut g = self.state.lock().expect("cli state lock");
-            let Some(live) = self.lookup_locked(&mut g, &grant.id) else {
+            let Some((live, _, _)) = self.lookup_locked(&mut g, &grant.id) else {
                 return Err(CliError::new(
                     "GRANT_REVOKED",
                     "This grant has expired or was revoked.",
