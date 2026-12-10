@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use axum::Router;
@@ -31,7 +32,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use url::Url;
 use uuid::Uuid;
 
@@ -67,6 +68,7 @@ const WS_MUX_CHANNEL_CAPACITY: usize = 128;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const WS_SLEEP_PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
+const CLI_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn static_asset_for_path(pathname: &str) -> Option<(&'static str, &'static str)> {
     match pathname {
@@ -151,10 +153,17 @@ pub trait ReviewHubBackend: Send + Sync {
         None
     }
 
+    fn session_revision(&self) -> u64 {
+        0
+    }
+
+    /// Asserts the repository checkout matches the canonical Hub branch/HEAD.
+    /// Returns `Ok(Some(verified_sha))` when bound to a live Hub session so
+    /// callers can pin subsequent writes to that exact commit without a gap.
     fn assert_canonical_git_head(
         &self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
-        Box::pin(async { Ok(()) })
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn auth_request(
@@ -266,6 +275,9 @@ struct ReviewServerState {
     host_launcher: ReviewHostLauncher,
     key_index: Arc<Mutex<CachedKeyIndex>>,
     access_epoch_tx: watch::Sender<u64>,
+    closing: AtomicBool,
+    active_ws: AtomicUsize,
+    ws_drained: Notify,
 }
 
 pub struct ReviewServerHandle {
@@ -332,6 +344,9 @@ impl ReviewServerHandle {
                 etag: String::new(),
             })),
             access_epoch_tx,
+            closing: AtomicBool::new(false),
+            active_ws: AtomicUsize::new(0),
+            ws_drained: Notify::new(),
         });
 
         let app = Router::new()
@@ -373,15 +388,14 @@ impl ReviewServerHandle {
     }
 
     pub async fn close(mut self) {
+        // 1. Stop accepting new HTTP/WS connections immediately BEFORE awaiting
+        //    any background services so no fresh socket can slip past shutdown.
+        self.state.closing.store(true, Ordering::Release);
         self.state.cli.close();
         self.state.host_launcher.close();
         self.state
             .access_epoch_tx
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-        if let Some(sync) = &self.state.repo_sync {
-            sync.close().await;
-        }
-        self.state.assistant.close().await;
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -393,6 +407,21 @@ impl ReviewServerHandle {
             task.abort();
             let _ = task.await;
         }
+        // Wait briefly for active WebSocket tasks to send their Close frames and exit.
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while self.state.active_ws.load(Ordering::Acquire) > 0 {
+                let notified = self.state.ws_drained.notified();
+                if self.state.active_ws.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
+        if let Some(sync) = &self.state.repo_sync {
+            sync.close().await;
+        }
+        self.state.assistant.close().await;
         let _ = fs::remove_file(&self.discovery_path);
     }
 }
@@ -513,6 +542,9 @@ async fn handle_ws_upgrade(
     Query(params): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    if state.closing.load(Ordering::Acquire) {
+        return status_only(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let port = state.port;
     let query_token = params.get("token").map(String::as_str).unwrap_or("");
     if !request_is_loopback(peer, &headers, port)
@@ -533,6 +565,9 @@ async fn handle_request(
     State(state): State<Arc<ReviewServerState>>,
     req: Request<Body>,
 ) -> Response {
+    if state.closing.load(Ordering::Acquire) {
+        return status_only(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let port = state.port;
     let (parts, body) = req.into_parts();
     if !request_is_loopback(peer, &parts.headers, port) {
@@ -853,16 +888,31 @@ async fn handle_cli_route(
         );
     }
 
-    // Authenticate grant & reserve a concurrency slot BEFORE reading the request body.
-    let auth = match state.cli.authenticate_command(bearer, port) {
+    // Authenticate grant & reserve a concurrency slot BEFORE reading the request body,
+    // and abort body reading immediately if the grant is revoked, expires, or stalls.
+    let mut auth = match state.cli.authenticate_command(bearer, port) {
         Ok(auth) => auth,
         Err(err) => return cli_err(err, None),
     };
-    let input =
-        match read_json_body(body, MAX_COMMAND_BODY_BYTES, "Request body is too large").await {
-            Ok(v) => v,
-            Err(msg) => return cli_err(CliError::new("INVALID_ARGUMENT", msg, 400), None),
-        };
+    let input = tokio::select! {
+        biased;
+        err = auth.wait_revoked_or_expired() => return cli_err(err, None),
+        res = tokio::time::timeout(
+            CLI_BODY_READ_TIMEOUT,
+            read_json_body(body, MAX_COMMAND_BODY_BYTES, "Request body is too large"),
+        ) => {
+            match res {
+                Ok(Ok(v)) => v,
+                Ok(Err(msg)) => return cli_err(CliError::new("INVALID_ARGUMENT", msg, 400), None),
+                Err(_) => {
+                    return cli_err(
+                        CliError::new("INVALID_ARGUMENT", "Timed out reading CLI request body.", 408),
+                        None,
+                    );
+                }
+            }
+        }
+    };
     let req_id = if input.get("command").and_then(Value::as_str) == Some("submit") {
         input.get("plan").and_then(Value::as_str).map(str::to_owned)
     } else {
@@ -1340,12 +1390,17 @@ async fn handle_authenticated_api(
                 &json!({ "error": "Требуется подтверждённая сессия Hub." }),
             );
         };
-        if let Err(e) = state.backend.assert_canonical_git_head().await {
-            return json_response(StatusCode::CONFLICT, port, &json!({ "error": e }));
-        }
-        let verified_head = match current_git_commit_async(repo).await {
+        let verified_session_rev = state.backend.session_revision();
+        let canonical_head = match state.backend.assert_canonical_git_head().await {
             Ok(head) => head,
             Err(e) => return json_response(StatusCode::CONFLICT, port, &json!({ "error": e })),
+        };
+        let verified_head = match canonical_head {
+            Some(sha) => sha,
+            None => match current_git_commit_async(repo).await {
+                Ok(head) => head,
+                Err(e) => return json_response(StatusCode::CONFLICT, port, &json!({ "error": e })),
+            },
         };
         let input = parsed
             .get("input")
@@ -1368,8 +1423,12 @@ async fn handle_authenticated_api(
                 lang,
                 mode,
                 move |actual_rel| {
-                    if backend_clone.review_access_denied() {
-                        return Err("Сессия Hub была завершена перед записью файла.".into());
+                    if backend_clone.review_access_denied()
+                        || backend_clone.session_revision() != verified_session_rev
+                    {
+                        return Err(
+                            "Сессия Hub была завершена или изменена перед записью файла.".into(),
+                        );
                     }
                     let live_roles = backend_clone
                         .actor_roles()
@@ -1944,11 +2003,11 @@ async fn handle_ticket_route(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let withdraw = state.backend.expect_ticket_removal(
+                    let mut withdraw = WithdrawGuard(Some(state.backend.expect_ticket_removal(
                         id,
                         Some(&remaining),
                         "Ticket file removed",
-                    );
+                    )));
                     let res = state
                         .backend
                         .auth_request(
@@ -1957,8 +2016,8 @@ async fn handle_ticket_route(
                             Some(v.to_string()),
                         )
                         .await;
-                    if res.is_err() {
-                        withdraw();
+                    if res.is_ok() {
+                        withdraw.disarm();
                     }
                     res
                 }
@@ -1966,15 +2025,17 @@ async fn handle_ticket_route(
             }
         }
         (None, Method::DELETE) => {
-            let withdraw = state
-                .backend
-                .expect_ticket_removal(id, None, "Ticket deleted");
+            let mut withdraw = WithdrawGuard(Some(state.backend.expect_ticket_removal(
+                id,
+                None,
+                "Ticket deleted",
+            )));
             let res = state
                 .backend
                 .auth_request(format!("/api/tickets/{id}"), Method::DELETE, None)
                 .await;
-            if res.is_err() {
-                withdraw();
+            if res.is_ok() {
+                withdraw.disarm();
             }
             res
         }
@@ -2077,22 +2138,82 @@ fn valid_session_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+struct WithdrawGuard(Option<Box<dyn FnOnce() + Send>>);
+
+impl WithdrawGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for WithdrawGuard {
+    fn drop(&mut self) {
+        if let Some(cb) = self.0.take() {
+            cb();
+        }
+    }
+}
+
+struct ActiveWsGuard {
+    state: Arc<ReviewServerState>,
+}
+
+impl ActiveWsGuard {
+    fn enter(state: &Arc<ReviewServerState>) -> Self {
+        state.active_ws.fetch_add(1, Ordering::AcqRel);
+        Self {
+            state: Arc::clone(state),
+        }
+    }
+}
+
+impl Drop for ActiveWsGuard {
+    fn drop(&mut self) {
+        if self.state.active_ws.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.state.ws_drained.notify_waiters();
+        }
+    }
+}
+
 struct MuxChannel {
     tx: mpsc::Sender<Value>,
     forwarder: tokio::task::JoinHandle<()>,
+    sleep_task: Option<tokio::task::JoinHandle<()>>,
     epoch: u64,
+}
+
+impl MuxChannel {
+    fn cancel_sleep(&mut self) {
+        if let Some(task) = self.sleep_task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl Drop for MuxChannel {
     fn drop(&mut self) {
+        self.cancel_sleep();
         self.forwarder.abort();
     }
+}
+
+struct SleepOutcome {
+    session_id: String,
+    epoch: u64,
+    allowed: bool,
 }
 
 enum MuxStep {
     Continue,
     Invalid,
-    AccessLost,
+    Backpressure,
+}
+
+async fn send_control_frame(out_tx: &mpsc::Sender<Value>, msg: Value) -> bool {
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, out_tx.send(msg)).await,
+        Ok(Ok(()))
+    )
 }
 
 async fn wait_access_lost(access_rx: &mut watch::Receiver<u64>, initial_epoch: u64) {
@@ -2107,11 +2228,12 @@ async fn wait_access_lost(access_rx: &mut watch::Receiver<u64>, initial_epoch: u
 }
 
 async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, multiplex: bool) {
-    // Subscribe BEFORE checking `review_access_denied()` so an access-loss
-    // notification fired concurrently can never be missed.
+    let _active_guard = ActiveWsGuard::enter(&state);
+    // Subscribe BEFORE checking `closing` and `review_access_denied()` so an
+    // access-loss or shutdown signal fired concurrently can never be missed.
     let mut access_rx = state.access_epoch_tx.subscribe();
     let initial_epoch = *access_rx.borrow();
-    if state.backend.review_access_denied() {
+    if state.closing.load(Ordering::Acquire) || state.backend.review_access_denied() {
         let _ = tokio::time::timeout(
             WS_CLOSE_DRAIN_TIMEOUT,
             socket.send(WsMessage::Close(Some(CloseFrame {
@@ -2124,24 +2246,47 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
     }
 
     let (out_tx, mut out_rx) = mpsc::channel::<Value>(WS_OUTBOUND_CAPACITY);
+    let (stop_tx, mut stop_rx) = oneshot::channel::<Option<(u16, &'static str)>>();
+    let (mux_dropped_tx, mut mux_dropped_rx) = mpsc::channel::<String>(32);
+    let (sleep_done_tx, mut sleep_done_rx) = mpsc::channel::<SleepOutcome>(32);
     let (mut ws_sink, mut ws_stream) = socket.split();
 
     let mut writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            if let Ok(text) = serde_json::to_string(&msg)
-                && !matches!(
-                    tokio::time::timeout(
-                        WS_SEND_TIMEOUT,
-                        ws_sink.send(WsMessage::Text(text.into()))
-                    )
-                    .await,
-                    Ok(Ok(()))
-                )
-            {
-                break;
+        let close_code = loop {
+            tokio::select! {
+                biased;
+                stop = &mut stop_rx => {
+                    break stop.ok().flatten();
+                }
+                msg = out_rx.recv() => {
+                    let Some(msg) = msg else {
+                        break None;
+                    };
+                    if let Ok(text) = serde_json::to_string(&msg)
+                        && !matches!(
+                            tokio::time::timeout(
+                                WS_SEND_TIMEOUT,
+                                ws_sink.send(WsMessage::Text(text.into()))
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        )
+                    {
+                        break None;
+                    }
+                }
             }
+        };
+        if let Some((code, reason)) = close_code {
+            let _ = tokio::time::timeout(
+                WS_CLOSE_DRAIN_TIMEOUT,
+                ws_sink.send(WsMessage::Close(Some(CloseFrame {
+                    code,
+                    reason: reason.into(),
+                }))),
+            )
+            .await;
         }
-        ws_sink
     });
 
     let mut mux_sessions: HashMap<String, MuxChannel> = HashMap::new();
@@ -2154,6 +2299,39 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
             _ = wait_access_lost(&mut access_rx, initial_epoch) => {
                 close_code = Some((REVIEW_SESSION_CLOSED, "Hub session ended"));
                 break;
+            }
+            Some(dropped_id) = mux_dropped_rx.recv() => {
+                if mux_sessions.contains_key(&dropped_id) {
+                    close_code = Some((1011, "Outbound queue stalled"));
+                    break;
+                }
+            }
+            Some(outcome) = sleep_done_rx.recv() => {
+                let Some(ch) = mux_sessions.get_mut(&outcome.session_id) else {
+                    continue;
+                };
+                if ch.epoch != outcome.epoch {
+                    continue;
+                }
+                ch.sleep_task = None;
+                let still_inactive = active_session.as_str() != outcome.session_id;
+                let frame = if outcome.allowed && still_inactive {
+                    mux_sessions.remove(&outcome.session_id);
+                    json!({
+                        "type": "reviewSessionClosed",
+                        "sessionId": outcome.session_id,
+                        "reason": "sleep"
+                    })
+                } else {
+                    json!({
+                        "type": "reviewSessionSleepDenied",
+                        "sessionId": outcome.session_id
+                    })
+                };
+                if !send_control_frame(&out_tx, frame).await {
+                    close_code = Some((1011, "Outbound queue stalled"));
+                    break;
+                }
             }
             frame = ws_stream.next() => {
                 let Some(frame) = frame else {
@@ -2173,18 +2351,20 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
                                 &text,
                                 &state,
                                 &out_tx,
+                                &mux_dropped_tx,
+                                &sleep_done_tx,
                                 &mut mux_sessions,
                                 &mut active_session,
-                                &mut access_rx,
-                                initial_epoch,
-                            ).await {
+                            )
+                            .await
+                            {
                                 MuxStep::Continue => {}
                                 MuxStep::Invalid => {
                                     close_code = Some((1008, "Invalid workspace command"));
                                     break;
                                 }
-                                MuxStep::AccessLost => {
-                                    close_code = Some((REVIEW_SESSION_CLOSED, "Hub session ended"));
+                                MuxStep::Backpressure => {
+                                    close_code = Some((1011, "Outbound queue stalled"));
                                     break;
                                 }
                             }
@@ -2223,35 +2403,24 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
         state.backend.on_review_session_deactivate(&active_session);
     }
     mux_sessions.clear();
+    let _ = stop_tx.send(close_code);
     drop(out_tx);
-    match tokio::time::timeout(WS_CLOSE_DRAIN_TIMEOUT, &mut writer).await {
-        Ok(Ok(mut sink)) => {
-            if let Some((code, reason)) = close_code {
-                let _ = tokio::time::timeout(
-                    WS_CLOSE_DRAIN_TIMEOUT,
-                    sink.send(WsMessage::Close(Some(CloseFrame {
-                        code,
-                        reason: reason.into(),
-                    }))),
-                )
-                .await;
-            }
-        }
-        Ok(Err(_)) => {}
-        Err(_) => {
-            writer.abort();
-        }
+    if tokio::time::timeout(WS_CLOSE_DRAIN_TIMEOUT * 2, &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
     }
 }
 
 async fn handle_multiplex_frame(
     text: &str,
-    state: &ReviewServerState,
+    state: &Arc<ReviewServerState>,
     out_tx: &mpsc::Sender<Value>,
+    mux_dropped_tx: &mpsc::Sender<String>,
+    sleep_done_tx: &mpsc::Sender<SleepOutcome>,
     sessions: &mut HashMap<String, MuxChannel>,
     active: &mut String,
-    access_rx: &mut watch::Receiver<u64>,
-    initial_epoch: u64,
 ) -> MuxStep {
     let Ok(frame) = serde_json::from_str::<Value>(text) else {
         return MuxStep::Invalid;
@@ -2278,6 +2447,7 @@ async fn handle_multiplex_frame(
                 }
                 *active = id.to_owned();
                 if let Some(ch) = sessions.get_mut(id) {
+                    ch.cancel_sleep();
                     ch.epoch = ch.epoch.wrapping_add(1);
                 }
             }
@@ -2288,15 +2458,24 @@ async fn handle_multiplex_frame(
                 return MuxStep::Continue;
             }
             if sessions.len() >= MAX_MULTIPLEX_CHANNELS {
-                let _ = out_tx.try_send(json!({
-                    "type": "reviewSessionClosed",
-                    "sessionId": id,
-                    "reason": "limit"
-                }));
-                return MuxStep::Continue;
+                let sent = send_control_frame(
+                    out_tx,
+                    json!({
+                        "type": "reviewSessionClosed",
+                        "sessionId": id,
+                        "reason": "limit"
+                    }),
+                )
+                .await;
+                return if sent {
+                    MuxStep::Continue
+                } else {
+                    MuxStep::Backpressure
+                };
             }
             let (ch_tx, mut ch_rx) = mpsc::channel::<Value>(WS_MUX_CHANNEL_CAPACITY);
             let out_clone = out_tx.clone();
+            let dropped_clone = mux_dropped_tx.clone();
             let id_owned = id.to_owned();
             let forwarder = tokio::spawn(async move {
                 while let Some(msg) = ch_rx.recv().await {
@@ -2309,6 +2488,7 @@ async fn handle_multiplex_frame(
                         tokio::time::timeout(WS_SEND_TIMEOUT, out_clone.send(wrapped)).await,
                         Ok(Ok(()))
                     ) {
+                        let _ = dropped_clone.try_send(id_owned);
                         break;
                     }
                 }
@@ -2318,10 +2498,19 @@ async fn handle_multiplex_frame(
                 MuxChannel {
                     tx: ch_tx,
                     forwarder,
+                    sleep_task: None,
                     epoch: 1,
                 },
             );
-            let _ = out_tx.try_send(json!({ "type": "reviewSessionOpened", "sessionId": id }));
+            if !send_control_frame(
+                out_tx,
+                json!({ "type": "reviewSessionOpened", "sessionId": id }),
+            )
+            .await
+            {
+                sessions.remove(id);
+                return MuxStep::Backpressure;
+            }
             MuxStep::Continue
         }
         "close" => {
@@ -2329,12 +2518,18 @@ async fn handle_multiplex_frame(
                 state.backend.on_review_session_deactivate(id);
                 active.clear();
             }
-            if sessions.remove(id).is_some() {
-                let _ = out_tx.try_send(json!({
-                    "type": "reviewSessionClosed",
-                    "sessionId": id,
-                    "reason": "closed"
-                }));
+            if sessions.remove(id).is_some()
+                && !send_control_frame(
+                    out_tx,
+                    json!({
+                        "type": "reviewSessionClosed",
+                        "sessionId": id,
+                        "reason": "closed"
+                    }),
+                )
+                .await
+            {
+                return MuxStep::Backpressure;
             }
             MuxStep::Continue
         }
@@ -2351,6 +2546,7 @@ async fn handle_multiplex_frame(
                 return MuxStep::Invalid;
             }
             if msg_type == "activate" {
+                ch.cancel_sleep();
                 ch.epoch = ch.epoch.wrapping_add(1);
             }
             state
@@ -2359,41 +2555,46 @@ async fn handle_multiplex_frame(
             MuxStep::Continue
         }
         "sleep" => {
-            let Some(expected_epoch) = sessions.get(id).map(|c| c.epoch) else {
+            let Some(ch) = sessions.get_mut(id) else {
                 return MuxStep::Continue;
             };
             if active.as_str() == id {
-                let _ = out_tx.try_send(json!({
-                    "type": "reviewSessionSleepDenied",
-                    "sessionId": id
-                }));
-                return MuxStep::Continue;
+                let sent = send_control_frame(
+                    out_tx,
+                    json!({
+                        "type": "reviewSessionSleepDenied",
+                        "sessionId": id
+                    }),
+                )
+                .await;
+                return if sent {
+                    MuxStep::Continue
+                } else {
+                    MuxStep::Backpressure
+                };
             }
-            let prep_fut = state.backend.prepare_review_session_sleep(id);
-            let can_sleep = tokio::select! {
-                biased;
-                _ = wait_access_lost(access_rx, initial_epoch) => {
-                    return MuxStep::AccessLost;
-                }
-                res = tokio::time::timeout(WS_SLEEP_PREPARE_TIMEOUT, prep_fut) => {
-                    res.unwrap_or(false)
-                }
-            };
-            let still_same_gen = active.as_str() != id
-                && sessions.get(id).is_some_and(|c| c.epoch == expected_epoch);
-            if can_sleep && still_same_gen {
-                sessions.remove(id);
-                let _ = out_tx.try_send(json!({
-                    "type": "reviewSessionClosed",
-                    "sessionId": id,
-                    "reason": "sleep"
-                }));
-            } else {
-                let _ = out_tx.try_send(json!({
-                    "type": "reviewSessionSleepDenied",
-                    "sessionId": id
-                }));
-            }
+            // Spawn sleep preparation asynchronously so incoming `select` or
+            // `close` frames continue to be read immediately and cancel sleep.
+            ch.cancel_sleep();
+            let expected_epoch = ch.epoch;
+            let state_clone = Arc::clone(state);
+            let done_tx = sleep_done_tx.clone();
+            let sid = id.to_owned();
+            ch.sleep_task = Some(tokio::spawn(async move {
+                let allowed = tokio::time::timeout(
+                    WS_SLEEP_PREPARE_TIMEOUT,
+                    state_clone.backend.prepare_review_session_sleep(&sid),
+                )
+                .await
+                .unwrap_or(false);
+                let _ = done_tx
+                    .send(SleepOutcome {
+                        session_id: sid,
+                        epoch: expected_epoch,
+                        allowed,
+                    })
+                    .await;
+            }));
             MuxStep::Continue
         }
         _ => MuxStep::Invalid,

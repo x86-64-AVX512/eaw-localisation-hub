@@ -10,7 +10,7 @@ use std::time::Duration;
 use eaw_core::constants::DISPLAY_VERSION;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::provider::{GenerationOutput, TokenUsage};
 
@@ -65,6 +65,7 @@ pub struct CodexRpc {
     pending: PendingCalls,
     notifications: broadcast::Sender<Value>,
     close_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    done_rx: watch::Receiver<bool>,
 }
 
 impl CodexRpc {
@@ -126,6 +127,7 @@ impl CodexRpc {
         let (notif_tx, _) = broadcast::channel::<Value>(256);
         let closed = Arc::new(AtomicBool::new(false));
         let (close_tx, close_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = watch::channel(false);
 
         let rpc = Arc::new(Self {
             cwd: cwd.clone(),
@@ -135,6 +137,7 @@ impl CodexRpc {
             pending: Arc::clone(&pending),
             notifications: notif_tx.clone(),
             close_tx: Arc::new(Mutex::new(Some(close_tx))),
+            done_rx,
         });
 
         // Writer task.
@@ -192,6 +195,7 @@ impl CodexRpc {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
+            let _ = done_tx.send(true);
         });
 
         // Reader task (bounded per-line read; kills child on protocol/size error).
@@ -532,6 +536,19 @@ impl CodexRpc {
             &self.close_tx,
             error_msg,
         );
+    }
+
+    /// Waits for the child process to exit and its temporary working directory to be cleaned up.
+    pub async fn wait_closed(&self) {
+        let mut rx = self.done_rx.clone();
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
     }
 }
 

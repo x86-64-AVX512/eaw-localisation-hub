@@ -453,7 +453,7 @@ where
                         .map_err(|msg| TrackedFsError::OutsideScope(msg.to_owned()))?;
                     authorize_commit(actual_rel).map_err(TrackedFsError::OutsideScope)
                 },
-                || true,
+                || authorize_commit(&file.path).is_ok(),
             )
             .map_err(|err| match err {
                 TrackedFsError::ExternalChange(_) => {

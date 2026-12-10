@@ -95,6 +95,7 @@ impl Drop for BusyGuard {
 
 struct AssistantState {
     worker: Option<Arc<CodexRpc>>,
+    starting_worker: Option<Arc<CodexRpc>>,
     thread_config: Value,
     conversation: Option<Conversation>,
     last_rate_limits: Option<ReviewRateLimits>,
@@ -210,6 +211,7 @@ impl CodexLocalisationAssistant {
             start_lock: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(AssistantState {
                 worker: None,
+                starting_worker: None,
                 thread_config: Value::Object(Default::default()),
                 conversation: None,
                 last_rate_limits: None,
@@ -300,16 +302,41 @@ impl CodexLocalisationAssistant {
         // Once spawned, CodexRpc's child lifecycle task owns temp cwd cleanup.
         cwd_guard.0 = None;
 
+        // Register the starting worker immediately so concurrent `close()` can
+        // stop it and await full process + cwd cleanup.
+        {
+            let mut g = self.state.lock().await;
+            if g.closed {
+                worker.close("Запрос ИИ отменён.");
+                worker.wait_closed().await;
+                return Err("Запрос ИИ отменён.".into());
+            }
+            g.starting_worker = Some(Arc::clone(&worker));
+        }
+
         // If this async startup is cancelled mid-flight, close the spawned worker immediately.
-        struct WorkerInitGuard(Option<Arc<CodexRpc>>);
+        struct WorkerInitGuard {
+            worker: Option<Arc<CodexRpc>>,
+            state: Arc<Mutex<AssistantState>>,
+        }
         impl Drop for WorkerInitGuard {
             fn drop(&mut self) {
-                if let Some(w) = self.0.take() {
+                if let Some(w) = self.worker.take() {
                     w.close("Запрос ИИ отменён.");
+                    if let Ok(mut g) = self.state.try_lock()
+                        && g.starting_worker
+                            .as_ref()
+                            .is_some_and(|s| Arc::ptr_eq(s, &w))
+                    {
+                        g.starting_worker = None;
+                    }
                 }
             }
         }
-        let mut init_guard = WorkerInitGuard(Some(Arc::clone(&worker)));
+        let mut init_guard = WorkerInitGuard {
+            worker: Some(Arc::clone(&worker)),
+            state: Arc::clone(&self.state),
+        };
 
         worker.initialise().await?;
         let settings = worker
@@ -336,10 +363,16 @@ impl CodexLocalisationAssistant {
         thread_cfg.insert("mcp_servers".into(), Value::Object(mcp_disable));
 
         let mut g = self.state.lock().await;
+        if g.starting_worker
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &worker))
+        {
+            g.starting_worker = None;
+        }
         if g.closed {
             return Err("Запрос ИИ отменён.".into());
         }
-        init_guard.0 = None;
+        init_guard.worker = None;
         g.worker = Some(Arc::clone(&worker));
         g.thread_config = Value::Object(thread_cfg);
         Ok(worker)
@@ -476,7 +509,56 @@ impl CodexLocalisationAssistant {
         let worker_for_watch = Arc::clone(&worker);
         let watcher = tokio::spawn(async move {
             let watched = tokio::time::timeout(Duration::from_secs(5 * 60), async {
-                while let Ok(msg) = rx.recv().await {
+                loop {
+                    let msg = match rx.recv().await {
+                        Ok(msg) => msg,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let Ok(raw) = worker_for_watch
+                                .call(
+                                    "account/read",
+                                    Some(json!({ "refreshToken": false })),
+                                    Duration::from_secs(5),
+                                )
+                                .await
+                            {
+                                let email = raw
+                                    .get("account")
+                                    .and_then(|a| a.get("email"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim();
+                                if !email.is_empty() {
+                                    let mut g = state.lock().await;
+                                    let same_worker = g
+                                        .worker
+                                        .as_ref()
+                                        .is_some_and(|w| Arc::ptr_eq(w, &worker_for_watch));
+                                    if same_worker
+                                        && g.login_pending_id.as_deref() == Some(login_id.as_str())
+                                    {
+                                        g.login_pending_id = None;
+                                        g.login_failed = false;
+                                    }
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            let mut g = state.lock().await;
+                            let same_worker = g
+                                .worker
+                                .as_ref()
+                                .is_some_and(|w| Arc::ptr_eq(w, &worker_for_watch));
+                            if same_worker
+                                && g.login_pending_id.as_deref() == Some(login_id.as_str())
+                            {
+                                g.login_pending_id = None;
+                                g.login_failed = true;
+                            }
+                            break;
+                        }
+                    };
                     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
                     if method == "local/closed" {
                         let mut g = state.lock().await;
@@ -825,18 +907,27 @@ impl CodexLocalisationAssistant {
     }
 
     pub async fn close(&self) {
-        let (worker, watcher) = {
+        let (worker, starting, watcher) = {
             let mut g = self.state.lock().await;
             g.closed = true;
             g.conversation = None;
             g.login_pending_id = None;
-            (g.worker.take(), g.login_watcher.take())
+            (
+                g.worker.take(),
+                g.starting_worker.take(),
+                g.login_watcher.take(),
+            )
         };
         if let Some(w) = watcher {
             w.abort();
         }
         if let Some(w) = worker {
             w.close("Запрос ИИ отменён.");
+            w.wait_closed().await;
+        }
+        if let Some(w) = starting {
+            w.close("Запрос ИИ отменён.");
+            w.wait_closed().await;
         }
     }
 }

@@ -384,6 +384,7 @@ struct PendingManual {
     id: String,
     until: Instant,
     checkout: Option<RepositorySnapshot>,
+    ready: bool,
 }
 
 struct SyncInner {
@@ -535,6 +536,7 @@ impl RepositorySyncService {
                 id: id.clone(),
                 until: Instant::now() + Duration::from_secs(30),
                 checkout: Some(expected.clone()),
+                ready: false,
             });
         }
 
@@ -582,11 +584,18 @@ impl RepositorySyncService {
         .map_err(|e| e.to_string())?;
         {
             let mut guard = self.inner.lock().expect("sync inner lock");
+            if guard.stopped || self.bridge.is_closing() {
+                return Err("Agent останавливается.".into());
+            }
+            if !guard.pending_manual.as_ref().is_some_and(|p| p.id == id) {
+                return Err("Заявка на обновление была отменена.".into());
+            }
             guard.current_request_id = id.clone();
             guard.pending_manual = Some(PendingManual {
                 id: id.clone(),
                 until: Instant::now() + Duration::from_secs(30),
                 checkout: Some(current.clone()),
+                ready: true,
             });
         }
         reservation.id = None;
@@ -729,8 +738,10 @@ impl RepositorySyncService {
                             || !matches!(g.status.reason.as_deref(), Some("syncing" | "saving"))
                         {
                             let should_clear = match (&self.handled_manual_id, &g.pending_manual) {
-                                (Some(id), Some(pm)) => pm.id == *id || pm.until <= Instant::now(),
-                                (None, Some(pm)) => pm.until <= Instant::now(),
+                                (Some(id), Some(pm)) => {
+                                    pm.ready && (pm.id == *id || pm.until <= Instant::now())
+                                }
+                                (None, Some(pm)) => pm.ready && pm.until <= Instant::now(),
                                 _ => false,
                             };
                             if should_clear {
@@ -768,7 +779,7 @@ impl RepositorySyncService {
             read_json_file(&self.directory.join("settings.json")).as_ref(),
         );
         let req_json = read_json_file(&self.directory.join("request.json"));
-        let (manual_action, expected_manual, was_automated, prev_stage) = {
+        let (manual_action, expected_manual, manual_deadline, was_automated, prev_stage) = {
             let mut g = self.inner.lock().expect("sync inner lock");
             let was_auto = g.automation_enabled;
             g.settings = settings.clone();
@@ -787,18 +798,23 @@ impl RepositorySyncService {
                 {
                     return None;
                 }
-                if let Some(exp_ms) = v.get("expiresAtMs").and_then(serde_json::Value::as_u64)
-                    && exp_ms <= now_ms
-                {
-                    return None;
-                }
+                let remaining_ms = match v.get("expiresAtMs").and_then(serde_json::Value::as_u64) {
+                    Some(exp_ms) if exp_ms <= now_ms => return None,
+                    Some(exp_ms) => exp_ms.saturating_sub(now_ms).min(30_000),
+                    None => 30_000,
+                };
                 let expected: Option<RepositorySnapshot> = v
                     .get("expectedCheckout")
                     .and_then(|c| serde_json::from_value(c.clone()).ok());
                 if action == "update" && expected.is_none() {
                     return None;
                 }
-                Some((id.to_owned(), action.to_owned(), expected))
+                Some((
+                    id.to_owned(),
+                    action.to_owned(),
+                    expected,
+                    Instant::now() + Duration::from_millis(remaining_ms),
+                ))
             });
             if let Some(id) = req_json
                 .as_ref()
@@ -806,46 +822,56 @@ impl RepositorySyncService {
             {
                 g.last_request_id = id.to_owned();
             }
-            if let Some((id, action, expected)) = fresh {
+            if let Some((id, action, expected, deadline)) = fresh {
                 g.current_request_id = id.clone();
                 if action == "update" {
                     let chosen_expected = expected.or_else(|| {
                         g.pending_manual
                             .as_ref()
-                            .filter(|p| p.id == id)
+                            .filter(|p| p.id == id && p.ready)
                             .and_then(|p| p.checkout.clone())
                     });
                     g.pending_manual = Some(PendingManual {
                         id: id.clone(),
-                        until: Instant::now() + Duration::from_secs(30),
+                        until: deadline,
                         checkout: chosen_expected.clone(),
+                        ready: true,
                     });
                     *handled_manual_id = Some(id);
                     (
                         Some(action),
                         chosen_expected,
+                        Some(deadline),
                         was_auto,
                         g.status.stage.clone(),
                     )
                 } else {
-                    g.pending_manual = None;
-                    (Some(action), None, was_auto, g.status.stage.clone())
+                    if g.pending_manual.as_ref().is_some_and(|p| p.ready) {
+                        g.pending_manual = None;
+                    }
+                    (Some(action), None, None, was_auto, g.status.stage.clone())
                 }
             } else if let Some(pm) = g
                 .pending_manual
                 .as_ref()
-                .filter(|p| p.until > Instant::now())
+                .filter(|p| p.ready && p.until > Instant::now())
             {
                 *handled_manual_id = Some(pm.id.clone());
                 (
                     Some("update".to_owned()),
                     pm.checkout.clone(),
+                    Some(pm.until),
                     was_auto,
                     g.status.stage.clone(),
                 )
             } else {
-                g.pending_manual = None;
-                (None, None, was_auto, g.status.stage.clone())
+                if g.pending_manual
+                    .as_ref()
+                    .is_some_and(|p| p.ready && p.until <= Instant::now())
+                {
+                    g.pending_manual = None;
+                }
+                (None, None, None, was_auto, g.status.stage.clone())
             }
         };
 
@@ -1047,6 +1073,33 @@ impl RepositorySyncService {
                 "blocked",
                 Some(&checkout),
                 Some("changed"),
+                Some(ahead),
+                Some(behind),
+            );
+            return Ok(());
+        }
+        // Final pre-merge check: stop if shutdown started, a new edit landed
+        // during snapshot_async(), or the manual request deadline expired.
+        if self.is_stopped() || self.bridge.is_closing() {
+            return Ok(());
+        }
+        if let Some(deadline) = manual_deadline
+            && Instant::now() >= deadline
+        {
+            self.publish(
+                "available",
+                Some(&checkout),
+                None,
+                Some(ahead),
+                Some(behind),
+            );
+            return Ok(());
+        }
+        if self.bridge.edit_epoch() != epoch {
+            self.publish(
+                "blocked",
+                Some(&checkout),
+                Some("syncing"),
                 Some(ahead),
                 Some(behind),
             );

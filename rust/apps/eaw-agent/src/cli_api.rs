@@ -887,3 +887,28 @@ impl CliApi {
         self.execute_authorized(auth, input).await
     }
 }
+
+impl AuthorizedCliCommand {
+    /// Resolves as soon as this grant is revoked or reaches its expiration
+    /// timestamp (used to abort stalled HTTP body reads and free the slot).
+    pub async fn wait_revoked_or_expired(&mut self) -> CliError {
+        let remaining = self
+            .grant
+            .expires_at
+            .duration_since(SystemTime::now())
+            .unwrap_or_default();
+        let expiry = tokio::time::sleep(remaining);
+        tokio::pin!(expiry);
+        tokio::select! {
+            biased;
+            _ = async {
+                while !*self.revoked_rx.borrow() {
+                    if self.revoked_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => CliError::new("GRANT_REVOKED", "This grant has expired or was revoked.", 401),
+            _ = &mut expiry => CliError::new("GRANT_REVOKED", "This grant has expired or was revoked.", 401),
+        }
+    }
+}

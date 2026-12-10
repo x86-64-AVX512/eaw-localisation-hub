@@ -241,6 +241,17 @@ pub enum SessionWatchEvent {
     Disconnected,
 }
 
+async fn wait_shutdown_true(shutdown: &mut watch::Receiver<bool>) {
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        if shutdown.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Opens a lightweight `watchSession=1` WebSocket to the Hub with 15s ping/pong heartbeat.
 /// Resolves when the session is rejected, unsupported, disconnected, or `shutdown` triggers.
 pub async fn watch_agent_session_once(
@@ -273,10 +284,7 @@ pub async fn watch_agent_session_once(
     let connect = tokio_tungstenite::connect_async_with_config(req, Some(ws_config), false);
     let mut ws = tokio::select! {
         biased;
-        res = shutdown.changed() => {
-            if res.is_err() || *shutdown.borrow() {
-                return SessionWatchEvent::Disconnected;
-            }
+        _ = wait_shutdown_true(&mut shutdown) => {
             return SessionWatchEvent::Disconnected;
         }
         conn = tokio::time::timeout(Duration::from_secs(8), connect) => {
@@ -294,11 +302,9 @@ pub async fn watch_agent_session_once(
     loop {
         tokio::select! {
             biased;
-            res = shutdown.changed() => {
-                if res.is_err() || *shutdown.borrow() {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
-                    return SessionWatchEvent::Disconnected;
-                }
+            _ = wait_shutdown_true(&mut shutdown) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
+                return SessionWatchEvent::Disconnected;
             }
             _ = heartbeat.tick() => {
                 if waiting_for_pong {

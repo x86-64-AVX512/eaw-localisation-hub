@@ -1269,3 +1269,212 @@ async fn regression_sol_review_stage_2b2_fixes() {
         );
     }
 }
+
+struct RetainingSlowSleepHub {
+    repo: PathBuf,
+    retained_senders: std::sync::Mutex<Vec<mpsc::Sender<Value>>>,
+}
+
+impl CliHubAccess for RetainingSlowSleepHub {
+    fn repository_path(&self) -> PathBuf {
+        self.repo.clone()
+    }
+    fn session_revision(&self) -> u64 {
+        1
+    }
+    fn signed_in_account_id(&self) -> Option<String> {
+        Some("acc-1".into())
+    }
+    fn review_access_allowed(&self) -> bool {
+        true
+    }
+    fn has_hub_token(&self) -> bool {
+        true
+    }
+    fn require_review_access(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn execute_cli_command<'a>(
+        &'a self,
+        _grant: &'a CliGrantRecord,
+        _input: Value,
+        _auth_guard: CliAuthorizationGuard,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, CliError>> + Send + 'a>> {
+        Box::pin(async { Ok(json!({ "ok": true })) })
+    }
+}
+
+impl ReviewHubBackend for RetainingSlowSleepHub {
+    fn actor_roles(&self) -> Option<Vec<String>> {
+        Some(vec!["translator".into()])
+    }
+    fn on_review_client_message(
+        &self,
+        _session_id: Option<&str>,
+        message: Value,
+        reply_tx: &mpsc::Sender<Value>,
+    ) {
+        // Deliberately retain a clone of `reply_tx` (simulating a live room subscription).
+        self.retained_senders.lock().unwrap().push(reply_tx.clone());
+        let _ = reply_tx.try_send(json!({ "type": "ack", "received": message["type"] }));
+    }
+    fn prepare_review_session_sleep(
+        &self,
+        _session_id: &str,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            true
+        })
+    }
+}
+
+#[tokio::test]
+async fn regression_sol_rereview_ws_close_and_sleep_cancel() {
+    let tmp = TempDir::new("sol-rereview");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let web_root = tmp.path().join("web");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&web_root).unwrap();
+    fs::write(web_root.join("index.html"), "<!doctype html>").unwrap();
+
+    let hub = Arc::new(RetainingSlowSleepHub {
+        repo: repo.clone(),
+        retained_senders: std::sync::Mutex::new(Vec::new()),
+    });
+    let cli = CliApi::new(hub.clone(), state.clone());
+    let diff_cache = Arc::new(DiffCache::new(state.join("diff-cache")));
+    let assistant = CodexLocalisationAssistant::new(None, None, None);
+
+    let server = ReviewServerHandle::start(
+        ReviewServerOptions {
+            repo: repo.clone(),
+            state: state.clone(),
+            workspace: "main".into(),
+            user: "Tester".into(),
+            color: "#6aa9ff".into(),
+            web_root,
+            review_host_dir: None,
+            review_host_exe: None,
+        },
+        hub.clone(),
+        cli,
+        diff_cache,
+        None,
+        assistant,
+    )
+    .await
+    .unwrap();
+
+    // 1. Multiplex sleep cancelled by a concurrent `select` frame arriving during sleep preparation.
+    let mux_url = format!(
+        "ws://127.0.0.1:{}/review-socket?token={}&multiplex=1",
+        server.port, server.token
+    );
+    let mut mux_req = mux_url.into_client_request().unwrap();
+    mux_req
+        .headers_mut()
+        .insert("Origin", server.origin.parse().unwrap());
+    let (mut mux_ws, _) = tokio_tungstenite::connect_async(mux_req).await.unwrap();
+    for sid in ["tab-1", "tab-2"] {
+        mux_ws
+            .send(WsMsg::Text(
+                json!({ "type": "reviewSession", "sessionId": sid, "operation": "open" })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = mux_ws.next().await.unwrap().unwrap();
+    }
+    mux_ws
+        .send(WsMsg::Text(
+            json!({ "type": "reviewSession", "sessionId": "tab-2", "operation": "select" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    // Request sleep for tab-1 (takes 120ms), then immediately re-select tab-1.
+    mux_ws
+        .send(WsMsg::Text(
+            json!({ "type": "reviewSession", "sessionId": "tab-1", "operation": "sleep" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    mux_ws
+        .send(WsMsg::Text(
+            json!({ "type": "reviewSession", "sessionId": "tab-1", "operation": "select" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    // Wait past the 120ms sleep delay and verify tab-1 is still open and handles messages.
+    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+    mux_ws
+        .send(WsMsg::Text(
+            json!({
+                "type": "reviewSession",
+                "sessionId": "tab-1",
+                "operation": "message",
+                "message": { "type": "undo", "path": "localisation/russian/a_l_russian.yml" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let reply_text = tokio::time::timeout(std::time::Duration::from_secs(2), mux_ws.next())
+        .await
+        .expect("received reply")
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    let reply: Value = serde_json::from_str(&reply_text).unwrap();
+    assert_eq!(reply["type"], "reviewSessionMessage");
+    assert_eq!(reply["sessionId"], "tab-1");
+    assert_eq!(reply["message"]["type"], "ack");
+    let _ = mux_ws.close(None).await;
+
+    // 2. Direct WS still receives Close 4003 immediately even when backend retains a reply_tx clone.
+    let direct_url = format!(
+        "ws://127.0.0.1:{}/review-socket?token={}",
+        server.port, server.token
+    );
+    let mut direct_req = direct_url.into_client_request().unwrap();
+    direct_req
+        .headers_mut()
+        .insert("Origin", server.origin.parse().unwrap());
+    let (mut direct_ws, _) = tokio_tungstenite::connect_async(direct_req).await.unwrap();
+    direct_ws
+        .send(WsMsg::Text(
+            json!({ "type": "undo", "path": "localisation/russian/a_l_russian.yml" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = direct_ws.next().await.unwrap().unwrap();
+    assert!(!hub.retained_senders.lock().unwrap().is_empty());
+
+    server.notify_access_lost();
+    let close_frame = tokio::time::timeout(std::time::Duration::from_secs(1), direct_ws.next())
+        .await
+        .expect("received close 4003 promptly despite retained reply_tx")
+        .unwrap()
+        .unwrap();
+    match close_frame {
+        WsMsg::Close(Some(frame)) => assert_eq!(u16::from(frame.code), REVIEW_SESSION_CLOSED),
+        other => panic!("expected Close 4003, got {other:?}"),
+    }
+
+    server.close().await;
+}
