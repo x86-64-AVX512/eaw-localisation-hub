@@ -3,6 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use flate2::Compression;
@@ -47,7 +48,7 @@ pub struct DiffCache {
     maximum_bytes: u64,
     maximum_entries: usize,
     maximum_entry_bytes: usize,
-    maintenance: Mutex<()>,
+    maintenance: Arc<Mutex<()>>,
 }
 
 fn is_cache_file_name(name: &str) -> bool {
@@ -81,7 +82,7 @@ impl DiffCache {
             maximum_bytes,
             maximum_entries,
             maximum_entry_bytes,
-            maintenance: Mutex::new(()),
+            maintenance: Arc::new(Mutex::new(())),
         }
     }
 
@@ -99,35 +100,25 @@ impl DiffCache {
     }
 
     pub fn get(&self, namespace: &str, key: &str) -> Option<Value> {
+        read_cache_entry(
+            &self.target(namespace, key),
+            namespace,
+            key,
+            self.maximum_entry_bytes,
+        )
+    }
+
+    /// Async-safe cache read offloaded to `spawn_blocking` so gzip decompression
+    /// never blocks Tokio worker threads.
+    pub async fn get_async(&self, namespace: &str, key: &str) -> Option<Value> {
         let target = self.target(namespace, key);
-        let file = match File::open(&target) {
-            Ok(f) => f,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(_) => {
-                let _ = fs::remove_file(&target);
-                return None;
-            }
-        };
-        let mut decoder = MultiGzDecoder::new(file);
-        let mut limited = (&mut decoder).take((self.maximum_entry_bytes + 1) as u64);
-        let mut raw = Vec::new();
-        if limited.read_to_end(&mut raw).is_err() || raw.len() > self.maximum_entry_bytes {
-            let _ = fs::remove_file(&target);
-            return None;
-        }
-        let Ok(envelope) = serde_json::from_slice::<CacheEnvelope>(&raw) else {
-            let _ = fs::remove_file(&target);
-            return None;
-        };
-        if envelope.schema != CACHE_SCHEMA || envelope.namespace != namespace || envelope.key != key
-        {
-            let _ = fs::remove_file(&target);
-            return None;
-        }
-        if let Ok(f) = OpenOptions::new().write(true).open(&target) {
-            let _ = f.set_modified(SystemTime::now());
-        }
-        Some(envelope.value)
+        let ns = namespace.to_owned();
+        let k = key.to_owned();
+        let max_bytes = self.maximum_entry_bytes;
+        tokio::task::spawn_blocking(move || read_cache_entry(&target, &ns, &k, max_bytes))
+            .await
+            .ok()
+            .flatten()
     }
 
     pub async fn set(&self, namespace: &str, key: &str, value: &Value) -> std::io::Result<bool> {
@@ -157,12 +148,13 @@ impl DiffCache {
             return Ok(false);
         };
 
-        let _guard = self.maintenance.lock().await;
+        let guard = Arc::clone(&self.maintenance).lock_owned().await;
         let directory = self.directory.clone();
         let target = self.target(namespace, key);
         let max_bytes = self.maximum_bytes;
         let max_entries = self.maximum_entries;
         tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+            let _guard = guard;
             match OpenOptions::new().write(true).open(&target) {
                 Ok(f) => {
                     let _ = f.set_modified(SystemTime::now());
@@ -211,12 +203,30 @@ impl DiffCache {
         })
     }
 
-    pub async fn clear(&self) -> std::io::Result<DiffCacheStats> {
-        let _guard = self.maintenance.lock().await;
+    pub async fn stats_async(&self) -> std::io::Result<DiffCacheStats> {
         let directory = self.directory.clone();
         let max_bytes = self.maximum_bytes;
         let max_entries = self.maximum_entries;
         tokio::task::spawn_blocking(move || -> std::io::Result<DiffCacheStats> {
+            let files = list_cache_files(&directory)?;
+            Ok(DiffCacheStats {
+                entries: files.len(),
+                bytes: files.iter().map(|f| f.bytes).sum(),
+                maximum_bytes: max_bytes,
+                maximum_entries: max_entries,
+            })
+        })
+        .await
+        .map_err(|e| std::io::Error::other(format!("DiffCache stats task failed: {e}")))?
+    }
+
+    pub async fn clear(&self) -> std::io::Result<DiffCacheStats> {
+        let guard = Arc::clone(&self.maintenance).lock_owned().await;
+        let directory = self.directory.clone();
+        let max_bytes = self.maximum_bytes;
+        let max_entries = self.maximum_entries;
+        tokio::task::spawn_blocking(move || -> std::io::Result<DiffCacheStats> {
+            let _guard = guard;
             let files = list_cache_files(&directory)?;
             let before = DiffCacheStats {
                 entries: files.len(),
@@ -258,6 +268,41 @@ fn list_cache_files(directory: &Path) -> std::io::Result<Vec<CacheFileMeta>> {
     Ok(entries)
 }
 
+fn read_cache_entry(
+    target: &Path,
+    namespace: &str,
+    key: &str,
+    maximum_entry_bytes: usize,
+) -> Option<Value> {
+    let file = match File::open(target) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            let _ = fs::remove_file(target);
+            return None;
+        }
+    };
+    let mut decoder = MultiGzDecoder::new(file);
+    let mut limited = (&mut decoder).take((maximum_entry_bytes + 1) as u64);
+    let mut raw = Vec::new();
+    if limited.read_to_end(&mut raw).is_err() || raw.len() > maximum_entry_bytes {
+        let _ = fs::remove_file(target);
+        return None;
+    }
+    let Ok(envelope) = serde_json::from_slice::<CacheEnvelope>(&raw) else {
+        let _ = fs::remove_file(target);
+        return None;
+    };
+    if envelope.schema != CACHE_SCHEMA || envelope.namespace != namespace || envelope.key != key {
+        let _ = fs::remove_file(target);
+        return None;
+    }
+    if let Ok(f) = OpenOptions::new().write(true).open(target) {
+        let _ = f.set_modified(SystemTime::now());
+    }
+    Some(envelope.value)
+}
+
 fn prune_dir(directory: &Path, maximum_bytes: u64, maximum_entries: usize) -> std::io::Result<()> {
     let mut files = list_cache_files(directory)?;
     files.sort_by_key(|f| f.modified);
@@ -267,9 +312,19 @@ fn prune_dir(directory: &Path, maximum_bytes: u64, maximum_entries: usize) -> st
         if total_bytes <= maximum_bytes && count <= maximum_entries {
             break;
         }
-        let _ = fs::remove_file(&entry.path);
-        total_bytes = total_bytes.saturating_sub(entry.bytes);
-        count = count.saturating_sub(1);
+        match fs::remove_file(&entry.path) {
+            Ok(()) => {
+                total_bytes = total_bytes.saturating_sub(entry.bytes);
+                count = count.saturating_sub(1);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                total_bytes = total_bytes.saturating_sub(entry.bytes);
+                count = count.saturating_sub(1);
+            }
+            Err(_) => {
+                // Keep searching older entries; do not count locked files as evicted.
+            }
+        }
     }
     Ok(())
 }

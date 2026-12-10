@@ -305,17 +305,28 @@ pub async fn run_git_async(
         .take()
         .ok_or_else(|| io::Error::other("Git stderr pipe unavailable"))?;
 
+    struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+
     let io_fut = async {
-        let stderr_task = tokio::spawn(drain_bounded_async(stderr_pipe, MAX_STDERR_BYTES));
+        let mut stderr_guard = AbortOnDrop(Some(tokio::spawn(drain_bounded_async(
+            stderr_pipe,
+            MAX_STDERR_BYTES,
+        ))));
         let stdout_res = read_stdout_bounded_async(stdout_pipe, max_stdout_bytes).await;
         match stdout_res {
             Ok(Some(stdout_buf)) => {
                 let status = child.wait().await?;
-                let stderr_buf = stderr_task
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default();
+                let stderr_buf = match stderr_guard.0.take() {
+                    Some(handle) => handle.await.ok().and_then(Result::ok).unwrap_or_default(),
+                    None => Vec::new(),
+                };
                 Ok(GitOutput {
                     status: status.code().unwrap_or(-1),
                     stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
@@ -324,7 +335,7 @@ pub async fn run_git_async(
             }
             Ok(None) => {
                 let _ = child.start_kill();
-                stderr_task.abort();
+                drop(stderr_guard);
                 let _ = child.wait().await;
                 Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -333,7 +344,7 @@ pub async fn run_git_async(
             }
             Err(err) => {
                 let _ = child.start_kill();
-                stderr_task.abort();
+                drop(stderr_guard);
                 let _ = child.wait().await;
                 Err(err)
             }

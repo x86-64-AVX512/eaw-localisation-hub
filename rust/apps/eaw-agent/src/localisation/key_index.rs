@@ -144,6 +144,7 @@ pub fn collect_localisation_keys(
                 continue;
             }
             let Ok(canonical) = fs::canonicalize(&location) else {
+                complete = false;
                 continue;
             };
             let Ok(relative) = assert_canonical_containment(&canonical_repo, &canonical, &location)

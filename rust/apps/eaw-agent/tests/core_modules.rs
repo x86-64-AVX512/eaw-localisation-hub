@@ -26,8 +26,9 @@ use eaw_agent::localisation::replace_workflow::{
 };
 use eaw_agent::localisation::scripted::scripted_localisation_definitions;
 use eaw_agent::tracked_fs::{
-    TrackedFsError, assert_canonical_containment, normalise_tracked_path,
-    read_tracked_bytes_bounded, read_tracked_text_file, write_tracked_text_file,
+    MAX_TRACKED_TEXT_BYTES, TrackedFsError, assert_canonical_containment, normalise_tracked_path,
+    read_tracked_bytes_bounded, read_tracked_text_file, restore_tracked_raw_bytes,
+    write_tracked_text_file, write_tracked_text_file_checked,
 };
 use eaw_core::localisation::language::{ReplacementLanguage, ReplacementMode};
 use eaw_core::text::with_utf8_bom;
@@ -607,11 +608,86 @@ ru_only:0 \"Обновлённый русский текст\"
 
 #[tokio::test]
 async fn regression_unicode_paths_streaming_git_limits_quotepath_cp1251_and_nbsp() {
-    // 1. Unicode case-folding length change ('İ' 2 bytes -> "i\u{0307}" 3 bytes) in repo path.
+    // 1. Canonical containment requires exact directory casing (prevents repo vs Repo confusion)
+    // while handling drive-letter casing, verbatim prefix, and Unicode ('İ').
     let root = Path::new(r"\\?\C:\İstanbul\Repo");
-    let file = Path::new(r"c:/İstanbul/repo/localisation/russian/test_l_russian.yml");
-    let rel = assert_canonical_containment(root, file, file).expect("unicode prefix containment");
+    let same_case = Path::new(r"c:/İstanbul/Repo/localisation/russian/test_l_russian.yml");
+    let rel =
+        assert_canonical_containment(root, same_case, same_case).expect("exact unicode match");
     assert_eq!(rel, "localisation/russian/test_l_russian.yml");
+
+    let diff_case = Path::new(r"c:/İstanbul/repo/localisation/russian/test_l_russian.yml");
+    assert!(matches!(
+        assert_canonical_containment(root, diff_case, diff_case),
+        Err(TrackedFsError::OutsideScope(_))
+    ));
+
+    // 1b. Relative paths resolve against repo_root (never CWD), output > MAX_TRACKED_TEXT_BYTES
+    // is rejected before staging, canonical-path guard runs on open handle, and raw rollback
+    // preserves mixed CRLF/LF byte-for-byte.
+    let tmp_fs = TempDir::new("rel-and-rollback");
+    let mixed_rel = Path::new("localisation/english/mixed_l_english.yml");
+    let mixed_abs = tmp_fs.path().join(mixed_rel);
+    fs::create_dir_all(mixed_abs.parent().unwrap()).unwrap();
+    let mixed_original = b"\xEF\xBB\xBFl_english:\r\n a:0 \"One\"\n b:0 \"Two\"\r\n";
+    fs::write(&mixed_abs, mixed_original).unwrap();
+
+    // Reading via repo-relative path works even though CWD is not tmp_fs.
+    let rel_text = read_tracked_text_file(tmp_fs.path(), mixed_rel).expect("repo-relative read");
+    assert!(rel_text.contains("a:0 \"One\""));
+
+    // Canonical guard rejects write when caller denies canonical target.
+    let denied = write_tracked_text_file_checked(
+        tmp_fs.path(),
+        mixed_rel,
+        &with_utf8_bom("l_english:\n a:0 \"Changed\"\n b:0 \"Two\"\n"),
+        None,
+        |actual_rel| {
+            assert_eq!(actual_rel, "localisation/english/mixed_l_english.yml");
+            Err(TrackedFsError::OutsideScope("role denied".into()))
+        },
+        || true,
+    );
+    assert!(matches!(denied, Err(TrackedFsError::OutsideScope(_))));
+
+    // Output exceeding MAX_TRACKED_TEXT_BYTES is rejected before write.
+    let oversized = format!(
+        "l_english:\n a:0 \"{}\"\n",
+        "x".repeat(MAX_TRACKED_TEXT_BYTES as usize)
+    );
+    assert!(write_tracked_text_file(tmp_fs.path(), mixed_rel, &oversized, None, || true).is_err());
+
+    // Write valid change, then raw-byte rollback restores exact mixed CRLF/LF bytes.
+    let updated_text = "l_english:\n a:0 \"Updated\"\n b:0 \"Two\"\n";
+    assert!(
+        write_tracked_text_file(
+            tmp_fs.path(),
+            mixed_rel,
+            &with_utf8_bom(updated_text),
+            None,
+            || true
+        )
+        .expect("write mixed")
+    );
+    assert!(
+        restore_tracked_raw_bytes(tmp_fs.path(), mixed_rel, mixed_original, updated_text)
+            .expect("raw rollback")
+    );
+    assert_eq!(fs::read(&mixed_abs).unwrap(), mixed_original);
+
+    // 1c. DiffCache async read & stats run cleanly via spawn_blocking.
+    let async_cache = DiffCache::new(tmp_fs.path().join("async-cache"));
+    assert!(
+        async_cache
+            .set("ns", "k", &json!({"ok": true}))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        async_cache.get_async("ns", "k").await,
+        Some(json!({"ok": true}))
+    );
+    assert_eq!(async_cache.stats_async().await.unwrap().entries, 1);
 
     // 2. Unicode NBSP indent preserved in localisation_diff_text (JS /\s*/u parity).
     let diff_text = localisation_diff_text("l_russian:\n\u{00A0}key_a:0 \"Значение\"\n");

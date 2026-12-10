@@ -264,7 +264,10 @@ pub fn collect_scripted_localisation(
             }
             let resolved = match fs::canonicalize(&location) {
                 Ok(p) => p,
-                Err(_) => continue,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
             };
             let Ok(rel_path) = assert_canonical_containment(&canonical_repo, &resolved, &location)
             else {

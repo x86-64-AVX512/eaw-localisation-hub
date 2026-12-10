@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::tracked_fs::{
-    TrackedFsError, assert_canonical_containment, read_tracked_text_file,
-    read_tracked_text_file_with_relative, write_tracked_text_file,
+    MAX_TRACKED_TEXT_BYTES, TrackedFsError, assert_canonical_containment,
+    read_tracked_bytes_bounded, read_tracked_text_file_with_relative, restore_tracked_raw_bytes,
+    write_tracked_text_file_checked,
 };
 
 const MAX_BATCH_ENTRIES: usize = 500;
@@ -382,8 +383,9 @@ pub fn apply_key_replacements(
     }
 
     struct RollbackEntry {
+        path: String,
         absolute_path: PathBuf,
-        original_file: String,
+        original_bytes: Vec<u8>,
         expected_after: String,
     }
     let mut written_originals: Vec<RollbackEntry> = Vec::new();
@@ -391,20 +393,38 @@ pub fn apply_key_replacements(
     let result: Result<(), String> = (|| {
         for file in &preview.files {
             let absolute_path = repo.join(&file.path);
-            let original_file =
-                read_tracked_text_file(repo, &absolute_path).map_err(|e| e.to_string())?;
+            let (canonical_rel, original_bytes) =
+                read_tracked_bytes_bounded(repo, &absolute_path, MAX_TRACKED_TEXT_BYTES)
+                    .map_err(|e| e.to_string())?;
+            if canonical_rel != file.path {
+                return Err(format!(
+                    "Канонический путь файла изменился: {} -> {canonical_rel}",
+                    file.path
+                ));
+            }
+            require_document_edit(Some(actor_roles), &canonical_rel)?;
+            let original_file = String::from_utf8_lossy(&original_bytes);
             let original = without_utf8_bom(&original_file).to_owned();
             if sha256_hex(&original) != file.hash {
                 return Err(format!("Файл {} изменился во время применения.", file.path));
             }
             let next = replace_localisation_values(&original, &wanted)?.text;
-            require_document_edit(Some(actor_roles), &file.path)?;
             let expected_before = normalise_line_endings(&original);
-            let written = write_tracked_text_file(
+            let written = write_tracked_text_file_checked(
                 repo,
                 &absolute_path,
                 &with_utf8_bom(&next),
                 Some(&expected_before),
+                |actual_rel| {
+                    if actual_rel != file.path {
+                        return Err(TrackedFsError::OutsideScope(format!(
+                            "Канонический путь файла изменился перед записью: {} -> {actual_rel}",
+                            file.path
+                        )));
+                    }
+                    require_document_edit(Some(actor_roles), actual_rel)
+                        .map_err(|msg| TrackedFsError::OutsideScope(msg.to_owned()))
+                },
                 || true,
             )
             .map_err(|err| match err {
@@ -415,8 +435,9 @@ pub fn apply_key_replacements(
             })?;
             if written {
                 written_originals.push(RollbackEntry {
+                    path: file.path.clone(),
                     absolute_path,
-                    original_file,
+                    original_bytes,
                     expected_after: normalise_line_endings(&next),
                 });
             }
@@ -425,14 +446,22 @@ pub fn apply_key_replacements(
     })();
 
     if let Err(err) = result {
+        let mut rollback_failures = Vec::new();
         for item in written_originals.into_iter().rev() {
-            let _ = write_tracked_text_file(
+            if let Err(rb_err) = restore_tracked_raw_bytes(
                 repo,
                 &item.absolute_path,
-                &item.original_file,
-                Some(&item.expected_after),
-                || true,
-            );
+                &item.original_bytes,
+                &item.expected_after,
+            ) {
+                rollback_failures.push(format!("{} ({rb_err})", item.path));
+            }
+        }
+        if !rollback_failures.is_empty() {
+            return Err(format!(
+                "{err} Не удалось откатить файлы: {}",
+                rollback_failures.join(", ")
+            ));
         }
         return Err(err);
     }

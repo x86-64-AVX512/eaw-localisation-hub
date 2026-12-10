@@ -40,12 +40,23 @@ impl FileIdentity {
     }
 }
 
+fn win32_io_error(err: windows::core::Error) -> io::Error {
+    const FACILITY_WIN32_MASK: u32 = 0xFFFF_0000;
+    const FACILITY_WIN32_PREFIX: u32 = 0x8007_0000;
+    let hr = err.code().0 as u32;
+    if (hr & FACILITY_WIN32_MASK) == FACILITY_WIN32_PREFIX {
+        io::Error::from_raw_os_error((hr & 0xFFFF) as i32)
+    } else {
+        io::Error::other(err)
+    }
+}
+
 /// Reads `BY_HANDLE_FILE_INFORMATION` from an already-open `File`.
 pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     let raw = HANDLE(file.as_raw_handle());
     // SAFETY: `file` holds a live OS handle and `info` is a valid stack struct.
-    unsafe { GetFileInformationByHandle(raw, &mut info) }.map_err(io::Error::from)?;
+    unsafe { GetFileInformationByHandle(raw, &mut info) }.map_err(win32_io_error)?;
     let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
     let size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
     let last_write_time = ((info.ftLastWriteTime.dwHighDateTime as u64) << 32)
@@ -117,5 +128,14 @@ mod tests {
         );
         drop(opened);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn converts_facility_win32_hresult_to_standard_io_error_kind() {
+        let access_denied =
+            windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0005u32 as i32));
+        let io_err = win32_io_error(access_denied);
+        assert_eq!(io_err.raw_os_error(), Some(5));
+        assert_eq!(io_err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

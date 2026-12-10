@@ -75,7 +75,11 @@ fn lexical_clean(path: &Path) -> PathBuf {
     out
 }
 
-fn strip_prefix_case_aware(root: &Path, target: &Path) -> Option<PathBuf> {
+fn strip_prefix_components(
+    root: &Path,
+    target: &Path,
+    case_insensitive_names: bool,
+) -> Option<PathBuf> {
     if let Ok(rel) = target.strip_prefix(root) {
         return Some(rel.to_path_buf());
     }
@@ -96,7 +100,11 @@ fn strip_prefix_case_aware(root: &Path, target: &Path) -> Option<PathBuf> {
                         == b.as_os_str().to_string_lossy().to_lowercase()
                 }
                 (Component::Normal(a), Component::Normal(b)) => {
-                    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+                    if case_insensitive_names {
+                        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+                    } else {
+                        a == b
+                    }
                 }
                 _ => false,
             };
@@ -112,17 +120,26 @@ fn strip_prefix_case_aware(root: &Path, target: &Path) -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
+        let _ = case_insensitive_names;
         None
     }
 }
 
+fn strip_prefix_case_aware(root: &Path, target: &Path) -> Option<PathBuf> {
+    strip_prefix_components(root, target, true)
+}
+
 /// Validates that `canonical_file` is strictly contained within `canonical_root`.
+///
+/// Both arguments must be kernel-canonical paths (`fs::canonicalize` or
+/// `GetFinalPathNameByHandleW`), so directory/file components are compared with
+/// exact on-disk casing (preventing cross-directory confusion on case-sensitive NTFS).
 pub fn assert_canonical_containment(
     canonical_root: &Path,
     canonical_file: &Path,
     display_path: &Path,
 ) -> Result<String, TrackedFsError> {
-    let Some(rel) = strip_prefix_case_aware(canonical_root, canonical_file) else {
+    let Some(rel) = strip_prefix_components(canonical_root, canonical_file, false) else {
         return Err(TrackedFsError::OutsideScope(format!(
             "File resolves outside the configured repository: {}",
             display_path.display()
@@ -155,25 +172,24 @@ pub fn normalise_tracked_path(
     repo_root: &Path,
     absolute_path: &Path,
 ) -> Result<String, TrackedFsError> {
-    let relative = resolve_tracked_relative(repo_root, absolute_path)?;
+    let (full_file, _) = resolve_tracked_relative(repo_root, absolute_path)?;
     let canonical_root =
         fs::canonicalize(repo_root).map_err(|e| TrackedFsError::Io(e.to_string()))?;
     let canonical_file =
-        fs::canonicalize(absolute_path).map_err(|e| TrackedFsError::Io(e.to_string()))?;
-    let canonical_rel =
-        assert_canonical_containment(&canonical_root, &canonical_file, absolute_path)?;
+        fs::canonicalize(&full_file).map_err(|e| TrackedFsError::Io(e.to_string()))?;
+    let canonical_rel = assert_canonical_containment(&canonical_root, &canonical_file, &full_file)?;
     if !is_tracked_relative_path(&canonical_rel) {
         return Err(TrackedFsError::OutsideScope(format!(
             "File canonically resolves outside the prototype scope: {canonical_rel}"
         )));
     }
-    Ok(relative)
+    Ok(canonical_rel)
 }
 
 fn resolve_tracked_relative(
     repo_root: &Path,
     absolute_path: &Path,
-) -> Result<String, TrackedFsError> {
+) -> Result<(PathBuf, String), TrackedFsError> {
     let full_root = if repo_root.is_absolute() {
         repo_root.to_path_buf()
     } else {
@@ -197,28 +213,30 @@ fn resolve_tracked_relative(
             "File is outside the prototype scope: {relative}"
         )));
     }
-    Ok(relative)
+    Ok((full_file, relative))
 }
 
 /// Opens a tracked file and proves via handle identity + kernel final path that
 /// the opened handle refers to a regular file inside the canonical repository root.
+///
+/// Returns `(handle, canonical_relative_path, canonical_path, file_identity)`.
 pub fn open_verified_tracked_file(
     repo_root: &Path,
     absolute_path: &Path,
     write_access: bool,
 ) -> Result<(File, String, PathBuf, eaw_win::file_identity::FileIdentity), TrackedFsError> {
-    let relative = resolve_tracked_relative(repo_root, absolute_path)?;
+    let (full_file, _) = resolve_tracked_relative(repo_root, absolute_path)?;
     let file = OpenOptions::new()
         .read(true)
         .write(write_access)
-        .open(absolute_path)
+        .open(&full_file)
         .map_err(|e| TrackedFsError::Io(e.to_string()))?;
 
     let canonical_root =
         fs::canonicalize(repo_root).map_err(|e| TrackedFsError::Io(e.to_string()))?;
     let handle_path = eaw_win::file_identity::final_path_by_handle(&file)
         .map_err(|e| TrackedFsError::Io(e.to_string()))?;
-    let canonical_rel = assert_canonical_containment(&canonical_root, &handle_path, absolute_path)?;
+    let canonical_rel = assert_canonical_containment(&canonical_root, &handle_path, &full_file)?;
     if !is_tracked_relative_path(&canonical_rel) {
         return Err(TrackedFsError::OutsideScope(format!(
             "File canonically resolves outside the prototype scope: {canonical_rel}"
@@ -230,7 +248,7 @@ pub fn open_verified_tracked_file(
     if opened_id.is_directory {
         return Err(TrackedFsError::OutsideScope(format!(
             "Tracked path is not a regular file: {}",
-            absolute_path.display()
+            full_file.display()
         )));
     }
 
@@ -240,10 +258,10 @@ pub fn open_verified_tracked_file(
     if !opened_id.same_file(&current_id) {
         return Err(TrackedFsError::IdentityChanged(format!(
             "File changed identity during secure open: {}",
-            absolute_path.display()
+            full_file.display()
         )));
     }
-    Ok((file, relative, handle_path, opened_id))
+    Ok((file, canonical_rel, handle_path, opened_id))
 }
 
 /// Securely reads a tracked UTF-8 localisation file (bounded to `MAX_TRACKED_TEXT_BYTES`,
@@ -410,23 +428,28 @@ fn compute_git_eol_preference(
 }
 
 /// Atomically writes `text` to a tracked repository file with handle-identity
-/// verification, expected-content guard, EOL preservation, `sync_all`, and
-/// atomic rename (never unlinking the destination on failure).
+/// verification, canonical-path guard, expected-content guard, EOL preservation,
+/// size bound check, `sync_all`, and atomic rename (never unlinking destination).
 ///
 /// Returns `Ok(true)` if the file was replaced, `Ok(false)` if unchanged or
 /// cancelled by `is_current`.
-pub fn write_tracked_text_file<F>(
+pub fn write_tracked_text_file_checked<G, F>(
     repo_root: &Path,
     absolute_path: &Path,
     text: &str,
     expected_text: Option<&str>,
+    check_canonical_rel: G,
     is_current: F,
 ) -> Result<bool, TrackedFsError>
 where
+    G: FnOnce(&str) -> Result<(), TrackedFsError>,
     F: FnOnce() -> bool,
 {
-    let (mut handle, relative, canonical_file, opened_id) =
-        open_verified_tracked_file(repo_root, absolute_path, true)?;
+    let (full_file, _) = resolve_tracked_relative(repo_root, absolute_path)?;
+    let (mut handle, canonical_rel, canonical_file, opened_id) =
+        open_verified_tracked_file(repo_root, &full_file, true)?;
+    check_canonical_rel(&canonical_rel)?;
+
     if opened_id.size > MAX_TRACKED_TEXT_BYTES {
         return Err(TrackedFsError::Io(
             "Tracked file exceeds maximum allowed size.".into(),
@@ -450,16 +473,109 @@ where
     {
         return Err(TrackedFsError::ExternalChange(format!(
             "File changed before materialisation: {}",
-            absolute_path.display()
+            full_file.display()
         )));
     }
 
-    let preferred_ending = preferred_tracked_line_ending(repo_root, &relative, &current);
+    let preferred_ending = preferred_tracked_line_ending(repo_root, &canonical_rel, &current);
     let materialised = preserve_line_endings(text, &current, &preferred_ending);
     if materialised == current {
         return Ok(false);
     }
+    if materialised.len() as u64 > MAX_TRACKED_TEXT_BYTES {
+        return Err(TrackedFsError::Io(
+            "Materialised file exceeds maximum allowed size.".into(),
+        ));
+    }
 
+    atomic_replace_tracked_file(
+        repo_root,
+        &full_file,
+        handle,
+        &canonical_file,
+        opened_id,
+        materialised.as_bytes(),
+        is_current,
+    )
+}
+
+/// Atomically writes `text` to a tracked repository file.
+pub fn write_tracked_text_file<F>(
+    repo_root: &Path,
+    absolute_path: &Path,
+    text: &str,
+    expected_text: Option<&str>,
+    is_current: F,
+) -> Result<bool, TrackedFsError>
+where
+    F: FnOnce() -> bool,
+{
+    write_tracked_text_file_checked(
+        repo_root,
+        absolute_path,
+        text,
+        expected_text,
+        |_| Ok(()),
+        is_current,
+    )
+}
+
+/// Atomically restores exact `original_bytes` to a tracked file during rollback,
+/// without running line-ending conversion, after verifying that the file still
+/// matches `expected_after_normalised` and canonical containment.
+pub fn restore_tracked_raw_bytes(
+    repo_root: &Path,
+    absolute_path: &Path,
+    original_bytes: &[u8],
+    expected_after_normalised: &str,
+) -> Result<bool, TrackedFsError> {
+    let (full_file, _) = resolve_tracked_relative(repo_root, absolute_path)?;
+    let (mut handle, _, canonical_file, opened_id) =
+        open_verified_tracked_file(repo_root, &full_file, true)?;
+    let mut raw_current = Vec::new();
+    let cap = MAX_TRACKED_TEXT_BYTES.max(original_bytes.len() as u64);
+    (&mut handle)
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut raw_current)
+        .map_err(|e| TrackedFsError::Io(e.to_string()))?;
+    if raw_current.len() as u64 > cap {
+        return Err(TrackedFsError::Io(
+            "Tracked file exceeds maximum allowed size during rollback.".into(),
+        ));
+    }
+    let current = String::from_utf8_lossy(&raw_current);
+    if normalise_line_endings(without_utf8_bom(&current)) != expected_after_normalised {
+        return Err(TrackedFsError::ExternalChange(format!(
+            "File changed before rollback: {}",
+            full_file.display()
+        )));
+    }
+    if raw_current == original_bytes {
+        return Ok(false);
+    }
+    atomic_replace_tracked_file(
+        repo_root,
+        &full_file,
+        handle,
+        &canonical_file,
+        opened_id,
+        original_bytes,
+        || true,
+    )
+}
+
+fn atomic_replace_tracked_file<F>(
+    repo_root: &Path,
+    full_file: &Path,
+    handle: File,
+    canonical_file: &Path,
+    opened_id: eaw_win::file_identity::FileIdentity,
+    payload: &[u8],
+    is_current: F,
+) -> Result<bool, TrackedFsError>
+where
+    F: FnOnce() -> bool,
+{
     let parent = canonical_file
         .parent()
         .ok_or_else(|| TrackedFsError::Io("Tracked file has no parent directory".into()))?;
@@ -486,7 +602,7 @@ where
             .open(&temp_path)
             .map_err(|e| TrackedFsError::Io(e.to_string()))?;
         staged
-            .write_all(materialised.as_bytes())
+            .write_all(payload)
             .map_err(|e| TrackedFsError::Io(e.to_string()))?;
         staged
             .sync_all()
@@ -500,12 +616,12 @@ where
     // canonical containment and exact file identity + timestamps.
     drop(handle);
 
-    let recheck = File::open(absolute_path).map_err(|e| TrackedFsError::Io(e.to_string()))?;
+    let recheck = File::open(full_file).map_err(|e| TrackedFsError::Io(e.to_string()))?;
     let latest_path = eaw_win::file_identity::final_path_by_handle(&recheck)
         .map_err(|e| TrackedFsError::Io(e.to_string()))?;
     let canonical_root =
         fs::canonicalize(repo_root).map_err(|e| TrackedFsError::Io(e.to_string()))?;
-    let latest_rel = assert_canonical_containment(&canonical_root, &latest_path, absolute_path)?;
+    let latest_rel = assert_canonical_containment(&canonical_root, &latest_path, full_file)?;
     if !is_tracked_relative_path(&latest_rel) {
         return Err(TrackedFsError::OutsideScope(format!(
             "File canonically resolves outside the prototype scope: {latest_rel}"
@@ -518,16 +634,16 @@ where
     if latest_path != canonical_file || !latest_id.unchanged_from(&opened_id) {
         return Err(TrackedFsError::IdentityChanged(format!(
             "File changed during atomic write: {}",
-            absolute_path.display()
+            full_file.display()
         )));
     }
 
     // Never unlink destination as fallback: failed replace preserves the old file intact.
-    fs::rename(&temp_path, &canonical_file).map_err(|e| {
+    fs::rename(&temp_path, canonical_file).map_err(|e| {
         if e.kind() == io::ErrorKind::PermissionDenied {
             TrackedFsError::Io(format!(
                 "Could not replace tracked file (locked or denied): {}",
-                absolute_path.display()
+                full_file.display()
             ))
         } else {
             TrackedFsError::Io(e.to_string())
