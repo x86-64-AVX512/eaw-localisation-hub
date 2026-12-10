@@ -62,7 +62,16 @@ pub fn register_instance(
     payload.push('\n');
 
     let tmp = state_dir.join(format!("agent-instance.json.{pid}.tmp"));
+    struct TmpCleanup(Option<PathBuf>);
+    impl Drop for TmpCleanup {
+        fn drop(&mut self) {
+            if let Some(p) = &self.0 {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
     fs::write(&tmp, payload.as_bytes())?;
+    let mut cleanup = TmpCleanup(Some(tmp.clone()));
     if let Err(err) = fs::rename(&tmp, &target) {
         if matches!(
             err.kind(),
@@ -71,10 +80,10 @@ pub fn register_instance(
             let _ = fs::remove_file(&target);
             fs::rename(&tmp, &target)?;
         } else {
-            let _ = fs::remove_file(&tmp);
             return Err(err);
         }
     }
+    cleanup.0 = None;
     Ok(AgentInstanceRegistration { target, record })
 }
 

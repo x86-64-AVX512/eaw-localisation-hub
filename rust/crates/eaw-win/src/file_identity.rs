@@ -45,8 +45,7 @@ pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     let raw = HANDLE(file.as_raw_handle());
     // SAFETY: `file` holds a live OS handle and `info` is a valid stack struct.
-    unsafe { GetFileInformationByHandle(raw, &mut info) }
-        .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
+    unsafe { GetFileInformationByHandle(raw, &mut info) }.map_err(io::Error::from)?;
     let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
     let size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
     let last_write_time = ((info.ftLastWriteTime.dwHighDateTime as u64) << 32)
@@ -66,6 +65,7 @@ pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
 /// Resolves the kernel-canonical path of an already-open `File` handle via
 /// `GetFinalPathNameByHandleW` (closing path-vs-handle TOCTOU races).
 pub fn final_path_by_handle(file: &File) -> io::Result<PathBuf> {
+    const MAX_WIDE_LEN: usize = 65_536;
     let raw = HANDLE(file.as_raw_handle());
     let mut buf = vec![0u16; 512];
     loop {
@@ -78,6 +78,12 @@ pub fn final_path_by_handle(file: &File) -> io::Result<PathBuf> {
         if len < buf.len() {
             buf.truncate(len);
             return Ok(PathBuf::from(OsString::from_wide(&buf)));
+        }
+        if len >= MAX_WIDE_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Canonical handle path exceeds maximum supported length",
+            ));
         }
         // Returned length includes NUL terminator when buffer is too small.
         buf.resize(len + 1, 0);

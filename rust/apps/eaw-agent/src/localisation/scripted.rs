@@ -2,7 +2,8 @@
 //! getter documentation reader (`scripted-localisation-index.mjs`).
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -290,7 +291,12 @@ pub fn collect_scripted_localisation(
             {
                 cached.parsed.clone()
             } else {
-                let raw = fs::read_to_string(&resolved).unwrap_or_default();
+                let Some(raw) =
+                    read_contained_lossy(&canonical_repo, &resolved, MAX_SCRIPT_FILE_BYTES)
+                else {
+                    complete = false;
+                    break;
+                };
                 let parsed = scripted_localisation_definitions(&raw, &rel_path);
                 file_cache.insert(
                     resolved,
@@ -386,13 +392,27 @@ pub fn documented_getter_names() -> Vec<String> {
         return guard.names.clone();
     }
 
-    let Ok(source) = fs::read_to_string(&file) else {
+    let Ok(mut doc_file) = File::open(&file) else {
         if let Ok(mut guard) = doc_cache().lock() {
             guard.stamp.clear();
             guard.names.clear();
         }
         return Vec::new();
     };
+    let mut doc_bytes = Vec::new();
+    if (&mut doc_file)
+        .take(4 * 1024 * 1024 + 1)
+        .read_to_end(&mut doc_bytes)
+        .is_err()
+        || doc_bytes.len() > 4 * 1024 * 1024
+    {
+        if let Ok(mut guard) = doc_cache().lock() {
+            guard.stamp.clear();
+            guard.names.clear();
+        }
+        return Vec::new();
+    }
+    let source = String::from_utf8_lossy(&doc_bytes);
 
     let names = extract_get_identifiers(&source);
     if let Ok(mut guard) = doc_cache().lock() {
@@ -400,6 +420,24 @@ pub fn documented_getter_names() -> Vec<String> {
         guard.names = names.clone();
     }
     names
+}
+
+fn read_contained_lossy(canonical_repo: &Path, path: &Path, max_bytes: u64) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    #[cfg(windows)]
+    {
+        let handle_path = eaw_win::file_identity::final_path_by_handle(&file).ok()?;
+        assert_canonical_containment(canonical_repo, &handle_path, path).ok()?;
+    }
+    let mut raw = Vec::new();
+    (&mut file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&raw).into_owned())
 }
 
 fn extract_get_identifiers(source: &str) -> Vec<String> {

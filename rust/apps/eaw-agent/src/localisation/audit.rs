@@ -219,9 +219,9 @@ pub fn localisation_diff_text(text: &str) -> String {
 
 fn canonical_diff_key_line(raw_content: &str) -> Option<String> {
     let indent_len = raw_content
-        .bytes()
-        .take_while(|b| b.is_ascii_whitespace())
-        .count();
+        .char_indices()
+        .find(|(_, c)| !c.is_whitespace())
+        .map_or(raw_content.len(), |(idx, _)| idx);
     let indent = &raw_content[..indent_len];
     let body = &raw_content[indent_len..];
     if body.is_empty() || body.starts_with('#') {

@@ -119,6 +119,8 @@ pub async fn english_original_at_commit(
     let needle = format!("{localisation_key}:");
     let searched = run_git_async(
         &[
+            "-c",
+            "core.quotepath=false",
             "grep",
             "-n",
             "-F",

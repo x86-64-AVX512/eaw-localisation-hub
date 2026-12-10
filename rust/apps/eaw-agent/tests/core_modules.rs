@@ -12,20 +12,22 @@ use eaw_agent::git::context::{
 };
 use eaw_agent::git::history::{file_history_diff, list_file_history};
 use eaw_agent::git::recovery::preserve_changed_file;
-use eaw_agent::git::run_git_sync;
+use eaw_agent::git::{run_git_async, run_git_sync, run_git_sync_bounded};
 use eaw_agent::instance_registry::{
     AgentInstanceRecord, acquire_instance_lock, register_instance, unregister_instance,
 };
 use eaw_agent::localisation::analysis::inspect_localisation_file;
-use eaw_agent::localisation::audit::{audit_cache_key, audit_localisation, read_audit_pair};
+use eaw_agent::localisation::audit::{
+    audit_cache_key, audit_localisation, localisation_diff_text, read_audit_pair,
+};
 use eaw_agent::localisation::key_index::KeyIndexState;
 use eaw_agent::localisation::replace_workflow::{
     ExpectedFileHash, apply_key_replacements, preview_key_replacements,
 };
 use eaw_agent::localisation::scripted::scripted_localisation_definitions;
 use eaw_agent::tracked_fs::{
-    TrackedFsError, normalise_tracked_path, read_tracked_bytes_bounded, read_tracked_text_file,
-    write_tracked_text_file,
+    TrackedFsError, assert_canonical_containment, normalise_tracked_path,
+    read_tracked_bytes_bounded, read_tracked_text_file, write_tracked_text_file,
 };
 use eaw_core::localisation::language::{ReplacementLanguage, ReplacementMode};
 use eaw_core::text::with_utf8_bom;
@@ -601,4 +603,97 @@ ru_only:0 \"Обновлённый русский текст\"
             .unwrap()
             .contains("Обновлённый русский текст")
     );
+}
+
+#[tokio::test]
+async fn regression_unicode_paths_streaming_git_limits_quotepath_cp1251_and_nbsp() {
+    // 1. Unicode case-folding length change ('İ' 2 bytes -> "i\u{0307}" 3 bytes) in repo path.
+    let root = Path::new(r"\\?\C:\İstanbul\Repo");
+    let file = Path::new(r"c:/İstanbul/repo/localisation/russian/test_l_russian.yml");
+    let rel = assert_canonical_containment(root, file, file).expect("unicode prefix containment");
+    assert_eq!(rel, "localisation/russian/test_l_russian.yml");
+
+    // 2. Unicode NBSP indent preserved in localisation_diff_text (JS /\s*/u parity).
+    let diff_text = localisation_diff_text("l_russian:\n\u{00A0}key_a:0 \"Значение\"\n");
+    assert_eq!(diff_text, "l_localisation:\n\u{00A0}key_a: \"…\"\n");
+
+    // 3. CP1251/invalid UTF-8 comment inside scripted_localisation still parses definitions.
+    let tmp = TempDir::new("regression");
+    let repo = tmp.path();
+    let scripted_path = repo.join("common/scripted_localisation/cp1251.txt");
+    fs::create_dir_all(scripted_path.parent().unwrap()).unwrap();
+    let mut raw_script = b"# \xCF\xF0\xE8\xE2\xE5\xF2\n".to_vec();
+    raw_script.extend_from_slice(b"defined_text = {\n  name = GetCp1251Safe\n}\n");
+    fs::write(&scripted_path, raw_script).unwrap();
+
+    let mut idx_state = KeyIndexState::default();
+    let (idx, _) = idx_state.refresh(repo).expect("refresh with cp1251 script");
+    assert!(idx.scripted.complete);
+    assert_eq!(idx.scripted.definitions.len(), 1);
+    assert_eq!(idx.scripted.definitions[0].name, "GetCp1251Safe");
+
+    // 4. Cyrillic filenames in Git history + english_original_at_commit + streaming stdout cap.
+    git_ok(repo, &["init", "-b", "main"]);
+    git_ok(repo, &["config", "user.name", "Test User"]);
+    git_ok(repo, &["config", "user.email", "test@example.com"]);
+    let cyr_ru_1 = repo.join("localisation/russian/старый_l_russian.yml");
+    let cyr_en = repo.join("localisation/english/оригинал_l_english.yml");
+    write_bom_file(
+        &cyr_ru_1,
+        "l_russian:\n cyr_key:0 \"Один\"\n cyr_same_1:0 \"Общая строка один\"\n cyr_same_2:0 \"Общая строка два\"\n",
+    );
+    write_bom_file(
+        &cyr_en,
+        "l_english:\n cyr_key:0 \"Cyrillic File English\"\n",
+    );
+    git_ok(repo, &["add", "."]);
+    git_ok(repo, &["commit", "-m", "Add cyrillic files"]);
+
+    git_ok(
+        repo,
+        &[
+            "mv",
+            "localisation/russian/старый_l_russian.yml",
+            "localisation/russian/новый_l_russian.yml",
+        ],
+    );
+    write_bom_file(
+        &repo.join("localisation/russian/новый_l_russian.yml"),
+        "l_russian:\n cyr_key:0 \"Два\"\n cyr_same_1:0 \"Общая строка один\"\n cyr_same_2:0 \"Общая строка два\"\n",
+    );
+    git_ok(repo, &["add", "."]);
+    git_ok(repo, &["commit", "-m", "Rename cyrillic file"]);
+    let head = current_git_commit(repo).expect("head sha");
+
+    let hist = list_file_history(
+        repo,
+        "localisation/russian/новый_l_russian.yml",
+        None,
+        0,
+        10,
+    )
+    .expect("cyrillic history");
+    assert_eq!(hist.entries.len(), 2);
+    assert_eq!(
+        hist.entries[1].historical_path,
+        "localisation/russian/старый_l_russian.yml"
+    );
+
+    let en_orig = english_original_at_commit(repo, "cyr_key", &head)
+        .await
+        .expect("cyrillic english lookup");
+    assert_eq!(en_orig.matches.len(), 1);
+    assert_eq!(
+        en_orig.matches[0].file,
+        "localisation/english/оригинал_l_english.yml"
+    );
+    assert_eq!(en_orig.matches[0].text, "Cyrillic File English");
+
+    // Streaming stdout limit rejects oversized output without buffering unbounded bytes.
+    let sync_err = run_git_sync_bounded(&["log"], repo, 8).unwrap_err();
+    assert_eq!(sync_err.kind(), std::io::ErrorKind::InvalidData);
+    let async_err = run_git_async(&["log"], repo, Duration::from_secs(5), 8)
+        .await
+        .unwrap_err();
+    assert_eq!(async_err.kind(), std::io::ErrorKind::InvalidData);
 }

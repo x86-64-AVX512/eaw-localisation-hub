@@ -5,11 +5,13 @@ pub mod history;
 pub mod recovery;
 
 use std::collections::HashSet;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+use tokio::io::AsyncReadExt;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -168,7 +170,29 @@ pub fn git_executable() -> io::Result<PathBuf> {
     Ok(found)
 }
 
-pub fn run_git_sync(args: &[&str], cwd: &Path) -> io::Result<GitOutput> {
+const DEFAULT_MAX_SYNC_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 256 * 1024;
+
+fn drain_bounded_sync<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = reader.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        let room = cap.saturating_sub(out.len());
+        if room > 0 {
+            out.extend_from_slice(&chunk[..n.min(room)]);
+        }
+    }
+    out
+}
+
+pub fn run_git_sync_bounded(
+    args: &[&str],
+    cwd: &Path,
+    max_stdout_bytes: usize,
+) -> io::Result<GitOutput> {
     let exe = git_executable()?;
     let mut cmd = Command::new(exe);
     cmd.args(args)
@@ -179,12 +203,79 @@ pub fn run_git_sync(args: &[&str], cwd: &Path) -> io::Result<GitOutput> {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let out = cmd.output()?;
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("Git stdout pipe unavailable"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("Git stderr pipe unavailable"))?;
+
+    let stderr_thread =
+        std::thread::spawn(move || drain_bounded_sync(stderr_pipe, MAX_STDERR_BYTES));
+
+    let mut stdout_buf = Vec::new();
+    let mut limited = stdout_pipe.take((max_stdout_bytes as u64).saturating_add(1));
+    let read_res = limited.read_to_end(&mut stdout_buf);
+    drop(limited);
+
+    if read_res.is_err() || stdout_buf.len() > max_stdout_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_thread.join();
+        read_res?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Git output exceeds maximum allowed size",
+        ));
+    }
+
+    let status = child.wait()?;
+    let stderr_buf = stderr_thread.join().unwrap_or_default();
     Ok(GitOutput {
-        status: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        status: status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_buf).into_owned(),
     })
+}
+
+pub fn run_git_sync(args: &[&str], cwd: &Path) -> io::Result<GitOutput> {
+    run_git_sync_bounded(args, cwd, DEFAULT_MAX_SYNC_STDOUT_BYTES)
+}
+
+async fn read_stdout_bounded_async<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    max_stdout_bytes: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_stdout_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut buf).await?;
+    if buf.len() > max_stdout_bytes {
+        Ok(None)
+    } else {
+        Ok(Some(buf))
+    }
+}
+
+async fn drain_bounded_async<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let room = cap.saturating_sub(out.len());
+        if room > 0 {
+            out.extend_from_slice(&chunk[..n.min(room)]);
+        }
+    }
+    Ok(out)
 }
 
 pub async fn run_git_async(
@@ -204,21 +295,52 @@ pub async fn run_git_async(
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let fut = cmd.output();
-    let out = tokio::time::timeout(timeout, fut)
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("Git stdout pipe unavailable"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("Git stderr pipe unavailable"))?;
+
+    let io_fut = async {
+        let stderr_task = tokio::spawn(drain_bounded_async(stderr_pipe, MAX_STDERR_BYTES));
+        let stdout_res = read_stdout_bounded_async(stdout_pipe, max_stdout_bytes).await;
+        match stdout_res {
+            Ok(Some(stdout_buf)) => {
+                let status = child.wait().await?;
+                let stderr_buf = stderr_task
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                Ok(GitOutput {
+                    status: status.code().unwrap_or(-1),
+                    stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
+                    stderr: String::from_utf8_lossy(&stderr_buf).into_owned(),
+                })
+            }
+            Ok(None) => {
+                let _ = child.start_kill();
+                stderr_task.abort();
+                let _ = child.wait().await;
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Git output exceeds maximum allowed size",
+                ))
+            }
+            Err(err) => {
+                let _ = child.start_kill();
+                stderr_task.abort();
+                let _ = child.wait().await;
+                Err(err)
+            }
+        }
+    };
+
+    tokio::time::timeout(timeout, io_fut)
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Git command timed out"))??;
-
-    if out.stdout.len() > max_stdout_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Git output exceeds maximum allowed size",
-        ));
-    }
-
-    Ok(GitOutput {
-        status: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Git command timed out"))?
 }

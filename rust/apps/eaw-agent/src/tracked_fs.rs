@@ -19,6 +19,8 @@ use uuid::Uuid;
 
 use crate::git::run_git_sync;
 
+pub const MAX_TRACKED_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrackedFsError {
     ExternalChange(String),
@@ -79,21 +81,39 @@ fn strip_prefix_case_aware(root: &Path, target: &Path) -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let root_str = eaw_win::instance_lock::strip_verbatim_prefix(root);
-        let target_str = eaw_win::instance_lock::strip_verbatim_prefix(target);
-        let root_low = root_str.trim_end_matches(['\\', '/']).to_lowercase();
-        let target_low = target_str.to_lowercase();
-        let after = target_low.strip_prefix(&root_low)?;
-        if !after.starts_with(['\\', '/']) {
-            return None;
+        let root_norm = PathBuf::from(eaw_win::instance_lock::strip_verbatim_prefix(root));
+        let target_norm = PathBuf::from(eaw_win::instance_lock::strip_verbatim_prefix(target));
+        let mut root_comps = root_norm.components();
+        let mut target_comps = target_norm.components();
+        for rc in root_comps.by_ref() {
+            let tc = target_comps.next()?;
+            let equal = match (rc, tc) {
+                (Component::RootDir, Component::RootDir)
+                | (Component::CurDir, Component::CurDir)
+                | (Component::ParentDir, Component::ParentDir) => true,
+                (Component::Prefix(a), Component::Prefix(b)) => {
+                    a.as_os_str().to_string_lossy().to_lowercase()
+                        == b.as_os_str().to_string_lossy().to_lowercase()
+                }
+                (Component::Normal(a), Component::Normal(b)) => {
+                    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+                }
+                _ => false,
+            };
+            if !equal {
+                return None;
+            }
         }
-        let byte_start = root_low.len() + 1;
-        // Slice original target_str if prefix length matches in bytes (standard ASCII/BMP Windows roots).
-        if target_str.is_char_boundary(byte_start) {
-            return Some(PathBuf::from(&target_str[byte_start..]));
+        let mut rel = PathBuf::new();
+        for tc in target_comps {
+            rel.push(tc.as_os_str());
         }
+        Some(rel)
     }
-    None
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 /// Validates that `canonical_file` is strictly contained within `canonical_root`.
@@ -226,16 +246,39 @@ pub fn open_verified_tracked_file(
     Ok((file, relative, handle_path, opened_id))
 }
 
-/// Securely reads a tracked UTF-8 localisation file (lossy UTF-8 matching Node.js).
+/// Securely reads a tracked UTF-8 localisation file (bounded to `MAX_TRACKED_TEXT_BYTES`,
+/// lossy UTF-8 matching Node.js) and returns `(relative_path, text)`.
+pub fn read_tracked_text_file_with_relative(
+    repo_root: &Path,
+    absolute_path: &Path,
+) -> Result<(String, String), TrackedFsError> {
+    let (mut file, relative, _, opened_id) =
+        open_verified_tracked_file(repo_root, absolute_path, false)?;
+    if opened_id.size > MAX_TRACKED_TEXT_BYTES {
+        return Err(TrackedFsError::Io(
+            "Tracked file exceeds maximum allowed size.".into(),
+        ));
+    }
+    let mut raw =
+        Vec::with_capacity((opened_id.size as usize).min(MAX_TRACKED_TEXT_BYTES as usize));
+    let mut limited = (&mut file).take(MAX_TRACKED_TEXT_BYTES + 1);
+    limited
+        .read_to_end(&mut raw)
+        .map_err(|e| TrackedFsError::Io(e.to_string()))?;
+    if raw.len() as u64 > MAX_TRACKED_TEXT_BYTES {
+        return Err(TrackedFsError::Io(
+            "Tracked file exceeds maximum allowed size.".into(),
+        ));
+    }
+    Ok((relative, String::from_utf8_lossy(&raw).into_owned()))
+}
+
+/// Securely reads a tracked UTF-8 localisation file (bounded, lossy UTF-8 matching Node.js).
 pub fn read_tracked_text_file(
     repo_root: &Path,
     absolute_path: &Path,
 ) -> Result<String, TrackedFsError> {
-    let (mut file, _, _, _) = open_verified_tracked_file(repo_root, absolute_path, false)?;
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)
-        .map_err(|e| TrackedFsError::Io(e.to_string()))?;
-    Ok(String::from_utf8_lossy(&raw).into_owned())
+    Ok(read_tracked_text_file_with_relative(repo_root, absolute_path)?.1)
 }
 
 /// Securely reads raw bytes of a tracked file up to `max_bytes`, verifying the
@@ -384,10 +427,22 @@ where
 {
     let (mut handle, relative, canonical_file, opened_id) =
         open_verified_tracked_file(repo_root, absolute_path, true)?;
-    let mut raw_current = Vec::new();
-    handle
+    if opened_id.size > MAX_TRACKED_TEXT_BYTES {
+        return Err(TrackedFsError::Io(
+            "Tracked file exceeds maximum allowed size.".into(),
+        ));
+    }
+    let mut raw_current =
+        Vec::with_capacity((opened_id.size as usize).min(MAX_TRACKED_TEXT_BYTES as usize));
+    let mut limited = (&mut handle).take(MAX_TRACKED_TEXT_BYTES + 1);
+    limited
         .read_to_end(&mut raw_current)
         .map_err(|e| TrackedFsError::Io(e.to_string()))?;
+    if raw_current.len() as u64 > MAX_TRACKED_TEXT_BYTES {
+        return Err(TrackedFsError::Io(
+            "Tracked file exceeds maximum allowed size.".into(),
+        ));
+    }
     let current = String::from_utf8_lossy(&raw_current).into_owned();
 
     if let Some(expected) = expected_text

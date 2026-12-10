@@ -17,9 +17,13 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::tracked_fs::{TrackedFsError, read_tracked_text_file, write_tracked_text_file};
+use crate::tracked_fs::{
+    TrackedFsError, assert_canonical_containment, read_tracked_text_file,
+    read_tracked_text_file_with_relative, write_tracked_text_file,
+};
 
 const MAX_BATCH_ENTRIES: usize = 500;
+const MAX_WALK_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowErrorItem {
@@ -104,13 +108,25 @@ fn collect_localisation_files(
     repo: &Path,
     language: ReplacementLanguage,
 ) -> std::io::Result<Vec<PathBuf>> {
+    let canonical_repo = fs::canonicalize(repo)?;
     let mut files = Vec::new();
-    for base in replacement_roots(repo, language) {
-        if !base.exists() {
+    for base in replacement_roots(&canonical_repo, language) {
+        let canonical_base = match fs::canonicalize(&base) {
+            Ok(p) => p,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if assert_canonical_containment(&canonical_repo, &canonical_base, &base).is_err() {
             continue;
         }
-        let mut stack = vec![base];
-        while let Some(dir) = stack.pop() {
+        let mut stack = vec![(canonical_base, 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            if depth > MAX_WALK_DEPTH {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Localisation directory nesting exceeds maximum allowed depth",
+                ));
+            }
             for entry in fs::read_dir(&dir)? {
                 let entry = entry?;
                 let ftype = entry.file_type()?;
@@ -119,7 +135,7 @@ fn collect_localisation_files(
                 }
                 let path = entry.path();
                 if ftype.is_dir() {
-                    stack.push(path);
+                    stack.push((path, depth + 1));
                 } else if ftype.is_file() {
                     let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
                     if lower.ends_with(".yml") || lower.ends_with(".yaml") {
@@ -195,13 +211,9 @@ pub fn preview_key_replacements(
     let mut source_errors = Vec::new();
 
     for absolute_path in collect_localisation_files(repo, language).map_err(|e| e.to_string())? {
-        let raw = read_tracked_text_file(repo, &absolute_path).map_err(|e| e.to_string())?;
+        let (relative, raw) = read_tracked_text_file_with_relative(repo, &absolute_path)
+            .map_err(|e| e.to_string())?;
         let text = without_utf8_bom(&raw).to_owned();
-        let relative = absolute_path
-            .strip_prefix(repo)
-            .unwrap_or(&absolute_path)
-            .to_string_lossy()
-            .replace('\\', "/");
         let scanned = scan_localisation_entries(&text);
         for amb in scanned.ambiguous_entries {
             if wanted.contains_key(&amb.key) {

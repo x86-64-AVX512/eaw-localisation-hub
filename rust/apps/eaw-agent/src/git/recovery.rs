@@ -13,8 +13,18 @@ use crate::tracked_fs::read_tracked_bytes_bounded;
 const MAX_RECOVERY_BYTES: u64 = 16 * 1024 * 1024;
 
 pub fn has_local_git_changes(repository: &Path, relative_path: &str) -> bool {
-    run_git_sync(&["status", "--porcelain", "--", relative_path], repository)
-        .is_ok_and(|out| out.status == 0 && !out.stdout.trim().is_empty())
+    run_git_sync(
+        &[
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain",
+            "--",
+            relative_path,
+        ],
+        repository,
+    )
+    .is_ok_and(|out| out.status == 0 && !out.stdout.trim().is_empty())
 }
 
 /// Copies a locally modified tracked file into `<state_dir>/git-recovery/<sha16>/`

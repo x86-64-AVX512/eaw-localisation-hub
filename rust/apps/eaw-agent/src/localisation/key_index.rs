@@ -4,7 +4,8 @@
 //! cached parse results for unchanged files based on `(size, mtime_ns, ctime_ns)`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use eaw_core::localisation::records::{localisation_language, parse_localisation_records};
@@ -22,6 +23,7 @@ use super::scripted::{
 const MAX_FILES: usize = 10_000;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_WALK_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanguageKeySet {
@@ -110,13 +112,17 @@ pub fn collect_localisation_keys(
     }
 
     let mut discovered = Vec::new();
-    let mut dirs = vec![canonical_root];
+    let mut dirs = vec![(canonical_root, 0usize)];
     let mut files = 0usize;
     let mut bytes = 0u64;
     let mut complete = true;
 
-    while let Some(dir) = dirs.pop() {
+    while let Some((dir, depth)) = dirs.pop() {
         if !complete {
+            break;
+        }
+        if depth > MAX_WALK_DEPTH {
+            complete = false;
             break;
         }
         for entry in fs::read_dir(&dir)? {
@@ -127,7 +133,7 @@ pub fn collect_localisation_keys(
             }
             let location = entry.path();
             if ftype.is_dir() {
-                dirs.push(location);
+                dirs.push((location, depth + 1));
                 continue;
             }
             if !ftype.is_file() {
@@ -185,10 +191,24 @@ pub fn collect_localisation_keys(
         }
     }
 
-    let newly_parsed: Vec<(PathBuf, CachedKeyFile)> = to_parse
+    let newly_parsed: Vec<Option<(PathBuf, CachedKeyFile)>> = to_parse
         .into_par_iter()
-        .filter_map(|item| {
-            let raw = fs::read(&item.canonical).ok()?;
+        .map(|item| {
+            let mut file = File::open(&item.canonical).ok()?;
+            #[cfg(windows)]
+            {
+                let handle_path = eaw_win::file_identity::final_path_by_handle(&file).ok()?;
+                assert_canonical_containment(&canonical_repo, &handle_path, &item.canonical)
+                    .ok()?;
+            }
+            let mut raw = Vec::with_capacity((item.size as usize).min(MAX_FILE_BYTES as usize));
+            (&mut file)
+                .take(MAX_FILE_BYTES + 1)
+                .read_to_end(&mut raw)
+                .ok()?;
+            if raw.len() as u64 > MAX_FILE_BYTES {
+                return None;
+            }
             let body = String::from_utf8_lossy(&raw);
             let keys: Vec<String> = parse_localisation_records(&body)
                 .into_iter()
@@ -209,7 +229,11 @@ pub fn collect_localisation_keys(
         })
         .collect();
 
-    for (path, entry) in newly_parsed {
+    for parsed in newly_parsed {
+        let Some((path, entry)) = parsed else {
+            complete = false;
+            continue;
+        };
         if !entry.language.is_empty() {
             let target = language_keys.entry(entry.language.clone()).or_default();
             for key in &entry.keys {

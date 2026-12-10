@@ -5,7 +5,7 @@ use std::path::Path;
 use eaw_core::text::without_utf8_bom;
 use serde::{Deserialize, Serialize};
 
-use super::run_git_sync;
+use super::{run_git_sync, run_git_sync_bounded};
 
 const COMMIT_PREFIX: &str = "__EAW_HUB_COMMIT__";
 const FIELD_SEPARATOR: char = '\x1f';
@@ -80,7 +80,7 @@ pub fn supported_relative_path(value: &str) -> Result<String, String> {
 }
 
 fn run_git_checked(repository: &Path, args: &[&str], max_bytes: usize) -> Result<String, String> {
-    let out = run_git_sync(args, repository).map_err(|e| e.to_string())?;
+    let out = run_git_sync_bounded(args, repository, max_bytes).map_err(|e| e.to_string())?;
     if out.status != 0 {
         let detail = out.stderr.trim();
         return Err(if detail.is_empty() {
@@ -88,9 +88,6 @@ fn run_git_checked(repository: &Path, args: &[&str], max_bytes: usize) -> Result
         } else {
             detail.to_owned()
         });
-    }
-    if out.stdout.len() > max_bytes {
-        return Err("Git output exceeds maximum allowed size".into());
     }
     Ok(out.stdout)
 }
@@ -172,6 +169,8 @@ pub fn list_file_history(
     let output = run_git_checked(
         repository,
         &[
+            "-c",
+            "core.quotepath=false",
             "log",
             revision,
             "--follow",

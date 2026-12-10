@@ -98,10 +98,6 @@ impl DiffCache {
         self.directory.join(format!("{digest}.json.gz"))
     }
 
-    fn initialise_sync(&self) -> std::io::Result<()> {
-        fs::create_dir_all(&self.directory)
-    }
-
     pub fn get(&self, namespace: &str, key: &str) -> Option<Value> {
         let target = self.target(namespace, key);
         let file = match File::open(&target) {
@@ -141,74 +137,71 @@ impl DiffCache {
             key: key.to_owned(),
             value: value.clone(),
         };
-        let source = serde_json::to_vec(&envelope)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        if source.len() > self.maximum_entry_bytes {
+        let max_entry = self.maximum_entry_bytes;
+        let compressed =
+            tokio::task::spawn_blocking(move || -> std::io::Result<Option<Vec<u8>>> {
+                let source = serde_json::to_vec(&envelope)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                if source.len() > max_entry {
+                    return Ok(None);
+                }
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
+                encoder.write_all(&source)?;
+                Ok(Some(encoder.finish()?))
+            })
+            .await
+            .map_err(|e| {
+                std::io::Error::other(format!("DiffCache compression task failed: {e}"))
+            })??;
+        let Some(compressed) = compressed else {
             return Ok(false);
-        }
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
-        encoder.write_all(&source)?;
-        let compressed = encoder.finish()?;
+        };
 
         let _guard = self.maintenance.lock().await;
+        let directory = self.directory.clone();
         let target = self.target(namespace, key);
-        if target.exists() {
-            if let Ok(f) = OpenOptions::new().write(true).open(&target) {
-                let _ = f.set_modified(SystemTime::now());
+        let max_bytes = self.maximum_bytes;
+        let max_entries = self.maximum_entries;
+        tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+            match OpenOptions::new().write(true).open(&target) {
+                Ok(f) => {
+                    let _ = f.set_modified(SystemTime::now());
+                    prune_dir(&directory, max_bytes, max_entries)?;
+                    return Ok(true);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
             }
-            self.prune_sync()?;
-            return Ok(true);
-        }
 
-        self.initialise_sync()?;
-        let temp = self.directory.join(format!(
-            "{}.{}.{}.tmp",
-            target.file_name().unwrap().to_string_lossy(),
-            std::process::id(),
-            Uuid::new_v4()
-        ));
-        {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)?;
-            f.write_all(&compressed)?;
-        }
-        if let Err(err) = fs::rename(&temp, &target) {
-            let _ = fs::remove_file(&temp);
-            if !target.exists() {
-                return Err(err);
+            fs::create_dir_all(&directory)?;
+            let temp = directory.join(format!(
+                "{}.{}.{}.tmp",
+                target.file_name().unwrap().to_string_lossy(),
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temp)?;
+                f.write_all(&compressed)?;
             }
-        }
-        self.prune_sync()?;
-        Ok(true)
-    }
-
-    fn list_files_sync(&self) -> std::io::Result<Vec<CacheFileMeta>> {
-        self.initialise_sync()?;
-        let mut entries = Vec::new();
-        for entry in fs::read_dir(&self.directory)?.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if !is_cache_file_name(name_str) {
-                continue;
+            if let Err(err) = fs::rename(&temp, &target) {
+                let _ = fs::remove_file(&temp);
+                if !target.exists() {
+                    return Err(err);
+                }
             }
-            let path = entry.path();
-            if let Ok(meta) = fs::metadata(&path) {
-                entries.push(CacheFileMeta {
-                    path,
-                    bytes: meta.len(),
-                    modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                });
-            }
-        }
-        Ok(entries)
+            prune_dir(&directory, max_bytes, max_entries)?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| std::io::Error::other(format!("DiffCache write task failed: {e}")))?
     }
 
     pub fn stats(&self) -> std::io::Result<DiffCacheStats> {
-        let files = self.list_files_sync()?;
+        let files = list_cache_files(&self.directory)?;
         let bytes = files.iter().map(|f| f.bytes).sum();
         Ok(DiffCacheStats {
             entries: files.len(),
@@ -218,29 +211,65 @@ impl DiffCache {
         })
     }
 
-    fn prune_sync(&self) -> std::io::Result<()> {
-        let mut files = self.list_files_sync()?;
-        files.sort_by_key(|f| f.modified);
-        let mut total_bytes: u64 = files.iter().map(|f| f.bytes).sum();
-        let mut count = files.len();
-        for entry in files {
-            if total_bytes <= self.maximum_bytes && count <= self.maximum_entries {
-                break;
-            }
-            let _ = fs::remove_file(&entry.path);
-            total_bytes = total_bytes.saturating_sub(entry.bytes);
-            count = count.saturating_sub(1);
-        }
-        Ok(())
-    }
-
     pub async fn clear(&self) -> std::io::Result<DiffCacheStats> {
         let _guard = self.maintenance.lock().await;
-        let before = self.stats()?;
-        if self.directory.exists() {
-            fs::remove_dir_all(&self.directory)?;
-        }
-        fs::create_dir_all(&self.directory)?;
-        Ok(before)
+        let directory = self.directory.clone();
+        let max_bytes = self.maximum_bytes;
+        let max_entries = self.maximum_entries;
+        tokio::task::spawn_blocking(move || -> std::io::Result<DiffCacheStats> {
+            let files = list_cache_files(&directory)?;
+            let before = DiffCacheStats {
+                entries: files.len(),
+                bytes: files.iter().map(|f| f.bytes).sum(),
+                maximum_bytes: max_bytes,
+                maximum_entries: max_entries,
+            };
+            if directory.exists() {
+                fs::remove_dir_all(&directory)?;
+            }
+            fs::create_dir_all(&directory)?;
+            Ok(before)
+        })
+        .await
+        .map_err(|e| std::io::Error::other(format!("DiffCache clear task failed: {e}")))?
     }
+}
+
+fn list_cache_files(directory: &Path) -> std::io::Result<Vec<CacheFileMeta>> {
+    fs::create_dir_all(directory)?;
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(directory)?.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_cache_file_name(name_str) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::metadata(&path) {
+            entries.push(CacheFileMeta {
+                path,
+                bytes: meta.len(),
+                modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            });
+        }
+    }
+    Ok(entries)
+}
+
+fn prune_dir(directory: &Path, maximum_bytes: u64, maximum_entries: usize) -> std::io::Result<()> {
+    let mut files = list_cache_files(directory)?;
+    files.sort_by_key(|f| f.modified);
+    let mut total_bytes: u64 = files.iter().map(|f| f.bytes).sum();
+    let mut count = files.len();
+    for entry in files {
+        if total_bytes <= maximum_bytes && count <= maximum_entries {
+            break;
+        }
+        let _ = fs::remove_file(&entry.path);
+        total_bytes = total_bytes.saturating_sub(entry.bytes);
+        count = count.saturating_sub(1);
+    }
+    Ok(())
 }
