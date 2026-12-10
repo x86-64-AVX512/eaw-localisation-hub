@@ -323,10 +323,11 @@ pub async fn run_git_async(
         match stdout_res {
             Ok(Some(stdout_buf)) => {
                 let status = child.wait().await?;
-                let stderr_buf = match stderr_guard.0.take() {
+                let stderr_buf = match stderr_guard.0.as_mut() {
                     Some(handle) => handle.await.ok().and_then(Result::ok).unwrap_or_default(),
                     None => Vec::new(),
                 };
+                stderr_guard.0 = None;
                 Ok(GitOutput {
                     status: status.code().unwrap_or(-1),
                     stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),

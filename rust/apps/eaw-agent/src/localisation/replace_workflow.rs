@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::tracked_fs::{
-    MAX_TRACKED_TEXT_BYTES, TrackedFsError, assert_canonical_containment,
+    MAX_TRACKED_TEXT_BYTES, TrackedFsError, WrittenReceipt, assert_canonical_containment,
     read_tracked_bytes_bounded, read_tracked_text_file_with_relative, restore_tracked_raw_bytes,
     write_tracked_text_file_checked,
 };
@@ -386,7 +386,7 @@ pub fn apply_key_replacements(
         path: String,
         absolute_path: PathBuf,
         original_bytes: Vec<u8>,
-        expected_after: String,
+        receipt: WrittenReceipt,
     }
     let mut written_originals: Vec<RollbackEntry> = Vec::new();
 
@@ -410,7 +410,7 @@ pub fn apply_key_replacements(
             }
             let next = replace_localisation_values(&original, &wanted)?.text;
             let expected_before = normalise_line_endings(&original);
-            let written = write_tracked_text_file_checked(
+            let receipt = write_tracked_text_file_checked(
                 repo,
                 &absolute_path,
                 &with_utf8_bom(&next),
@@ -433,12 +433,12 @@ pub fn apply_key_replacements(
                 }
                 other => other.to_string(),
             })?;
-            if written {
+            if let Some(receipt) = receipt {
                 written_originals.push(RollbackEntry {
                     path: file.path.clone(),
                     absolute_path,
                     original_bytes,
-                    expected_after: normalise_line_endings(&next),
+                    receipt,
                 });
             }
         }
@@ -452,7 +452,7 @@ pub fn apply_key_replacements(
                 repo,
                 &item.absolute_path,
                 &item.original_bytes,
-                &item.expected_after,
+                &item.receipt,
             ) {
                 rollback_failures.push(format!("{} ({rb_err})", item.path));
             }

@@ -657,20 +657,27 @@ async fn regression_unicode_paths_streaming_git_limits_quotepath_cp1251_and_nbsp
     );
     assert!(write_tracked_text_file(tmp_fs.path(), mixed_rel, &oversized, None, || true).is_err());
 
-    // Write valid change, then raw-byte rollback restores exact mixed CRLF/LF bytes.
+    // Write valid change, then verify receipt rejects mismatched canonical_rel and
+    // raw-byte rollback restores exact mixed CRLF/LF bytes on matching receipt.
     let updated_text = "l_english:\n a:0 \"Updated\"\n b:0 \"Two\"\n";
+    let receipt = write_tracked_text_file_checked(
+        tmp_fs.path(),
+        mixed_rel,
+        &with_utf8_bom(updated_text),
+        None,
+        |_| Ok(()),
+        || true,
+    )
+    .expect("write mixed")
+    .expect("receipt");
+    let mut wrong_receipt = receipt.clone();
+    wrong_receipt.canonical_rel = "localisation/english/other_l_english.yml".into();
+    assert!(matches!(
+        restore_tracked_raw_bytes(tmp_fs.path(), mixed_rel, mixed_original, &wrong_receipt),
+        Err(TrackedFsError::IdentityChanged(_))
+    ));
     assert!(
-        write_tracked_text_file(
-            tmp_fs.path(),
-            mixed_rel,
-            &with_utf8_bom(updated_text),
-            None,
-            || true
-        )
-        .expect("write mixed")
-    );
-    assert!(
-        restore_tracked_raw_bytes(tmp_fs.path(), mixed_rel, mixed_original, updated_text)
+        restore_tracked_raw_bytes(tmp_fs.path(), mixed_rel, mixed_original, &receipt)
             .expect("raw rollback")
     );
     assert_eq!(fs::read(&mixed_abs).unwrap(), mixed_original);

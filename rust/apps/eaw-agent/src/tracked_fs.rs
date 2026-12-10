@@ -15,11 +15,20 @@ use eaw_core::constants::is_tracked_relative_path;
 use eaw_core::text::{
     dominant_line_ending, normalise_line_endings, preserve_line_endings, without_utf8_bom,
 };
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::git::run_git_sync;
 
 pub const MAX_TRACKED_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Receipt returned after an atomic tracked write, binding rollback to the
+/// exact canonical path and byte digest that was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenReceipt {
+    pub canonical_rel: String,
+    pub written_sha256: [u8; 32],
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrackedFsError {
@@ -431,7 +440,7 @@ fn compute_git_eol_preference(
 /// verification, canonical-path guard, expected-content guard, EOL preservation,
 /// size bound check, `sync_all`, and atomic rename (never unlinking destination).
 ///
-/// Returns `Ok(true)` if the file was replaced, `Ok(false)` if unchanged or
+/// Returns `Ok(Some(receipt))` if the file was replaced, `Ok(None)` if unchanged or
 /// cancelled by `is_current`.
 pub fn write_tracked_text_file_checked<G, F>(
     repo_root: &Path,
@@ -440,7 +449,7 @@ pub fn write_tracked_text_file_checked<G, F>(
     expected_text: Option<&str>,
     check_canonical_rel: G,
     is_current: F,
-) -> Result<bool, TrackedFsError>
+) -> Result<Option<WrittenReceipt>, TrackedFsError>
 where
     G: FnOnce(&str) -> Result<(), TrackedFsError>,
     F: FnOnce() -> bool,
@@ -480,7 +489,7 @@ where
     let preferred_ending = preferred_tracked_line_ending(repo_root, &canonical_rel, &current);
     let materialised = preserve_line_endings(text, &current, &preferred_ending);
     if materialised == current {
-        return Ok(false);
+        return Ok(None);
     }
     if materialised.len() as u64 > MAX_TRACKED_TEXT_BYTES {
         return Err(TrackedFsError::Io(
@@ -488,15 +497,25 @@ where
         ));
     }
 
-    atomic_replace_tracked_file(
+    let written_bytes = materialised.as_bytes();
+    let written_sha256: [u8; 32] = Sha256::digest(written_bytes).into();
+    let replaced = atomic_replace_tracked_file(
         repo_root,
         &full_file,
         handle,
         &canonical_file,
         opened_id,
-        materialised.as_bytes(),
+        written_bytes,
         is_current,
-    )
+    )?;
+    if replaced {
+        Ok(Some(WrittenReceipt {
+            canonical_rel,
+            written_sha256,
+        }))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Atomically writes `text` to a tracked repository file.
@@ -510,28 +529,35 @@ pub fn write_tracked_text_file<F>(
 where
     F: FnOnce() -> bool,
 {
-    write_tracked_text_file_checked(
+    Ok(write_tracked_text_file_checked(
         repo_root,
         absolute_path,
         text,
         expected_text,
         |_| Ok(()),
         is_current,
-    )
+    )?
+    .is_some())
 }
 
 /// Atomically restores exact `original_bytes` to a tracked file during rollback,
-/// without running line-ending conversion, after verifying that the file still
-/// matches `expected_after_normalised` and canonical containment.
+/// without running line-ending conversion, after verifying both the canonical
+/// relative path and exact SHA-256 byte digest recorded in `receipt`.
 pub fn restore_tracked_raw_bytes(
     repo_root: &Path,
     absolute_path: &Path,
     original_bytes: &[u8],
-    expected_after_normalised: &str,
+    receipt: &WrittenReceipt,
 ) -> Result<bool, TrackedFsError> {
     let (full_file, _) = resolve_tracked_relative(repo_root, absolute_path)?;
-    let (mut handle, _, canonical_file, opened_id) =
+    let (mut handle, actual_rel, canonical_file, opened_id) =
         open_verified_tracked_file(repo_root, &full_file, true)?;
+    if actual_rel != receipt.canonical_rel {
+        return Err(TrackedFsError::IdentityChanged(format!(
+            "Canonical path changed before rollback: {} -> {actual_rel}",
+            receipt.canonical_rel
+        )));
+    }
     let mut raw_current = Vec::new();
     let cap = MAX_TRACKED_TEXT_BYTES.max(original_bytes.len() as u64);
     (&mut handle)
@@ -543,10 +569,10 @@ pub fn restore_tracked_raw_bytes(
             "Tracked file exceeds maximum allowed size during rollback.".into(),
         ));
     }
-    let current = String::from_utf8_lossy(&raw_current);
-    if normalise_line_endings(without_utf8_bom(&current)) != expected_after_normalised {
+    let current_sha256: [u8; 32] = Sha256::digest(&raw_current).into();
+    if current_sha256 != receipt.written_sha256 {
         return Err(TrackedFsError::ExternalChange(format!(
-            "File changed before rollback: {}",
+            "File bytes changed before rollback: {}",
             full_file.display()
         )));
     }
