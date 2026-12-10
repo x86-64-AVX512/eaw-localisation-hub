@@ -65,7 +65,7 @@ pub struct CodexRpc {
     pending: PendingCalls,
     notifications: broadcast::Sender<Value>,
     close_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
-    done_rx: watch::Receiver<bool>,
+    done_rx: watch::Receiver<Option<Result<(), String>>>,
 }
 
 impl CodexRpc {
@@ -127,7 +127,7 @@ impl CodexRpc {
         let (notif_tx, _) = broadcast::channel::<Value>(256);
         let closed = Arc::new(AtomicBool::new(false));
         let (close_tx, close_rx) = oneshot::channel::<()>();
-        let (done_tx, done_rx) = watch::channel(false);
+        let (done_tx, done_rx) = watch::channel::<Option<Result<(), String>>>(None);
 
         let rpc = Arc::new(Self {
             cwd: cwd.clone(),
@@ -168,12 +168,19 @@ impl CodexRpc {
         let notif_child = notif_tx.clone();
         let close_tx_holder = Arc::clone(&rpc.close_tx);
         tokio::spawn(async move {
+            let mut cleanup_err: Option<String> = None;
             tokio::select! {
                 _ = close_rx => {
                     let _ = child.start_kill();
-                    let _ = child.wait().await;
+                    if let Err(e) = child.wait().await {
+                        cleanup_err = Some(format!("Failed waiting for Codex exit: {e}"));
+                    }
                 }
-                _ = child.wait() => {}
+                res = child.wait() => {
+                    if let Err(e) = res {
+                        cleanup_err = Some(format!("Failed waiting for Codex exit: {e}"));
+                    }
+                }
             }
             close_and_fail(
                 &closed_child,
@@ -188,14 +195,34 @@ impl CodexRpc {
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with("eaw-codex-localisation-"))
             {
+                let mut last_rm_err: Option<std::io::Error> = None;
                 for _ in 0..3 {
-                    if std::fs::remove_dir_all(&cleanup_cwd).is_ok() {
-                        break;
+                    match std::fs::remove_dir_all(&cleanup_cwd) {
+                        Ok(()) => {
+                            last_rm_err = None;
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            last_rm_err = None;
+                            break;
+                        }
+                        Err(e) => {
+                            last_rm_err = Some(e);
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                if let Some(e) = last_rm_err
+                    && cleanup_err.is_none()
+                {
+                    cleanup_err = Some(format!("Failed to clean Codex temp directory: {e}"));
                 }
             }
-            let _ = done_tx.send(true);
+            let outcome = match cleanup_err {
+                None => Ok(()),
+                Some(msg) => Err(msg),
+            };
+            let _ = done_tx.send(Some(outcome));
         });
 
         // Reader task (bounded per-line read; kills child on protocol/size error).
@@ -539,16 +566,26 @@ impl CodexRpc {
     }
 
     /// Waits for the child process to exit and its temporary working directory to be cleaned up.
-    pub async fn wait_closed(&self) {
+    pub async fn wait_closed(&self) -> Result<(), String> {
         let mut rx = self.done_rx.clone();
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
-            while !*rx.borrow() {
+        match tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(res) = rx.borrow().clone() {
+                    return res;
+                }
                 if rx.changed().await.is_err() {
-                    break;
+                    return rx
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| Err("Codex cleanup task terminated early.".into()));
                 }
             }
         })
-        .await;
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err("Timed out waiting for Codex process and temp directory cleanup.".into()),
+        }
     }
 }
 

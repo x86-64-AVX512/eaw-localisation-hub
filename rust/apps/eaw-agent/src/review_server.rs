@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use axum::Router;
@@ -278,6 +278,8 @@ struct ReviewServerState {
     closing: AtomicBool,
     active_ws: AtomicUsize,
     ws_drained: Notify,
+    next_ws_id: AtomicU64,
+    ws_tasks: std::sync::Mutex<HashMap<u64, tokio::task::AbortHandle>>,
 }
 
 pub struct ReviewServerHandle {
@@ -347,6 +349,8 @@ impl ReviewServerHandle {
             closing: AtomicBool::new(false),
             active_ws: AtomicUsize::new(0),
             ws_drained: Notify::new(),
+            next_ws_id: AtomicU64::new(1),
+            ws_tasks: std::sync::Mutex::new(HashMap::new()),
         });
 
         let app = Router::new()
@@ -407,8 +411,10 @@ impl ReviewServerHandle {
             task.abort();
             let _ = task.await;
         }
-        // Wait briefly for active WebSocket tasks to send their Close frames and exit.
-        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        // Wait briefly for active WebSocket tasks to send their Close frames and exit;
+        // if any linger past the deadline, abort them and wait for full unwind
+        // BEFORE stopping background services.
+        let drained = tokio::time::timeout(Duration::from_secs(1), async {
             while self.state.active_ws.load(Ordering::Acquire) > 0 {
                 let notified = self.state.ws_drained.notified();
                 if self.state.active_ws.load(Ordering::Acquire) == 0 {
@@ -418,6 +424,23 @@ impl ReviewServerHandle {
             }
         })
         .await;
+        if drained.is_err() {
+            if let Ok(tasks) = self.state.ws_tasks.lock() {
+                for handle in tasks.values() {
+                    handle.abort();
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                while self.state.active_ws.load(Ordering::Acquire) > 0 {
+                    let notified = self.state.ws_drained.notified();
+                    if self.state.active_ws.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await;
+        }
         if let Some(sync) = &self.state.repo_sync {
             sync.close().await;
         }
@@ -557,7 +580,23 @@ async fn handle_ws_upgrade(
     let st = Arc::clone(&state);
     ws.max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_review_ws(socket, st, multiplex))
+        .on_upgrade(move |socket| async move {
+            let ws_id = st.next_ws_id.fetch_add(1, Ordering::Relaxed);
+            let st_task = Arc::clone(&st);
+            let handle = tokio::spawn(handle_review_ws(socket, st_task, multiplex, ws_id));
+            let abort_handle = handle.abort_handle();
+            if let Ok(mut tasks) = st.ws_tasks.lock() {
+                tasks.insert(ws_id, abort_handle.clone());
+            }
+            if st.closing.load(Ordering::Acquire) {
+                st.access_epoch_tx
+                    .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+            }
+            let _ = handle.await;
+            if let Ok(mut tasks) = st.ws_tasks.lock() {
+                tasks.remove(&ws_id);
+            }
+        })
 }
 
 async fn handle_request(
@@ -2156,19 +2195,24 @@ impl Drop for WithdrawGuard {
 
 struct ActiveWsGuard {
     state: Arc<ReviewServerState>,
+    ws_id: u64,
 }
 
 impl ActiveWsGuard {
-    fn enter(state: &Arc<ReviewServerState>) -> Self {
+    fn enter(state: &Arc<ReviewServerState>, ws_id: u64) -> Self {
         state.active_ws.fetch_add(1, Ordering::AcqRel);
         Self {
             state: Arc::clone(state),
+            ws_id,
         }
     }
 }
 
 impl Drop for ActiveWsGuard {
     fn drop(&mut self) {
+        if let Ok(mut tasks) = self.state.ws_tasks.lock() {
+            tasks.remove(&self.ws_id);
+        }
         if self.state.active_ws.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.state.ws_drained.notify_waiters();
         }
@@ -2176,14 +2220,17 @@ impl Drop for ActiveWsGuard {
 }
 
 struct MuxChannel {
+    instance_id: u64,
     tx: mpsc::Sender<Value>,
     forwarder: tokio::task::JoinHandle<()>,
     sleep_task: Option<tokio::task::JoinHandle<()>>,
+    active_sleep_id: Option<u64>,
     epoch: u64,
 }
 
 impl MuxChannel {
     fn cancel_sleep(&mut self) {
+        self.active_sleep_id = None;
         if let Some(task) = self.sleep_task.take() {
             task.abort();
         }
@@ -2199,7 +2246,9 @@ impl Drop for MuxChannel {
 
 struct SleepOutcome {
     session_id: String,
+    instance_id: u64,
     epoch: u64,
+    sleep_id: u64,
     allowed: bool,
 }
 
@@ -2207,13 +2256,32 @@ enum MuxStep {
     Continue,
     Invalid,
     Backpressure,
+    AccessLost,
 }
 
-async fn send_control_frame(out_tx: &mpsc::Sender<Value>, msg: Value) -> bool {
-    matches!(
-        tokio::time::timeout(WS_SEND_TIMEOUT, out_tx.send(msg)).await,
-        Ok(Ok(()))
-    )
+enum ControlSendOutcome {
+    Sent,
+    Backpressure,
+    AccessLost,
+}
+
+async fn send_control_frame(
+    out_tx: &mpsc::Sender<Value>,
+    msg: Value,
+    access_rx: &mut watch::Receiver<u64>,
+    initial_epoch: u64,
+) -> ControlSendOutcome {
+    tokio::select! {
+        biased;
+        _ = wait_access_lost(access_rx, initial_epoch) => ControlSendOutcome::AccessLost,
+        res = tokio::time::timeout(WS_SEND_TIMEOUT, out_tx.send(msg)) => {
+            if matches!(res, Ok(Ok(()))) {
+                ControlSendOutcome::Sent
+            } else {
+                ControlSendOutcome::Backpressure
+            }
+        }
+    }
 }
 
 async fn wait_access_lost(access_rx: &mut watch::Receiver<u64>, initial_epoch: u64) {
@@ -2227,8 +2295,13 @@ async fn wait_access_lost(access_rx: &mut watch::Receiver<u64>, initial_epoch: u
     }
 }
 
-async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, multiplex: bool) {
-    let _active_guard = ActiveWsGuard::enter(&state);
+async fn handle_review_ws(
+    mut socket: WebSocket,
+    state: Arc<ReviewServerState>,
+    multiplex: bool,
+    ws_id: u64,
+) {
+    let _active_guard = ActiveWsGuard::enter(&state, ws_id);
     // Subscribe BEFORE checking `closing` and `review_access_denied()` so an
     // access-loss or shutdown signal fired concurrently can never be missed.
     let mut access_rx = state.access_epoch_tx.subscribe();
@@ -2262,17 +2335,19 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
                     let Some(msg) = msg else {
                         break None;
                     };
-                    if let Ok(text) = serde_json::to_string(&msg)
-                        && !matches!(
-                            tokio::time::timeout(
-                                WS_SEND_TIMEOUT,
-                                ws_sink.send(WsMessage::Text(text.into()))
-                            )
-                            .await,
-                            Ok(Ok(()))
-                        )
-                    {
-                        break None;
+                    if let Ok(text) = serde_json::to_string(&msg) {
+                        let send_fut = ws_sink.send(WsMessage::Text(text.into()));
+                        tokio::select! {
+                            biased;
+                            stop = &mut stop_rx => {
+                                break stop.ok().flatten();
+                            }
+                            res = tokio::time::timeout(WS_SEND_TIMEOUT, send_fut) => {
+                                if !matches!(res, Ok(Ok(()))) {
+                                    break None;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2291,6 +2366,8 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
 
     let mut mux_sessions: HashMap<String, MuxChannel> = HashMap::new();
     let mut active_session = String::new();
+    let mut next_channel_instance: u64 = 1;
+    let mut next_sleep_id: u64 = 1;
     let mut close_code: Option<(u16, &'static str)> = None;
 
     loop {
@@ -2310,10 +2387,14 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
                 let Some(ch) = mux_sessions.get_mut(&outcome.session_id) else {
                     continue;
                 };
-                if ch.epoch != outcome.epoch {
+                if ch.instance_id != outcome.instance_id
+                    || ch.epoch != outcome.epoch
+                    || ch.active_sleep_id != Some(outcome.sleep_id)
+                {
                     continue;
                 }
                 ch.sleep_task = None;
+                ch.active_sleep_id = None;
                 let still_inactive = active_session.as_str() != outcome.session_id;
                 let frame = if outcome.allowed && still_inactive {
                     mux_sessions.remove(&outcome.session_id);
@@ -2328,9 +2409,16 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
                         "sessionId": outcome.session_id
                     })
                 };
-                if !send_control_frame(&out_tx, frame).await {
-                    close_code = Some((1011, "Outbound queue stalled"));
-                    break;
+                match send_control_frame(&out_tx, frame, &mut access_rx, initial_epoch).await {
+                    ControlSendOutcome::Sent => {}
+                    ControlSendOutcome::Backpressure => {
+                        close_code = Some((1011, "Outbound queue stalled"));
+                        break;
+                    }
+                    ControlSendOutcome::AccessLost => {
+                        close_code = Some((REVIEW_SESSION_CLOSED, "Hub session ended"));
+                        break;
+                    }
                 }
             }
             frame = ws_stream.next() => {
@@ -2355,6 +2443,10 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
                                 &sleep_done_tx,
                                 &mut mux_sessions,
                                 &mut active_session,
+                                &mut next_channel_instance,
+                                &mut next_sleep_id,
+                                &mut access_rx,
+                                initial_epoch,
                             )
                             .await
                             {
@@ -2365,6 +2457,10 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
                                 }
                                 MuxStep::Backpressure => {
                                     close_code = Some((1011, "Outbound queue stalled"));
+                                    break;
+                                }
+                                MuxStep::AccessLost => {
+                                    close_code = Some((REVIEW_SESSION_CLOSED, "Hub session ended"));
                                     break;
                                 }
                             }
@@ -2413,6 +2509,7 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_multiplex_frame(
     text: &str,
     state: &Arc<ReviewServerState>,
@@ -2421,6 +2518,10 @@ async fn handle_multiplex_frame(
     sleep_done_tx: &mpsc::Sender<SleepOutcome>,
     sessions: &mut HashMap<String, MuxChannel>,
     active: &mut String,
+    next_channel_instance: &mut u64,
+    next_sleep_id: &mut u64,
+    access_rx: &mut watch::Receiver<u64>,
+    initial_epoch: u64,
 ) -> MuxStep {
     let Ok(frame) = serde_json::from_str::<Value>(text) else {
         return MuxStep::Invalid;
@@ -2458,19 +2559,21 @@ async fn handle_multiplex_frame(
                 return MuxStep::Continue;
             }
             if sessions.len() >= MAX_MULTIPLEX_CHANNELS {
-                let sent = send_control_frame(
+                return match send_control_frame(
                     out_tx,
                     json!({
                         "type": "reviewSessionClosed",
                         "sessionId": id,
                         "reason": "limit"
                     }),
+                    access_rx,
+                    initial_epoch,
                 )
-                .await;
-                return if sent {
-                    MuxStep::Continue
-                } else {
-                    MuxStep::Backpressure
+                .await
+                {
+                    ControlSendOutcome::Sent => MuxStep::Continue,
+                    ControlSendOutcome::Backpressure => MuxStep::Backpressure,
+                    ControlSendOutcome::AccessLost => MuxStep::AccessLost,
                 };
             }
             let (ch_tx, mut ch_rx) = mpsc::channel::<Value>(WS_MUX_CHANNEL_CAPACITY);
@@ -2493,43 +2596,60 @@ async fn handle_multiplex_frame(
                     }
                 }
             });
+            let instance_id = *next_channel_instance;
+            *next_channel_instance = next_channel_instance.wrapping_add(1);
             sessions.insert(
                 id.to_owned(),
                 MuxChannel {
+                    instance_id,
                     tx: ch_tx,
                     forwarder,
                     sleep_task: None,
+                    active_sleep_id: None,
                     epoch: 1,
                 },
             );
-            if !send_control_frame(
+            match send_control_frame(
                 out_tx,
                 json!({ "type": "reviewSessionOpened", "sessionId": id }),
+                access_rx,
+                initial_epoch,
             )
             .await
             {
-                sessions.remove(id);
-                return MuxStep::Backpressure;
+                ControlSendOutcome::Sent => MuxStep::Continue,
+                ControlSendOutcome::Backpressure => {
+                    sessions.remove(id);
+                    MuxStep::Backpressure
+                }
+                ControlSendOutcome::AccessLost => {
+                    sessions.remove(id);
+                    MuxStep::AccessLost
+                }
             }
-            MuxStep::Continue
         }
         "close" => {
             if active.as_str() == id {
                 state.backend.on_review_session_deactivate(id);
                 active.clear();
             }
-            if sessions.remove(id).is_some()
-                && !send_control_frame(
+            if sessions.remove(id).is_some() {
+                return match send_control_frame(
                     out_tx,
                     json!({
                         "type": "reviewSessionClosed",
                         "sessionId": id,
                         "reason": "closed"
                     }),
+                    access_rx,
+                    initial_epoch,
                 )
                 .await
-            {
-                return MuxStep::Backpressure;
+                {
+                    ControlSendOutcome::Sent => MuxStep::Continue,
+                    ControlSendOutcome::Backpressure => MuxStep::Backpressure,
+                    ControlSendOutcome::AccessLost => MuxStep::AccessLost,
+                };
             }
             MuxStep::Continue
         }
@@ -2545,10 +2665,10 @@ async fn handle_multiplex_frame(
             if validate_client_message(&msg).is_err() {
                 return MuxStep::Invalid;
             }
-            if msg_type == "activate" {
-                ch.cancel_sleep();
-                ch.epoch = ch.epoch.wrapping_add(1);
-            }
+            // Any client message on this channel invalidates an in-flight sleep attempt
+            // (matches JS `review-multiplexer.mjs` epoch bump on every message).
+            ch.cancel_sleep();
+            ch.epoch = ch.epoch.wrapping_add(1);
             state
                 .backend
                 .on_review_client_message(Some(id), msg, &ch.tx);
@@ -2559,24 +2679,30 @@ async fn handle_multiplex_frame(
                 return MuxStep::Continue;
             };
             if active.as_str() == id {
-                let sent = send_control_frame(
+                return match send_control_frame(
                     out_tx,
                     json!({
                         "type": "reviewSessionSleepDenied",
                         "sessionId": id
                     }),
+                    access_rx,
+                    initial_epoch,
                 )
-                .await;
-                return if sent {
-                    MuxStep::Continue
-                } else {
-                    MuxStep::Backpressure
+                .await
+                {
+                    ControlSendOutcome::Sent => MuxStep::Continue,
+                    ControlSendOutcome::Backpressure => MuxStep::Backpressure,
+                    ControlSendOutcome::AccessLost => MuxStep::AccessLost,
                 };
             }
-            // Spawn sleep preparation asynchronously so incoming `select` or
-            // `close` frames continue to be read immediately and cancel sleep.
+            // Spawn sleep preparation asynchronously with unique (instance_id, epoch, sleep_id)
+            // so incoming `select`, `message`, `close`, or repeated `sleep` frames cancel stale results.
             ch.cancel_sleep();
+            let instance_id = ch.instance_id;
             let expected_epoch = ch.epoch;
+            let sleep_id = *next_sleep_id;
+            *next_sleep_id = next_sleep_id.wrapping_add(1);
+            ch.active_sleep_id = Some(sleep_id);
             let state_clone = Arc::clone(state);
             let done_tx = sleep_done_tx.clone();
             let sid = id.to_owned();
@@ -2590,7 +2716,9 @@ async fn handle_multiplex_frame(
                 let _ = done_tx
                     .send(SleepOutcome {
                         session_id: sid,
+                        instance_id,
                         epoch: expected_epoch,
+                        sleep_id,
                         allowed,
                     })
                     .await;

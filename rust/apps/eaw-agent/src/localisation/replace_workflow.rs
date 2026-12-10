@@ -453,7 +453,18 @@ where
                         .map_err(|msg| TrackedFsError::OutsideScope(msg.to_owned()))?;
                     authorize_commit(actual_rel).map_err(TrackedFsError::OutsideScope)
                 },
-                || authorize_commit(&file.path).is_ok(),
+                |latest_rel| {
+                    if latest_rel != file.path {
+                        return Err(TrackedFsError::OutsideScope(format!(
+                            "Канонический путь файла изменился перед записью: {} -> {latest_rel}",
+                            file.path
+                        )));
+                    }
+                    require_document_edit(Some(actor_roles), latest_rel)
+                        .map_err(|msg| TrackedFsError::OutsideScope(msg.to_owned()))?;
+                    authorize_commit(latest_rel).map_err(TrackedFsError::OutsideScope)?;
+                    Ok(true)
+                },
             )
             .map_err(|err| match err {
                 TrackedFsError::ExternalChange(_) => {

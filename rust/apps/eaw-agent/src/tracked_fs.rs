@@ -441,18 +441,20 @@ fn compute_git_eol_preference(
 /// size bound check, `sync_all`, and atomic rename (never unlinking destination).
 ///
 /// Returns `Ok(Some(receipt))` if the file was replaced, `Ok(None)` if unchanged or
-/// cancelled by `is_current`.
+/// skipped by `before_rename` returning `Ok(false)`. Returning `Err(_)` from
+/// `before_rename` aborts before `fs::rename` and surfaces the error to callers
+/// (e.g., to trigger batch rollback).
 pub fn write_tracked_text_file_checked<G, F>(
     repo_root: &Path,
     absolute_path: &Path,
     text: &str,
     expected_text: Option<&str>,
     check_canonical_rel: G,
-    is_current: F,
+    before_rename: F,
 ) -> Result<Option<WrittenReceipt>, TrackedFsError>
 where
     G: FnOnce(&str) -> Result<(), TrackedFsError>,
-    F: FnOnce() -> bool,
+    F: FnOnce(&str) -> Result<bool, TrackedFsError>,
 {
     let (full_file, _) = resolve_tracked_relative(repo_root, absolute_path)?;
     let (mut handle, canonical_rel, canonical_file, opened_id) =
@@ -506,7 +508,7 @@ where
         &canonical_file,
         opened_id,
         written_bytes,
-        is_current,
+        before_rename,
     )?;
     if replaced {
         Ok(Some(WrittenReceipt {
@@ -535,7 +537,7 @@ where
         text,
         expected_text,
         |_| Ok(()),
-        is_current,
+        |_| Ok(is_current()),
     )?
     .is_some())
 }
@@ -586,7 +588,7 @@ pub fn restore_tracked_raw_bytes(
         &canonical_file,
         opened_id,
         original_bytes,
-        || true,
+        |_| Ok(true),
     )
 }
 
@@ -597,10 +599,10 @@ fn atomic_replace_tracked_file<F>(
     canonical_file: &Path,
     opened_id: eaw_win::file_identity::FileIdentity,
     payload: &[u8],
-    is_current: F,
+    before_rename: F,
 ) -> Result<bool, TrackedFsError>
 where
-    F: FnOnce() -> bool,
+    F: FnOnce(&str) -> Result<bool, TrackedFsError>,
 {
     let parent = canonical_file
         .parent()
@@ -635,9 +637,6 @@ where
             .map_err(|e| TrackedFsError::Io(e.to_string()))?;
     }
 
-    if !is_current() {
-        return Ok(false);
-    }
     // Release handle before atomic replace on Windows, then immediately re-verify
     // canonical containment and exact file identity + timestamps.
     drop(handle);
@@ -662,6 +661,11 @@ where
             "File changed during atomic write: {}",
             full_file.display()
         )));
+    }
+
+    // Run final caller check right after handle re-verification, directly before rename.
+    if !before_rename(&latest_rel)? {
+        return Ok(false);
     }
 
     // Never unlink destination as fallback: failed replace preserves the old file intact.

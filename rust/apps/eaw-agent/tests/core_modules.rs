@@ -646,7 +646,7 @@ async fn regression_unicode_paths_streaming_git_limits_quotepath_cp1251_and_nbsp
             assert_eq!(actual_rel, "localisation/english/mixed_l_english.yml");
             Err(TrackedFsError::OutsideScope("role denied".into()))
         },
-        || true,
+        |_| Ok(true),
     );
     assert!(matches!(denied, Err(TrackedFsError::OutsideScope(_))));
 
@@ -666,7 +666,7 @@ async fn regression_unicode_paths_streaming_git_limits_quotepath_cp1251_and_nbsp
         &with_utf8_bom(updated_text),
         None,
         |_| Ok(()),
-        || true,
+        |_| Ok(true),
     )
     .expect("write mixed")
     .expect("receipt");

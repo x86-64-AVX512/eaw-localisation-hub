@@ -302,19 +302,8 @@ impl CodexLocalisationAssistant {
         // Once spawned, CodexRpc's child lifecycle task owns temp cwd cleanup.
         cwd_guard.0 = None;
 
-        // Register the starting worker immediately so concurrent `close()` can
-        // stop it and await full process + cwd cleanup.
-        {
-            let mut g = self.state.lock().await;
-            if g.closed {
-                worker.close("Запрос ИИ отменён.");
-                worker.wait_closed().await;
-                return Err("Запрос ИИ отменён.".into());
-            }
-            g.starting_worker = Some(Arc::clone(&worker));
-        }
-
-        // If this async startup is cancelled mid-flight, close the spawned worker immediately.
+        // Create WorkerInitGuard IMMEDIATELY after spawn (BEFORE any `.await`)
+        // so cancellation while waiting on `state.lock()` still kills the worker.
         struct WorkerInitGuard {
             worker: Option<Arc<CodexRpc>>,
             state: Arc<Mutex<AssistantState>>,
@@ -337,6 +326,19 @@ impl CodexLocalisationAssistant {
             worker: Some(Arc::clone(&worker)),
             state: Arc::clone(&self.state),
         };
+
+        // Register the starting worker immediately so concurrent `close()` can
+        // stop it and await full process + cwd cleanup.
+        {
+            let mut g = self.state.lock().await;
+            if g.closed {
+                init_guard.worker = None;
+                worker.close("Запрос ИИ отменён.");
+                let _ = worker.wait_closed().await;
+                return Err("Запрос ИИ отменён.".into());
+            }
+            g.starting_worker = Some(Arc::clone(&worker));
+        }
 
         worker.initialise().await?;
         let settings = worker
@@ -923,11 +925,11 @@ impl CodexLocalisationAssistant {
         }
         if let Some(w) = worker {
             w.close("Запрос ИИ отменён.");
-            w.wait_closed().await;
+            let _ = w.wait_closed().await;
         }
         if let Some(w) = starting {
             w.close("Запрос ИИ отменён.");
-            w.wait_closed().await;
+            let _ = w.wait_closed().await;
         }
     }
 }

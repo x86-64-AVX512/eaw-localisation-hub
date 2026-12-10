@@ -21,6 +21,9 @@ use eaw_agent::codex::usage::review_rate_limits;
 use eaw_agent::diff_cache::DiffCache;
 use eaw_agent::git::context::current_git_commit;
 use eaw_agent::git::run_git_sync;
+use eaw_agent::localisation::replace_workflow::{
+    ExpectedFileHash, apply_key_replacements_checked, preview_key_replacements,
+};
 use eaw_agent::repo_sync::{
     RepositorySyncService, StandaloneSyncBridge, repository_snapshot, repository_sync_directory,
 };
@@ -34,6 +37,7 @@ use eaw_agent::session::{
     save_ui_language, server_http_url, watch_agent_session_once,
 };
 use eaw_core::ai_localisation::ProofreadingProvider as CoreProvider;
+use eaw_core::localisation::language::{ReplacementLanguage, ReplacementMode};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -1477,4 +1481,58 @@ async fn regression_sol_rereview_ws_close_and_sleep_cancel() {
     }
 
     server.close().await;
+
+    // 3. Batch key replacement aborts & rolls back file 1 when `authorize_commit` fails
+    //    at the final `before_rename` check of file 2 (never silently succeeding).
+    let batch_repo = tmp.path().join("batch-repo");
+    let f1 = batch_repo.join("localisation/russian/a_l_russian.yml");
+    let f2 = batch_repo.join("localisation/russian/b_l_russian.yml");
+    write_bom_file(&f1, "l_russian:\n k1:0 \"Один\"\n");
+    write_bom_file(&f2, "l_russian:\n k2:0 \"Два\"\n");
+    let batch_input = "k1:0 \"Один нов\"\nk2:0 \"Два нов\"";
+    let preview = preview_key_replacements(
+        &batch_repo,
+        batch_input,
+        ReplacementLanguage::Russian,
+        ReplacementMode::Classic,
+    )
+    .unwrap();
+    let expected: Vec<ExpectedFileHash> = preview
+        .files
+        .iter()
+        .map(|f| ExpectedFileHash {
+            path: f.path.clone(),
+            hash: f.hash.clone(),
+        })
+        .collect();
+    // Authorize calls per file: 1 pre-loop + 1 check_canonical_rel + 1 before_rename.
+    // For 2 files: pre-loop (2 calls), file 1 open+rename (calls 3,4), file 2 open (call 5),
+    // file 2 final before_rename (call 6) -> reject on call 6!
+    let calls = AtomicU64::new(0);
+    let err = apply_key_replacements_checked(
+        &batch_repo,
+        &["translator".into()],
+        batch_input,
+        &expected,
+        ReplacementLanguage::Russian,
+        ReplacementMode::Classic,
+        |_rel| {
+            let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if n >= 6 {
+                Err("Role revoked right before final rename".into())
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("Role revoked"));
+    assert_eq!(
+        fs::read_to_string(&f1).unwrap(),
+        "\u{feff}l_russian:\n k1:0 \"Один\"\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&f2).unwrap(),
+        "\u{feff}l_russian:\n k2:0 \"Два\"\n"
+    );
 }

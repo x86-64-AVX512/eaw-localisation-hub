@@ -590,6 +590,7 @@ impl RepositorySyncService {
             if !guard.pending_manual.as_ref().is_some_and(|p| p.id == id) {
                 return Err("Заявка на обновление была отменена.".into());
             }
+            guard.last_request_id = id.clone();
             guard.current_request_id = id.clone();
             guard.pending_manual = Some(PendingManual {
                 id: id.clone(),
@@ -788,37 +789,46 @@ impl RepositorySyncService {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64;
-            let fresh = req_json.as_ref().and_then(|v| {
-                let id = v.get("id")?.as_str()?;
-                let pid = v.get("pid")?.as_u64()? as u32;
-                let action = v.get("action")?.as_str()?;
-                if id == g.last_request_id
-                    || pid != std::process::id()
-                    || !matches!(action, "check" | "update")
-                {
-                    return None;
-                }
-                let remaining_ms = match v.get("expiresAtMs").and_then(serde_json::Value::as_u64) {
-                    Some(exp_ms) if exp_ms <= now_ms => return None,
-                    Some(exp_ms) => exp_ms.saturating_sub(now_ms).min(30_000),
-                    None => 30_000,
-                };
-                let expected: Option<RepositorySnapshot> = v
-                    .get("expectedCheckout")
-                    .and_then(|c| serde_json::from_value(c.clone()).ok());
-                if action == "update" && expected.is_none() {
-                    return None;
-                }
-                Some((
-                    id.to_owned(),
-                    action.to_owned(),
-                    expected,
-                    Instant::now() + Duration::from_millis(remaining_ms),
-                ))
-            });
-            if let Some(id) = req_json
-                .as_ref()
-                .and_then(|v| v.get("id").and_then(serde_json::Value::as_str))
+            let has_unready_reservation = g.pending_manual.as_ref().is_some_and(|p| !p.ready);
+            let fresh = if has_unready_reservation {
+                // Never inspect or overwrite an in-progress `request_update` reservation
+                // until `request_update` finishes validating checkout & publishing it.
+                None
+            } else {
+                req_json.as_ref().and_then(|v| {
+                    let id = v.get("id")?.as_str()?;
+                    let pid = v.get("pid")?.as_u64()? as u32;
+                    let action = v.get("action")?.as_str()?;
+                    if id == g.last_request_id
+                        || pid != std::process::id()
+                        || !matches!(action, "check" | "update")
+                    {
+                        return None;
+                    }
+                    let remaining_ms =
+                        match v.get("expiresAtMs").and_then(serde_json::Value::as_u64) {
+                            Some(exp_ms) if exp_ms <= now_ms => return None,
+                            Some(exp_ms) => exp_ms.saturating_sub(now_ms).min(30_000),
+                            None => 30_000,
+                        };
+                    let expected: Option<RepositorySnapshot> = v
+                        .get("expectedCheckout")
+                        .and_then(|c| serde_json::from_value(c.clone()).ok());
+                    if action == "update" && expected.is_none() {
+                        return None;
+                    }
+                    Some((
+                        id.to_owned(),
+                        action.to_owned(),
+                        expected,
+                        Instant::now() + Duration::from_millis(remaining_ms),
+                    ))
+                })
+            };
+            if !has_unready_reservation
+                && let Some(id) = req_json
+                    .as_ref()
+                    .and_then(|v| v.get("id").and_then(serde_json::Value::as_str))
             {
                 g.last_request_id = id.to_owned();
             }
@@ -1106,37 +1116,100 @@ impl RepositorySyncService {
             return Ok(());
         }
 
+        enum MergeStep {
+            Stopped,
+            Expired,
+            Editing,
+            Changed,
+            Done(bool, RepositorySnapshot),
+        }
+
+        let svc_merge = self.clone();
         let repo_merge = self.repo.clone();
         let disabled_hooks = format!(
             "core.hooksPath={}",
             self.directory.join("disabled-hooks").display()
         );
         let target_merge = target.clone();
-        let (merge_ok, after) =
-            tokio::task::spawn_blocking(move || -> Result<(bool, RepositorySnapshot), String> {
-                let merge_res = run_git_sync_non_interactive(
-                    &[
-                        "-c",
-                        &disabled_hooks,
-                        "-c",
-                        "submodule.recurse=false",
-                        "-c",
-                        "merge.autoStash=false",
-                        "merge",
-                        "--ff-only",
-                        "--no-autostash",
-                        "--no-overwrite-ignore",
-                        "--no-edit",
-                        &target_merge,
-                    ],
-                    &repo_merge,
-                    MAX_SYNC_GIT_STDOUT,
+        let expected_checkout = checkout.clone();
+        let step = tokio::task::spawn_blocking(move || -> Result<MergeStep, String> {
+            // Re-verify all preconditions INSIDE the blocking thread right before
+            // spawning Git so queue delay in `spawn_blocking` cannot slip past them.
+            if svc_merge.is_stopped() || svc_merge.bridge.is_closing() {
+                return Ok(MergeStep::Stopped);
+            }
+            if let Some(deadline) = manual_deadline
+                && Instant::now() >= deadline
+            {
+                return Ok(MergeStep::Expired);
+            }
+            if svc_merge.bridge.edit_epoch() != epoch {
+                return Ok(MergeStep::Editing);
+            }
+            if !expected_checkout.same_checkout(&repository_snapshot(&repo_merge)?) {
+                return Ok(MergeStep::Changed);
+            }
+            let merge_res = run_git_sync_non_interactive(
+                &[
+                    "-c",
+                    &disabled_hooks,
+                    "-c",
+                    "submodule.recurse=false",
+                    "-c",
+                    "merge.autoStash=false",
+                    "merge",
+                    "--ff-only",
+                    "--no-autostash",
+                    "--no-overwrite-ignore",
+                    "--no-edit",
+                    &target_merge,
+                ],
+                &repo_merge,
+                MAX_SYNC_GIT_STDOUT,
+            );
+            let after = repository_snapshot(&repo_merge)?;
+            Ok(MergeStep::Done(
+                merge_res.is_ok_and(|o| o.status == 0),
+                after,
+            ))
+        })
+        .await
+        .map_err(|_| "Git merge task failed".to_owned())??;
+
+        let (merge_ok, after) = match step {
+            MergeStep::Stopped => return Ok(()),
+            MergeStep::Expired => {
+                self.publish(
+                    "available",
+                    Some(&checkout),
+                    None,
+                    Some(ahead),
+                    Some(behind),
                 );
-                let after = repository_snapshot(&repo_merge)?;
-                Ok((merge_res.is_ok_and(|o| o.status == 0), after))
-            })
-            .await
-            .map_err(|_| "Git merge task failed".to_owned())??;
+                return Ok(());
+            }
+            MergeStep::Editing => {
+                self.publish(
+                    "blocked",
+                    Some(&checkout),
+                    Some("syncing"),
+                    Some(ahead),
+                    Some(behind),
+                );
+                return Ok(());
+            }
+            MergeStep::Changed => {
+                self.publish(
+                    "blocked",
+                    Some(&checkout),
+                    Some("changed"),
+                    Some(ahead),
+                    Some(behind),
+                );
+                return Ok(());
+            }
+            MergeStep::Done(ok, snap) => (ok, snap),
+        };
 
         let updated = after.head != checkout.head;
         if updated {
