@@ -440,20 +440,23 @@ fn compute_git_eol_preference(
 /// verification, canonical-path guard, expected-content guard, EOL preservation,
 /// size bound check, `sync_all`, and atomic rename (never unlinking destination).
 ///
-/// Returns `Ok(Some(receipt))` if the file was replaced, `Ok(None)` if unchanged or
-/// skipped by `before_rename` returning `Ok(false)`. Returning `Err(_)` from
-/// `before_rename` aborts before `fs::rename` and surfaces the error to callers
-/// (e.g., to trigger batch rollback).
-pub fn write_tracked_text_file_checked<G, F>(
+/// `before_recheck` runs after staging/syncing the temp file and BEFORE the
+/// final target-handle identity verification (suitable for slower checks such as
+/// verifying Git HEAD). `before_commit` runs AFTER the final identity check
+/// directly before `fs::rename` and should be a fast, non-blocking check
+/// (such as live role/session validity).
+pub fn write_tracked_text_file_checked<G, P, F>(
     repo_root: &Path,
     absolute_path: &Path,
     text: &str,
     expected_text: Option<&str>,
     check_canonical_rel: G,
-    before_rename: F,
+    before_recheck: P,
+    before_commit: F,
 ) -> Result<Option<WrittenReceipt>, TrackedFsError>
 where
     G: FnOnce(&str) -> Result<(), TrackedFsError>,
+    P: FnOnce(&str) -> Result<bool, TrackedFsError>,
     F: FnOnce(&str) -> Result<bool, TrackedFsError>,
 {
     let (full_file, _) = resolve_tracked_relative(repo_root, absolute_path)?;
@@ -505,10 +508,12 @@ where
         repo_root,
         &full_file,
         handle,
+        &canonical_rel,
         &canonical_file,
         opened_id,
         written_bytes,
-        before_rename,
+        before_recheck,
+        before_commit,
     )?;
     if replaced {
         Ok(Some(WrittenReceipt {
@@ -537,6 +542,7 @@ where
         text,
         expected_text,
         |_| Ok(()),
+        |_| Ok(true),
         |_| Ok(is_current()),
     )?
     .is_some())
@@ -585,23 +591,29 @@ pub fn restore_tracked_raw_bytes(
         repo_root,
         &full_file,
         handle,
+        &actual_rel,
         &canonical_file,
         opened_id,
         original_bytes,
         |_| Ok(true),
+        |_| Ok(true),
     )
 }
 
-fn atomic_replace_tracked_file<F>(
+#[allow(clippy::too_many_arguments)]
+fn atomic_replace_tracked_file<P, F>(
     repo_root: &Path,
     full_file: &Path,
     handle: File,
+    canonical_rel: &str,
     canonical_file: &Path,
     opened_id: eaw_win::file_identity::FileIdentity,
     payload: &[u8],
-    before_rename: F,
+    before_recheck: P,
+    before_commit: F,
 ) -> Result<bool, TrackedFsError>
 where
+    P: FnOnce(&str) -> Result<bool, TrackedFsError>,
     F: FnOnce(&str) -> Result<bool, TrackedFsError>,
 {
     let parent = canonical_file
@@ -637,6 +649,13 @@ where
             .map_err(|e| TrackedFsError::Io(e.to_string()))?;
     }
 
+    // Run any slower caller check (e.g., Git HEAD verification) BEFORE releasing
+    // the handle and re-verifying file identity so concurrent editor saves during
+    // that check are still caught below.
+    if !before_recheck(canonical_rel)? {
+        return Ok(false);
+    }
+
     // Release handle before atomic replace on Windows, then immediately re-verify
     // canonical containment and exact file identity + timestamps.
     drop(handle);
@@ -663,8 +682,9 @@ where
         )));
     }
 
-    // Run final caller check right after handle re-verification, directly before rename.
-    if !before_rename(&latest_rel)? {
+    // Run fast in-memory authorization check right after handle re-verification,
+    // immediately before `fs::rename`.
+    if !before_commit(&latest_rel)? {
         return Ok(false);
     }
 

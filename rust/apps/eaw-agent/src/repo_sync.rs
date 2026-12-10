@@ -372,6 +372,16 @@ pub trait SyncHubBridge: Send + Sync {
     fn is_workspace_transitioning(&self) -> bool {
         false
     }
+    /// Acquires an exclusive/coordinated permit right before invoking
+    /// `git merge --ff-only`, failing if `edit_epoch()` changed or shutdown began.
+    /// In Stage 2B-3 `AgentHub` implements this to coordinate with editing and close.
+    fn try_begin_merge(&self, expected_epoch: u64) -> Option<Box<dyn std::any::Any + Send>> {
+        if self.is_closing() || self.edit_epoch() != expected_epoch {
+            None
+        } else {
+            Some(Box::new(()))
+        }
+    }
     fn on_fast_forward_completed(&self, _new_head: &str) {}
 }
 
@@ -779,7 +789,6 @@ impl RepositorySyncService {
         let settings = RepositorySyncSettings::from_json(
             read_json_file(&self.directory.join("settings.json")).as_ref(),
         );
-        let req_json = read_json_file(&self.directory.join("request.json"));
         let (manual_action, expected_manual, manual_deadline, was_automated, prev_stage) = {
             let mut g = self.inner.lock().expect("sync inner lock");
             let was_auto = g.automation_enabled;
@@ -790,6 +799,14 @@ impl RepositorySyncService {
                 .unwrap_or_default()
                 .as_millis() as u64;
             let has_unready_reservation = g.pending_manual.as_ref().is_some_and(|p| !p.ready);
+            // Read `request.json` INSIDE the `inner` lock (only when no unready
+            // reservation is in progress) so a stale snapshot read before `request_update`
+            // published a newer `last_request_id` can never overwrite a confirmed request.
+            let req_json = if has_unready_reservation {
+                None
+            } else {
+                read_json_file(&self.directory.join("request.json"))
+            };
             let fresh = if has_unready_reservation {
                 // Never inspect or overwrite an in-progress `request_update` reservation
                 // until `request_update` finishes validating checkout & publishing it.
@@ -1133,8 +1150,7 @@ impl RepositorySyncService {
         let target_merge = target.clone();
         let expected_checkout = checkout.clone();
         let step = tokio::task::spawn_blocking(move || -> Result<MergeStep, String> {
-            // Re-verify all preconditions INSIDE the blocking thread right before
-            // spawning Git so queue delay in `spawn_blocking` cannot slip past them.
+            // Fast bailout before running Git snapshot if already stopped/expired/edited.
             if svc_merge.is_stopped() || svc_merge.bridge.is_closing() {
                 return Ok(MergeStep::Stopped);
             }
@@ -1149,6 +1165,23 @@ impl RepositorySyncService {
             if !expected_checkout.same_checkout(&repository_snapshot(&repo_merge)?) {
                 return Ok(MergeStep::Changed);
             }
+            // Final check AFTER `repository_snapshot()` and immediately before
+            // invoking `git merge --ff-only`, acquiring the bridge merge permit.
+            if svc_merge.is_stopped() || svc_merge.bridge.is_closing() {
+                return Ok(MergeStep::Stopped);
+            }
+            if let Some(deadline) = manual_deadline
+                && Instant::now() >= deadline
+            {
+                return Ok(MergeStep::Expired);
+            }
+            let Some(_merge_permit) = svc_merge.bridge.try_begin_merge(epoch) else {
+                return Ok(if svc_merge.is_stopped() || svc_merge.bridge.is_closing() {
+                    MergeStep::Stopped
+                } else {
+                    MergeStep::Editing
+                });
+            };
             let merge_res = run_git_sync_non_interactive(
                 &[
                     "-c",

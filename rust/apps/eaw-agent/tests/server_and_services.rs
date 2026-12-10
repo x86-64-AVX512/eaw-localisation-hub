@@ -1420,6 +1420,17 @@ async fn regression_sol_rereview_ws_close_and_sleep_cancel() {
         ))
         .await
         .unwrap();
+    // Re-selecting tab-1 cancels sleep and immediately sends `reviewSessionSleepDenied`.
+    let denied_text = tokio::time::timeout(std::time::Duration::from_secs(2), mux_ws.next())
+        .await
+        .expect("received sleep denied on select cancel")
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    let denied: Value = serde_json::from_str(&denied_text).unwrap();
+    assert_eq!(denied["type"], "reviewSessionSleepDenied");
+    assert_eq!(denied["sessionId"], "tab-1");
     // Wait past the 120ms sleep delay and verify tab-1 is still open and handles messages.
     tokio::time::sleep(std::time::Duration::from_millis(160)).await;
     mux_ws
@@ -1505,9 +1516,9 @@ async fn regression_sol_rereview_ws_close_and_sleep_cancel() {
             hash: f.hash.clone(),
         })
         .collect();
-    // Authorize calls per file: 1 pre-loop + 1 check_canonical_rel + 1 before_rename.
-    // For 2 files: pre-loop (2 calls), file 1 open+rename (calls 3,4), file 2 open (call 5),
-    // file 2 final before_rename (call 6) -> reject on call 6!
+    // Authorize calls per file: 1 pre-loop + 1 check_canonical_rel + 1 before_commit.
+    // For 2 files: pre-loop (2 calls), file 1 open+commit (calls 3,4), file 2 open (call 5),
+    // file 2 final before_commit (call 6) -> reject on call 6!
     let calls = AtomicU64::new(0);
     let err = apply_key_replacements_checked(
         &batch_repo,
@@ -1516,6 +1527,7 @@ async fn regression_sol_rereview_ws_close_and_sleep_cancel() {
         &expected,
         ReplacementLanguage::Russian,
         ReplacementMode::Classic,
+        |_rel| Ok(()),
         |_rel| {
             let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
             if n >= 6 {

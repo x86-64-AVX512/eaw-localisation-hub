@@ -647,6 +647,7 @@ async fn regression_unicode_paths_streaming_git_limits_quotepath_cp1251_and_nbsp
             Err(TrackedFsError::OutsideScope("role denied".into()))
         },
         |_| Ok(true),
+        |_| Ok(true),
     );
     assert!(matches!(denied, Err(TrackedFsError::OutsideScope(_))));
 
@@ -666,6 +667,7 @@ async fn regression_unicode_paths_streaming_git_limits_quotepath_cp1251_and_nbsp
         &with_utf8_bom(updated_text),
         None,
         |_| Ok(()),
+        |_| Ok(true),
         |_| Ok(true),
     )
     .expect("write mixed")

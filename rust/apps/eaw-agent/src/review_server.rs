@@ -430,7 +430,7 @@ impl ReviewServerHandle {
                     handle.abort();
                 }
             }
-            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
                 while self.state.active_ws.load(Ordering::Acquire) > 0 {
                     let notified = self.state.ws_drained.notified();
                     if self.state.active_ws.load(Ordering::Acquire) == 0 {
@@ -444,7 +444,9 @@ impl ReviewServerHandle {
         if let Some(sync) = &self.state.repo_sync {
             sync.close().await;
         }
-        self.state.assistant.close().await;
+        if let Err(err) = self.state.assistant.close().await {
+            eprintln!("Warning: Codex assistant cleanup did not complete cleanly: {err}");
+        }
         let _ = fs::remove_file(&self.discovery_path);
     }
 }
@@ -582,15 +584,26 @@ async fn handle_ws_upgrade(
         .max_frame_size(MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             let ws_id = st.next_ws_id.fetch_add(1, Ordering::Relaxed);
+            // Increment active_ws BEFORE starting and register AbortHandle BEFORE
+            // releasing `start_tx` so `close()` can never miss a running WS task.
+            let active_guard = ActiveWsGuard::enter(&st, ws_id);
+            let (start_tx, start_rx) = oneshot::channel::<()>();
             let st_task = Arc::clone(&st);
-            let handle = tokio::spawn(handle_review_ws(socket, st_task, multiplex, ws_id));
+            let handle = tokio::spawn(async move {
+                let _guard = active_guard;
+                if start_rx.await.is_err() {
+                    return;
+                }
+                handle_review_ws(socket, st_task, multiplex).await;
+            });
             let abort_handle = handle.abort_handle();
             if let Ok(mut tasks) = st.ws_tasks.lock() {
                 tasks.insert(ws_id, abort_handle.clone());
             }
             if st.closing.load(Ordering::Acquire) {
-                st.access_epoch_tx
-                    .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+                abort_handle.abort();
+            } else {
+                let _ = start_tx.send(());
             }
             let _ = handle.await;
             if let Ok(mut tasks) = st.ws_tasks.lock() {
@@ -1461,6 +1474,15 @@ async fn handle_authenticated_api(
                 &expected_files,
                 lang,
                 mode,
+                move |_canonical_rel| {
+                    let current_head = current_git_commit(&repo_for_check)?;
+                    if current_head != verified_head {
+                        return Err(
+                            "Текущий Git-коммит изменился во время применения замен.".into()
+                        );
+                    }
+                    Ok(())
+                },
                 move |actual_rel| {
                     if backend_clone.review_access_denied()
                         || backend_clone.session_revision() != verified_session_rev
@@ -1473,12 +1495,6 @@ async fn handle_authenticated_api(
                         .actor_roles()
                         .ok_or_else(|| "Требуется подтверждённая сессия Hub.".to_owned())?;
                     require_document_edit(Some(&live_roles), actual_rel)?;
-                    let current_head = current_git_commit(&repo_for_check)?;
-                    if current_head != verified_head {
-                        return Err(
-                            "Текущий Git-коммит изменился во время применения замен.".into()
-                        );
-                    }
                     Ok(())
                 },
             )
@@ -2219,6 +2235,37 @@ impl Drop for ActiveWsGuard {
     }
 }
 
+struct ActiveWsTaskGuard {
+    state: Arc<ReviewServerState>,
+}
+
+impl ActiveWsTaskGuard {
+    fn enter(state: &Arc<ReviewServerState>) -> Self {
+        state.active_ws.fetch_add(1, Ordering::AcqRel);
+        Self {
+            state: Arc::clone(state),
+        }
+    }
+}
+
+impl Drop for ActiveWsTaskGuard {
+    fn drop(&mut self) {
+        if self.state.active_ws.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.state.ws_drained.notify_waiters();
+        }
+    }
+}
+
+struct WriterGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 struct MuxChannel {
     instance_id: u64,
     tx: mpsc::Sender<Value>,
@@ -2229,11 +2276,14 @@ struct MuxChannel {
 }
 
 impl MuxChannel {
-    fn cancel_sleep(&mut self) {
-        self.active_sleep_id = None;
+    /// Cancels any in-flight sleep preparation and returns `true` if a pending
+    /// sleep attempt was active (so the caller can send `reviewSessionSleepDenied`).
+    fn cancel_sleep(&mut self) -> bool {
+        let had_sleep = self.active_sleep_id.take().is_some();
         if let Some(task) = self.sleep_task.take() {
             task.abort();
         }
+        had_sleep
     }
 }
 
@@ -2295,13 +2345,7 @@ async fn wait_access_lost(access_rx: &mut watch::Receiver<u64>, initial_epoch: u
     }
 }
 
-async fn handle_review_ws(
-    mut socket: WebSocket,
-    state: Arc<ReviewServerState>,
-    multiplex: bool,
-    ws_id: u64,
-) {
-    let _active_guard = ActiveWsGuard::enter(&state, ws_id);
+async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, multiplex: bool) {
     // Subscribe BEFORE checking `closing` and `review_access_denied()` so an
     // access-loss or shutdown signal fired concurrently can never be missed.
     let mut access_rx = state.access_epoch_tx.subscribe();
@@ -2324,7 +2368,9 @@ async fn handle_review_ws(
     let (sleep_done_tx, mut sleep_done_rx) = mpsc::channel::<SleepOutcome>(32);
     let (mut ws_sink, mut ws_stream) = socket.split();
 
-    let mut writer = tokio::spawn(async move {
+    let writer_active_guard = ActiveWsTaskGuard::enter(&state);
+    let mut writer_guard = WriterGuard(Some(tokio::spawn(async move {
+        let _writer_guard = writer_active_guard;
         let close_code = loop {
             tokio::select! {
                 biased;
@@ -2362,7 +2408,7 @@ async fn handle_review_ws(
             )
             .await;
         }
-    });
+    })));
 
     let mut mux_sessions: HashMap<String, MuxChannel> = HashMap::new();
     let mut active_session = String::new();
@@ -2501,11 +2547,13 @@ async fn handle_review_ws(
     mux_sessions.clear();
     let _ = stop_tx.send(close_code);
     drop(out_tx);
-    if tokio::time::timeout(WS_CLOSE_DRAIN_TIMEOUT * 2, &mut writer)
-        .await
-        .is_err()
+    if let Some(mut writer) = writer_guard.0.take()
+        && tokio::time::timeout(WS_CLOSE_DRAIN_TIMEOUT * 2, &mut writer)
+            .await
+            .is_err()
     {
         writer.abort();
+        let _ = writer.await;
     }
 }
 
@@ -2547,9 +2595,27 @@ async fn handle_multiplex_frame(
                     state.backend.on_review_session_deactivate(active);
                 }
                 *active = id.to_owned();
+                let mut cancelled_sleep = false;
                 if let Some(ch) = sessions.get_mut(id) {
-                    ch.cancel_sleep();
+                    cancelled_sleep = ch.cancel_sleep();
                     ch.epoch = ch.epoch.wrapping_add(1);
+                }
+                if cancelled_sleep {
+                    return match send_control_frame(
+                        out_tx,
+                        json!({
+                            "type": "reviewSessionSleepDenied",
+                            "sessionId": id
+                        }),
+                        access_rx,
+                        initial_epoch,
+                    )
+                    .await
+                    {
+                        ControlSendOutcome::Sent => MuxStep::Continue,
+                        ControlSendOutcome::Backpressure => MuxStep::Backpressure,
+                        ControlSendOutcome::AccessLost => MuxStep::AccessLost,
+                    };
                 }
             }
             MuxStep::Continue
@@ -2667,11 +2733,29 @@ async fn handle_multiplex_frame(
             }
             // Any client message on this channel invalidates an in-flight sleep attempt
             // (matches JS `review-multiplexer.mjs` epoch bump on every message).
-            ch.cancel_sleep();
+            let cancelled_sleep = ch.cancel_sleep();
             ch.epoch = ch.epoch.wrapping_add(1);
+            let ch_tx = ch.tx.clone();
             state
                 .backend
-                .on_review_client_message(Some(id), msg, &ch.tx);
+                .on_review_client_message(Some(id), msg, &ch_tx);
+            if cancelled_sleep {
+                return match send_control_frame(
+                    out_tx,
+                    json!({
+                        "type": "reviewSessionSleepDenied",
+                        "sessionId": id
+                    }),
+                    access_rx,
+                    initial_epoch,
+                )
+                .await
+                {
+                    ControlSendOutcome::Sent => MuxStep::Continue,
+                    ControlSendOutcome::Backpressure => MuxStep::Backpressure,
+                    ControlSendOutcome::AccessLost => MuxStep::AccessLost,
+                };
+            }
             MuxStep::Continue
         }
         "sleep" => {

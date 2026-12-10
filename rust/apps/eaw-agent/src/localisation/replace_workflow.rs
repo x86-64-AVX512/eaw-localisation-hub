@@ -346,22 +346,28 @@ pub fn apply_key_replacements(
         language,
         mode,
         |_| Ok(()),
+        |_| Ok(()),
     )
 }
 
-/// Applies key replacements while invoking `authorize_commit` right before
-/// opening/committing each file so revoked roles or changed checkouts abort
-/// before modifying disk (and roll back any earlier files in the batch).
-pub fn apply_key_replacements_checked<F>(
+/// Applies key replacements while invoking:
+/// - `verify_checkout`: slower checkout/HEAD check run BEFORE the final target
+///   handle identity verification (so concurrent edits while Git runs are caught);
+/// - `authorize_commit`: fast in-memory role/session check run AFTER the final
+///   handle identity verification immediately before `fs::rename`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_key_replacements_checked<C, F>(
     repo: &Path,
     actor_roles: &[String],
     input: &str,
     expected_files: &[ExpectedFileHash],
     language: ReplacementLanguage,
     mode: ReplacementMode,
+    verify_checkout: C,
     authorize_commit: F,
 ) -> Result<KeyReplacementApplyResult, String>
 where
+    C: Fn(&str) -> Result<(), String>,
     F: Fn(&str) -> Result<(), String>,
 {
     let lang_dir = match language {
@@ -407,6 +413,7 @@ where
     for file in &preview.files {
         require_document_edit(Some(actor_roles), &file.path)?;
         authorize_commit(&file.path)?;
+        verify_checkout(&file.path)?;
     }
 
     struct RollbackEntry {
@@ -452,6 +459,10 @@ where
                     require_document_edit(Some(actor_roles), actual_rel)
                         .map_err(|msg| TrackedFsError::OutsideScope(msg.to_owned()))?;
                     authorize_commit(actual_rel).map_err(TrackedFsError::OutsideScope)
+                },
+                |canonical_rel| {
+                    verify_checkout(canonical_rel).map_err(TrackedFsError::OutsideScope)?;
+                    Ok(true)
                 },
                 |latest_rel| {
                     if latest_rel != file.path {
