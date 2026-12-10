@@ -102,6 +102,7 @@ impl ProofreadingProvider {
             .join(route)
             .map_err(|_| "Некорректный путь запроса провайдера ИИ.")?;
         let timeout = Duration::from_secs(if body.is_some() { 60 } else { 10 });
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut req = if body.is_some() {
             self.client.post(url)
         } else {
@@ -114,7 +115,7 @@ impl ProofreadingProvider {
             req = req.json(&payload);
         }
 
-        let mut resp = tokio::time::timeout(timeout, req.send())
+        let mut resp = tokio::time::timeout_at(deadline, req.send())
             .await
             .map_err(|_| "Провайдер ИИ не ответил вовремя.".to_owned())?
             .map_err(|_| "Не удалось подключиться к провайдеру ИИ.".to_owned())?;
@@ -125,7 +126,7 @@ impl ProofreadingProvider {
         }
 
         let mut bytes = Vec::new();
-        while let Some(chunk) = tokio::time::timeout(timeout, resp.chunk())
+        while let Some(chunk) = tokio::time::timeout_at(deadline, resp.chunk())
             .await
             .map_err(|_| "Провайдер ИИ не ответил вовремя.".to_owned())?
             .map_err(|_| "Не удалось подключиться к провайдеру ИИ.".to_owned())?

@@ -248,6 +248,9 @@ pub async fn watch_agent_session_once(
     token: &str,
     mut shutdown: watch::Receiver<bool>,
 ) -> SessionWatchEvent {
+    if *shutdown.borrow() {
+        return SessionWatchEvent::Disconnected;
+    }
     let Ok(mut url) = Url::parse(server) else {
         return SessionWatchEvent::Disconnected;
     };
@@ -268,8 +271,20 @@ pub async fn watch_agent_session_once(
     ws_config.max_frame_size = Some(1024);
 
     let connect = tokio_tungstenite::connect_async_with_config(req, Some(ws_config), false);
-    let Ok(Ok((mut ws, _))) = tokio::time::timeout(Duration::from_secs(8), connect).await else {
-        return SessionWatchEvent::Disconnected;
+    let mut ws = tokio::select! {
+        biased;
+        res = shutdown.changed() => {
+            if res.is_err() || *shutdown.borrow() {
+                return SessionWatchEvent::Disconnected;
+            }
+            return SessionWatchEvent::Disconnected;
+        }
+        conn = tokio::time::timeout(Duration::from_secs(8), connect) => {
+            match conn {
+                Ok(Ok((ws, _))) => ws,
+                _ => return SessionWatchEvent::Disconnected,
+            }
+        }
     };
 
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
@@ -278,19 +293,25 @@ pub async fn watch_agent_session_once(
 
     loop {
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    let _ = ws.close(None).await;
+            biased;
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
                     return SessionWatchEvent::Disconnected;
                 }
             }
             _ = heartbeat.tick() => {
                 if waiting_for_pong {
-                    let _ = ws.close(None).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
                     return SessionWatchEvent::Disconnected;
                 }
                 waiting_for_pong = true;
-                if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                let sent = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    ws.send(Message::Ping(Vec::new().into())),
+                )
+                .await;
+                if !matches!(sent, Ok(Ok(()))) {
                     return SessionWatchEvent::Disconnected;
                 }
             }
@@ -300,7 +321,11 @@ pub async fn watch_agent_session_once(
                         waiting_for_pong = false;
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        let _ = ws.send(Message::Pong(payload)).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            ws.send(Message::Pong(payload)),
+                        )
+                        .await;
                     }
                     Some(Ok(Message::Close(frame))) => {
                         let (code, reason) = frame

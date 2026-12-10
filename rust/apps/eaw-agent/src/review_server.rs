@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use axum::body::Body;
@@ -24,13 +24,14 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use eaw_core::ai_localisation::ProofreadingProvider as CoreProvider;
 use eaw_core::constants::{MAX_KEY_REPLACEMENT_REQUEST_BYTES, MAX_MESSAGE_BYTES};
 use eaw_core::localisation::language::{ReplacementLanguage, ReplacementMode};
+use eaw_core::permissions::require_document_edit;
 use eaw_core::protocol::validate_client_message;
 use eaw_core::text::without_utf8_bom;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use url::Url;
 use uuid::Uuid;
 
@@ -41,7 +42,7 @@ use crate::codex::assistant::CodexLocalisationAssistant;
 use crate::diff_cache::DiffCache;
 use crate::format_utc_iso;
 use crate::git::context::{
-    EnglishOriginalResult, current_git_commit_async, english_original_at_commit,
+    EnglishOriginalResult, current_git_commit, current_git_commit_async, english_original_at_commit,
 };
 use crate::git::history::{file_history_diff, is_valid_commit_sha, list_file_history};
 use crate::git::run_git_sync_bounded;
@@ -49,7 +50,7 @@ use crate::localisation::analysis::inspect_localisation_file;
 use crate::localisation::audit::{audit_cache_key, audit_pair, read_audit_pair};
 use crate::localisation::key_index::{KeyIndexState, LocalisationKeyIndex};
 use crate::localisation::replace_workflow::{
-    ExpectedFileHash, apply_key_replacements, preview_key_replacements,
+    ExpectedFileHash, apply_key_replacements_checked, preview_key_replacements,
 };
 use crate::repo_sync::{RepositorySnapshot, RepositorySyncService};
 use crate::review_host::{
@@ -61,6 +62,11 @@ use crate::tracked_fs::{MAX_TRACKED_TEXT_BYTES, normalise_tracked_path, read_tra
 
 const MAX_STATIC_LIST_FILES: usize = 10_000;
 const MAX_MULTIPLEX_CHANNELS: usize = 20;
+const WS_OUTBOUND_CAPACITY: usize = 256;
+const WS_MUX_CHANNEL_CAPACITY: usize = 128;
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const WS_SLEEP_PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn static_asset_for_path(pathname: &str) -> Option<(&'static str, &'static str)> {
     match pathname {
@@ -196,8 +202,26 @@ pub trait ReviewHubBackend: Send + Sync {
         &self,
         _session_id: Option<&str>,
         _message: Value,
-        _reply_tx: &mpsc::UnboundedSender<Value>,
+        _reply_tx: &mpsc::Sender<Value>,
     ) {
+    }
+
+    fn on_review_session_deactivate(&self, _session_id: &str) {}
+
+    fn prepare_review_session_sleep(
+        &self,
+        _session_id: &str,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+
+    fn expect_ticket_removal(
+        &self,
+        _ticket_id: &str,
+        _remaining_files: Option<&[String]>,
+        _reason: &str,
+    ) -> Box<dyn FnOnce() + Send> {
+        Box::new(|| {})
     }
 }
 
@@ -241,7 +265,7 @@ struct ReviewServerState {
     assistant: CodexLocalisationAssistant,
     host_launcher: ReviewHostLauncher,
     key_index: Arc<Mutex<CachedKeyIndex>>,
-    access_lost_tx: broadcast::Sender<()>,
+    access_epoch_tx: watch::Sender<u64>,
 }
 
 pub struct ReviewServerHandle {
@@ -291,7 +315,7 @@ impl ReviewServerHandle {
         )
         .map_err(|e| e.to_string())?;
 
-        let (access_lost_tx, _) = broadcast::channel(8);
+        let (access_epoch_tx, _) = watch::channel(0u64);
         let state = Arc::new(ReviewServerState {
             port,
             token: token.clone(),
@@ -307,7 +331,7 @@ impl ReviewServerHandle {
                 snapshot: None,
                 etag: String::new(),
             })),
-            access_lost_tx,
+            access_epoch_tx,
         });
 
         let app = Router::new()
@@ -339,7 +363,9 @@ impl ReviewServerHandle {
 
     pub fn notify_access_lost(&self) {
         self.state.cli.clear_grants();
-        let _ = self.state.access_lost_tx.send(());
+        self.state
+            .access_epoch_tx
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 
     pub fn launcher(&self) -> &ReviewHostLauncher {
@@ -349,7 +375,12 @@ impl ReviewServerHandle {
     pub async fn close(mut self) {
         self.state.cli.close();
         self.state.host_launcher.close();
-        let _ = self.state.access_lost_tx.send(());
+        self.state
+            .access_epoch_tx
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        if let Some(sync) = &self.state.repo_sync {
+            sync.close().await;
+        }
         self.state.assistant.close().await;
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -822,6 +853,11 @@ async fn handle_cli_route(
         );
     }
 
+    // Authenticate grant & reserve a concurrency slot BEFORE reading the request body.
+    let auth = match state.cli.authenticate_command(bearer, port) {
+        Ok(auth) => auth,
+        Err(err) => return cli_err(err, None),
+    };
     let input =
         match read_json_body(body, MAX_COMMAND_BODY_BYTES, "Request body is too large").await {
             Ok(v) => v,
@@ -835,7 +871,7 @@ async fn handle_cli_route(
             .and_then(Value::as_str)
             .map(str::to_owned)
     };
-    match state.cli.execute_command(bearer, port, input).await {
+    match state.cli.execute_authorized(auth, input).await {
         Ok(data) => json_response(StatusCode::OK, port, &json!({ "ok": true, "data": data })),
         Err(err) => cli_err(err, req_id.as_deref()),
     }
@@ -1227,9 +1263,6 @@ async fn handle_authenticated_api(
 
     // `/api/key-replacements/preview` and `/api/key-replacements/apply`
     if pathname == "/api/key-replacements/preview" && method == Method::POST {
-        if let Err(e) = state.backend.assert_canonical_git_head().await {
-            return json_response(StatusCode::BAD_REQUEST, port, &json!({ "error": e }));
-        }
         let parsed = match read_json_body(
             body,
             MAX_KEY_REPLACEMENT_REQUEST_BYTES,
@@ -1240,13 +1273,22 @@ async fn handle_authenticated_api(
             Ok(v) => v,
             Err(e) => return json_response(StatusCode::BAD_REQUEST, port, &json!({ "error": e })),
         };
+        let lang = match parse_replacement_lang(parsed.get("language")) {
+            Ok(v) => v,
+            Err(e) => return json_response(StatusCode::BAD_REQUEST, port, &json!({ "error": e })),
+        };
+        let mode = match parse_replacement_mode(parsed.get("mode")) {
+            Ok(v) => v,
+            Err(e) => return json_response(StatusCode::BAD_REQUEST, port, &json!({ "error": e })),
+        };
+        if let Err(e) = state.backend.assert_canonical_git_head().await {
+            return json_response(StatusCode::BAD_REQUEST, port, &json!({ "error": e }));
+        }
         let input = parsed
             .get("input")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let lang = parse_replacement_lang(parsed.get("language").and_then(Value::as_str));
-        let mode = parse_replacement_mode(parsed.get("mode").and_then(Value::as_str));
         let repo_clone = repo.clone();
         let res = tokio::task::spawn_blocking(move || {
             preview_key_replacements(&repo_clone, &input, lang, mode)
@@ -1264,16 +1306,8 @@ async fn handle_authenticated_api(
     }
 
     if pathname == "/api/key-replacements/apply" && method == Method::POST {
-        if let Err(e) = state.backend.assert_canonical_git_head().await {
-            return json_response(StatusCode::CONFLICT, port, &json!({ "error": e }));
-        }
-        let Some(roles) = state.backend.actor_roles() else {
-            return json_response(
-                StatusCode::UNAUTHORIZED,
-                port,
-                &json!({ "error": "Требуется подтверждённая сессия Hub." }),
-            );
-        };
+        // Read & validate body BEFORE checking session roles and canonical HEAD
+        // so authorization is bound to the live state right before disk writes.
         let parsed = match read_json_body(
             body,
             MAX_KEY_REPLACEMENT_REQUEST_BYTES,
@@ -1282,6 +1316,35 @@ async fn handle_authenticated_api(
         .await
         {
             Ok(v) => v,
+            Err(e) => return json_response(StatusCode::CONFLICT, port, &json!({ "error": e })),
+        };
+        let lang = match parse_replacement_lang(parsed.get("language")) {
+            Ok(v) => v,
+            Err(e) => return json_response(StatusCode::BAD_REQUEST, port, &json!({ "error": e })),
+        };
+        let mode = match parse_replacement_mode(parsed.get("mode")) {
+            Ok(v) => v,
+            Err(e) => return json_response(StatusCode::BAD_REQUEST, port, &json!({ "error": e })),
+        };
+        if state.backend.review_access_denied() {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                port,
+                &json!({ "error": "Требуется подтверждённая сессия Hub." }),
+            );
+        }
+        let Some(roles) = state.backend.actor_roles() else {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                port,
+                &json!({ "error": "Требуется подтверждённая сессия Hub." }),
+            );
+        };
+        if let Err(e) = state.backend.assert_canonical_git_head().await {
+            return json_response(StatusCode::CONFLICT, port, &json!({ "error": e }));
+        }
+        let verified_head = match current_git_commit_async(repo).await {
+            Ok(head) => head,
             Err(e) => return json_response(StatusCode::CONFLICT, port, &json!({ "error": e })),
         };
         let input = parsed
@@ -1293,11 +1356,34 @@ async fn handle_authenticated_api(
             .get("files")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
-        let lang = parse_replacement_lang(parsed.get("language").and_then(Value::as_str));
-        let mode = parse_replacement_mode(parsed.get("mode").and_then(Value::as_str));
         let repo_clone = repo.clone();
+        let backend_clone = Arc::clone(&state.backend);
         let res = tokio::task::spawn_blocking(move || {
-            apply_key_replacements(&repo_clone, &roles, &input, &expected_files, lang, mode)
+            let repo_for_check = repo_clone.clone();
+            apply_key_replacements_checked(
+                &repo_clone,
+                &roles,
+                &input,
+                &expected_files,
+                lang,
+                mode,
+                move |actual_rel| {
+                    if backend_clone.review_access_denied() {
+                        return Err("Сессия Hub была завершена перед записью файла.".into());
+                    }
+                    let live_roles = backend_clone
+                        .actor_roles()
+                        .ok_or_else(|| "Требуется подтверждённая сессия Hub.".to_owned())?;
+                    require_document_edit(Some(&live_roles), actual_rel)?;
+                    let current_head = current_git_commit(&repo_for_check)?;
+                    if current_head != verified_head {
+                        return Err(
+                            "Текущий Git-коммит изменился во время применения замен.".into()
+                        );
+                    }
+                    Ok(())
+                },
+            )
         })
         .await;
         return match res {
@@ -1848,23 +1934,49 @@ async fn handle_ticket_route(
         (Some("files"), Method::PUT) => {
             match read_json_body(body, 64 * 1024, "Request body is too large").await {
                 Ok(v) => {
-                    state
+                    let remaining: Vec<String> = v
+                        .get("files")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(|s| s.replace('\\', "/"))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let withdraw = state.backend.expect_ticket_removal(
+                        id,
+                        Some(&remaining),
+                        "Ticket file removed",
+                    );
+                    let res = state
                         .backend
                         .auth_request(
                             format!("/api/tickets/{id}/files"),
                             Method::PUT,
                             Some(v.to_string()),
                         )
-                        .await
+                        .await;
+                    if res.is_err() {
+                        withdraw();
+                    }
+                    res
                 }
                 Err(e) => Err(e),
             }
         }
         (None, Method::DELETE) => {
-            state
+            let withdraw = state
+                .backend
+                .expect_ticket_removal(id, None, "Ticket deleted");
+            let res = state
                 .backend
                 .auth_request(format!("/api/tickets/{id}"), Method::DELETE, None)
-                .await
+                .await;
+            if res.is_err() {
+                withdraw();
+            }
+            res
         }
         (None, Method::PATCH) => {
             match read_json_body(body, 64 * 1024, "Request body is too large").await {
@@ -1896,17 +2008,21 @@ async fn handle_ticket_route(
     }
 }
 
-fn parse_replacement_lang(raw: Option<&str>) -> ReplacementLanguage {
+fn parse_replacement_lang(raw: Option<&Value>) -> Result<ReplacementLanguage, String> {
     match raw {
-        Some("english") => ReplacementLanguage::English,
-        _ => ReplacementLanguage::Russian,
+        None | Some(Value::Null) => Ok(ReplacementLanguage::Russian),
+        Some(Value::String(s)) if s == "russian" => Ok(ReplacementLanguage::Russian),
+        Some(Value::String(s)) if s == "english" => Ok(ReplacementLanguage::English),
+        _ => Err("Неподдерживаемый язык пакетной замены.".into()),
     }
 }
 
-fn parse_replacement_mode(raw: Option<&str>) -> ReplacementMode {
+fn parse_replacement_mode(raw: Option<&Value>) -> Result<ReplacementMode, String> {
     match raw {
-        Some("language-filtered") => ReplacementMode::LanguageFiltered,
-        _ => ReplacementMode::Classic,
+        None | Some(Value::Null) => Ok(ReplacementMode::Classic),
+        Some(Value::String(s)) if s == "classic" => Ok(ReplacementMode::Classic),
+        Some(Value::String(s)) if s == "language-filtered" => Ok(ReplacementMode::LanguageFiltered),
+        _ => Err("Неподдерживаемый режим пакетной замены.".into()),
     }
 }
 
@@ -1961,25 +2077,66 @@ fn valid_session_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+struct MuxChannel {
+    tx: mpsc::Sender<Value>,
+    forwarder: tokio::task::JoinHandle<()>,
+    epoch: u64,
+}
+
+impl Drop for MuxChannel {
+    fn drop(&mut self) {
+        self.forwarder.abort();
+    }
+}
+
+enum MuxStep {
+    Continue,
+    Invalid,
+    AccessLost,
+}
+
+async fn wait_access_lost(access_rx: &mut watch::Receiver<u64>, initial_epoch: u64) {
+    loop {
+        if *access_rx.borrow() != initial_epoch {
+            return;
+        }
+        if access_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, multiplex: bool) {
+    // Subscribe BEFORE checking `review_access_denied()` so an access-loss
+    // notification fired concurrently can never be missed.
+    let mut access_rx = state.access_epoch_tx.subscribe();
+    let initial_epoch = *access_rx.borrow();
     if state.backend.review_access_denied() {
-        let _ = socket
-            .send(WsMessage::Close(Some(CloseFrame {
+        let _ = tokio::time::timeout(
+            WS_CLOSE_DRAIN_TIMEOUT,
+            socket.send(WsMessage::Close(Some(CloseFrame {
                 code: REVIEW_SESSION_CLOSED,
                 reason: "Hub session ended".into(),
-            })))
-            .await;
+            }))),
+        )
+        .await;
         return;
     }
 
-    let mut access_lost = state.access_lost_tx.subscribe();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let (out_tx, mut out_rx) = mpsc::channel::<Value>(WS_OUTBOUND_CAPACITY);
     let (mut ws_sink, mut ws_stream) = socket.split();
 
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
             if let Ok(text) = serde_json::to_string(&msg)
-                && ws_sink.send(WsMessage::Text(text.into())).await.is_err()
+                && !matches!(
+                    tokio::time::timeout(
+                        WS_SEND_TIMEOUT,
+                        ws_sink.send(WsMessage::Text(text.into()))
+                    )
+                    .await,
+                    Ok(Ok(()))
+                )
             {
                 break;
             }
@@ -1987,13 +2144,14 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
         ws_sink
     });
 
-    let mut mux_sessions: HashMap<String, mpsc::UnboundedSender<Value>> = HashMap::new();
+    let mut mux_sessions: HashMap<String, MuxChannel> = HashMap::new();
     let mut active_session = String::new();
     let mut close_code: Option<(u16, &'static str)> = None;
 
     loop {
         tokio::select! {
-            _ = access_lost.recv() => {
+            biased;
+            _ = wait_access_lost(&mut access_rx, initial_epoch) => {
                 close_code = Some((REVIEW_SESSION_CLOSED, "Hub session ended"));
                 break;
             }
@@ -2011,19 +2169,28 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
                             break;
                         }
                         if multiplex {
-                            if handle_multiplex_frame(
+                            match handle_multiplex_frame(
                                 &text,
                                 &state,
                                 &out_tx,
                                 &mut mux_sessions,
                                 &mut active_session,
-                            ).is_err() {
-                                close_code = Some((1008, "Invalid workspace command"));
-                                break;
+                                &mut access_rx,
+                                initial_epoch,
+                            ).await {
+                                MuxStep::Continue => {}
+                                MuxStep::Invalid => {
+                                    close_code = Some((1008, "Invalid workspace command"));
+                                    break;
+                                }
+                                MuxStep::AccessLost => {
+                                    close_code = Some((REVIEW_SESSION_CLOSED, "Hub session ended"));
+                                    break;
+                                }
                             }
                         } else {
                             let Ok(raw_val) = serde_json::from_str::<Value>(&text) else {
-                                let _ = out_tx.send(json!({
+                                let _ = out_tx.try_send(json!({
                                     "type": "error",
                                     "message": "Некорректная команда Review-клиента."
                                 }));
@@ -2031,7 +2198,7 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
                                 break;
                             };
                             if validate_client_message(&raw_val).is_err() {
-                                let _ = out_tx.send(json!({
+                                let _ = out_tx.try_send(json!({
                                     "type": "error",
                                     "message": "Некорректная команда Review-клиента."
                                 }));
@@ -2052,113 +2219,183 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
         }
     }
 
+    if !active_session.is_empty() {
+        state.backend.on_review_session_deactivate(&active_session);
+    }
     mux_sessions.clear();
     drop(out_tx);
-    if let Ok(mut sink) = writer.await
-        && let Some((code, reason)) = close_code
-    {
-        let _ = sink
-            .send(WsMessage::Close(Some(CloseFrame {
-                code,
-                reason: reason.into(),
-            })))
-            .await;
+    match tokio::time::timeout(WS_CLOSE_DRAIN_TIMEOUT, &mut writer).await {
+        Ok(Ok(mut sink)) => {
+            if let Some((code, reason)) = close_code {
+                let _ = tokio::time::timeout(
+                    WS_CLOSE_DRAIN_TIMEOUT,
+                    sink.send(WsMessage::Close(Some(CloseFrame {
+                        code,
+                        reason: reason.into(),
+                    }))),
+                )
+                .await;
+            }
+        }
+        Ok(Err(_)) => {}
+        Err(_) => {
+            writer.abort();
+        }
     }
 }
 
-fn handle_multiplex_frame(
+async fn handle_multiplex_frame(
     text: &str,
     state: &ReviewServerState,
-    out_tx: &mpsc::UnboundedSender<Value>,
-    sessions: &mut HashMap<String, mpsc::UnboundedSender<Value>>,
+    out_tx: &mpsc::Sender<Value>,
+    sessions: &mut HashMap<String, MuxChannel>,
     active: &mut String,
-) -> Result<(), ()> {
-    let frame: Value = serde_json::from_str(text).map_err(|_| ())?;
+    access_rx: &mut watch::Receiver<u64>,
+    initial_epoch: u64,
+) -> MuxStep {
+    let Ok(frame) = serde_json::from_str::<Value>(text) else {
+        return MuxStep::Invalid;
+    };
     if frame.get("type").and_then(Value::as_str) != Some("reviewSession") {
-        return Err(());
+        return MuxStep::Invalid;
     }
-    let id = frame
+    let Some(id) = frame
         .get("sessionId")
         .and_then(Value::as_str)
         .filter(|s| valid_session_id(s))
-        .ok_or(())?;
-    let op = frame.get("operation").and_then(Value::as_str).ok_or(())?;
+    else {
+        return MuxStep::Invalid;
+    };
+    let Some(op) = frame.get("operation").and_then(Value::as_str) else {
+        return MuxStep::Invalid;
+    };
 
     match op {
         "select" => {
-            *active = id.to_owned();
-            Ok(())
+            if active.as_str() != id {
+                if !active.is_empty() {
+                    state.backend.on_review_session_deactivate(active);
+                }
+                *active = id.to_owned();
+                if let Some(ch) = sessions.get_mut(id) {
+                    ch.epoch = ch.epoch.wrapping_add(1);
+                }
+            }
+            MuxStep::Continue
         }
         "open" => {
             if sessions.contains_key(id) {
-                return Ok(());
+                return MuxStep::Continue;
             }
             if sessions.len() >= MAX_MULTIPLEX_CHANNELS {
-                let _ = out_tx.send(json!({
+                let _ = out_tx.try_send(json!({
                     "type": "reviewSessionClosed",
                     "sessionId": id,
                     "reason": "limit"
                 }));
-                return Ok(());
+                return MuxStep::Continue;
             }
-            let (ch_tx, mut ch_rx) = mpsc::unbounded_channel::<Value>();
+            let (ch_tx, mut ch_rx) = mpsc::channel::<Value>(WS_MUX_CHANNEL_CAPACITY);
             let out_clone = out_tx.clone();
             let id_owned = id.to_owned();
-            tokio::spawn(async move {
+            let forwarder = tokio::spawn(async move {
                 while let Some(msg) = ch_rx.recv().await {
-                    let _ = out_clone.send(json!({
+                    let wrapped = json!({
                         "type": "reviewSessionMessage",
                         "sessionId": id_owned,
                         "message": msg
-                    }));
+                    });
+                    if !matches!(
+                        tokio::time::timeout(WS_SEND_TIMEOUT, out_clone.send(wrapped)).await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
+                    }
                 }
             });
-            sessions.insert(id.to_owned(), ch_tx);
-            let _ = out_tx.send(json!({ "type": "reviewSessionOpened", "sessionId": id }));
-            Ok(())
+            sessions.insert(
+                id.to_owned(),
+                MuxChannel {
+                    tx: ch_tx,
+                    forwarder,
+                    epoch: 1,
+                },
+            );
+            let _ = out_tx.try_send(json!({ "type": "reviewSessionOpened", "sessionId": id }));
+            MuxStep::Continue
         }
         "close" => {
+            if active.as_str() == id {
+                state.backend.on_review_session_deactivate(id);
+                active.clear();
+            }
             if sessions.remove(id).is_some() {
-                let _ = out_tx.send(json!({
+                let _ = out_tx.try_send(json!({
                     "type": "reviewSessionClosed",
                     "sessionId": id,
                     "reason": "closed"
                 }));
             }
-            Ok(())
+            MuxStep::Continue
         }
         "message" => {
-            let Some(ch_tx) = sessions.get(id) else {
-                return Ok(());
+            let Some(ch) = sessions.get_mut(id) else {
+                return MuxStep::Continue;
             };
             let msg = frame.get("message").cloned().unwrap_or(Value::Null);
             let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or("");
             if id != active.as_str() && matches!(msg_type, "activate" | "cursor") {
-                return Ok(());
+                return MuxStep::Continue;
             }
-            validate_client_message(&msg).map_err(|_| ())?;
-            state.backend.on_review_client_message(Some(id), msg, ch_tx);
-            Ok(())
+            if validate_client_message(&msg).is_err() {
+                return MuxStep::Invalid;
+            }
+            if msg_type == "activate" {
+                ch.epoch = ch.epoch.wrapping_add(1);
+            }
+            state
+                .backend
+                .on_review_client_message(Some(id), msg, &ch.tx);
+            MuxStep::Continue
         }
         "sleep" => {
-            if !sessions.contains_key(id) {
-                return Ok(());
-            }
+            let Some(expected_epoch) = sessions.get(id).map(|c| c.epoch) else {
+                return MuxStep::Continue;
+            };
             if active.as_str() == id {
-                let _ = out_tx.send(json!({
+                let _ = out_tx.try_send(json!({
                     "type": "reviewSessionSleepDenied",
                     "sessionId": id
                 }));
-            } else {
+                return MuxStep::Continue;
+            }
+            let prep_fut = state.backend.prepare_review_session_sleep(id);
+            let can_sleep = tokio::select! {
+                biased;
+                _ = wait_access_lost(access_rx, initial_epoch) => {
+                    return MuxStep::AccessLost;
+                }
+                res = tokio::time::timeout(WS_SLEEP_PREPARE_TIMEOUT, prep_fut) => {
+                    res.unwrap_or(false)
+                }
+            };
+            let still_same_gen = active.as_str() != id
+                && sessions.get(id).is_some_and(|c| c.epoch == expected_epoch);
+            if can_sleep && still_same_gen {
                 sessions.remove(id);
-                let _ = out_tx.send(json!({
+                let _ = out_tx.try_send(json!({
                     "type": "reviewSessionClosed",
                     "sessionId": id,
                     "reason": "sleep"
                 }));
+            } else {
+                let _ = out_tx.try_send(json!({
+                    "type": "reviewSessionSleepDenied",
+                    "sessionId": id
+                }));
             }
-            Ok(())
+            MuxStep::Continue
         }
-        _ => Err(()),
+        _ => MuxStep::Invalid,
     }
 }

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use uuid::Uuid;
 
 use crate::format_utc_iso;
@@ -163,6 +163,14 @@ pub struct CliGrantRecord {
     pub expires_at: SystemTime,
 }
 
+/// Pre-authenticated CLI command slot holding its concurrency permit and
+/// live revocation watchers (acquired before reading the HTTP request body).
+pub struct AuthorizedCliCommand {
+    pub grant: CliGrantRecord,
+    _permit: OwnedSemaphorePermit,
+    revoked_rx: watch::Receiver<bool>,
+    write_revoked_rx: watch::Receiver<bool>,
+}
 struct LiveGrant {
     record: CliGrantRecord,
     revoked_tx: watch::Sender<bool>,
@@ -207,9 +215,67 @@ pub trait CliHubAccess: Send + Sync {
         &'a self,
         grant: &'a CliGrantRecord,
         input: Value,
+        auth_guard: CliAuthorizationGuard,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CliError>> + Send + 'a>>;
 
     fn remove_cli_grant(&self, _grant_id: &str) {}
+}
+
+/// Synchronously re-verifies that the CLI grant, session, and write scope are
+/// still active right at the point of performing a side effect.
+#[derive(Clone)]
+pub struct CliAuthorizationGuard {
+    hub: Arc<dyn CliHubAccess>,
+    state: Arc<Mutex<CliState>>,
+    grant_id: String,
+    is_write: bool,
+}
+
+impl CliAuthorizationGuard {
+    pub fn ensure_authorized(&self) -> Result<(), CliError> {
+        let mut g = self.state.lock().expect("cli state lock");
+        if g.closed || g.mode == CliMode::Off {
+            return Err(CliError::new(
+                "CLI_DISABLED",
+                "CLI access is disabled in EaW Localisation Hub.",
+                403,
+            ));
+        }
+        if !self.hub.review_access_allowed() || !self.hub.has_hub_token() {
+            return Err(CliError::new(
+                "GRANT_REVOKED",
+                "This grant has expired or was revoked.",
+                401,
+            ));
+        }
+        let now = SystemTime::now();
+        let current_rev = self.hub.session_revision();
+        let current_account = self.hub.signed_in_account_id();
+        let Some(live) = g.grants.get(&self.grant_id) else {
+            return Err(CliError::new(
+                "GRANT_REVOKED",
+                "This grant has expired or was revoked.",
+                401,
+            ));
+        };
+        if live.record.expires_at <= now
+            || live.record.session_revision != current_rev
+            || current_account.as_deref() != Some(live.record.account.as_str())
+        {
+            if let Some(removed) = g.grants.remove(&self.grant_id) {
+                removed.revoke();
+            }
+            return Err(CliError::new(
+                "GRANT_REVOKED",
+                "This grant has expired or was revoked.",
+                401,
+            ));
+        }
+        if self.is_write && (g.mode != CliMode::Write || live.record.scope != CliScope::Propose) {
+            return Err(CliError::new("READ_ONLY", "CLI is now read-only.", 403));
+        }
+        Ok(())
+    }
 }
 
 struct CliState {
@@ -639,15 +705,14 @@ impl CliApi {
             .map(|(grant, _, _)| cli_proof(&grant.digest, id, nonce)))
     }
 
-    /// Executes `POST /api/cli/v1/command` after authenticating bearer token & grant scope,
-    /// aborting immediately if the grant is revoked or downgraded while in-flight.
-    pub async fn execute_command(
+    /// Authenticates the CLI bearer grant and reserves a concurrency slot
+    /// BEFORE reading the HTTP request body (JS `cli-api.mjs` parity).
+    pub fn authenticate_command(
         &self,
         bearer: &str,
         port: u16,
-        input: Value,
-    ) -> Result<Value, CliError> {
-        let (grant, mut revoked_rx, mut write_revoked_rx) = {
+    ) -> Result<AuthorizedCliCommand, CliError> {
+        let (grant, revoked_rx, write_revoked_rx) = {
             let mut g = self.state.lock().expect("cli state lock");
             if g.closed {
                 return Err(CliError::new(
@@ -690,7 +755,7 @@ impl CliApi {
             (grant, rev_rx, w_rx)
         };
 
-        let Ok(_permit) = self.request_slots.try_acquire() else {
+        let Ok(permit) = Arc::clone(&self.request_slots).try_acquire_owned() else {
             return Err(CliError::new(
                 "BUSY",
                 "Wait for other CLI requests to finish.",
@@ -698,6 +763,21 @@ impl CliApi {
             ));
         };
 
+        Ok(AuthorizedCliCommand {
+            grant,
+            _permit: permit,
+            revoked_rx,
+            write_revoked_rx,
+        })
+    }
+
+    /// Executes an already-authenticated CLI command, prioritizing revocation,
+    /// read-only downgrade, and grant expiry over command completion.
+    pub async fn execute_authorized(
+        &self,
+        mut auth: AuthorizedCliCommand,
+        input: Value,
+    ) -> Result<Value, CliError> {
         let Some(command_name) = input.get("command").and_then(Value::as_str) else {
             return Err(CliError::new(
                 "INVALID_ARGUMENT",
@@ -711,7 +791,7 @@ impl CliApi {
         );
         {
             let mut g = self.state.lock().expect("cli state lock");
-            let Some((live, _, _)) = self.lookup_locked(&mut g, &grant.id) else {
+            let Some((live, _, _)) = self.lookup_locked(&mut g, &auth.grant.id) else {
                 return Err(CliError::new(
                     "GRANT_REVOKED",
                     "This grant has expired or was revoked.",
@@ -727,12 +807,28 @@ impl CliApi {
             }
         }
 
-        let cmd_fut = self.hub.execute_cli_command(&grant, input);
+        let Some(remaining) = auth.grant.expires_at.duration_since(SystemTime::now()).ok() else {
+            return Err(CliError::new(
+                "GRANT_REVOKED",
+                "This grant has expired or was revoked.",
+                401,
+            ));
+        };
+        let expiry = tokio::time::sleep(remaining);
+        tokio::pin!(expiry);
+
+        let auth_guard = CliAuthorizationGuard {
+            hub: Arc::clone(&self.hub),
+            state: Arc::clone(&self.state),
+            grant_id: auth.grant.id.clone(),
+            is_write,
+        };
+        let cmd_fut = self.hub.execute_cli_command(&auth.grant, input, auth_guard);
         let result = tokio::select! {
-            res = cmd_fut => res?,
+            biased;
             _ = async {
-                while !*revoked_rx.borrow() {
-                    if revoked_rx.changed().await.is_err() {
+                while !*auth.revoked_rx.borrow() {
+                    if auth.revoked_rx.changed().await.is_err() {
                         break;
                     }
                 }
@@ -744,20 +840,29 @@ impl CliApi {
                 ));
             }
             _ = async {
-                while !*write_revoked_rx.borrow() {
-                    if write_revoked_rx.changed().await.is_err() {
+                while !*auth.write_revoked_rx.borrow() {
+                    if auth.write_revoked_rx.changed().await.is_err() {
                         break;
                     }
                 }
             }, if is_write => {
                 return Err(CliError::new("READ_ONLY", "CLI is now read-only.", 403));
             }
+            _ = &mut expiry => {
+                let _ = self.revoke_grant(Some(&auth.grant.id));
+                return Err(CliError::new(
+                    "GRANT_REVOKED",
+                    "This grant has expired or was revoked.",
+                    401,
+                ));
+            }
+            res = cmd_fut => res?,
         };
 
         // Re-verify grant is still active after command finishes.
         {
             let mut g = self.state.lock().expect("cli state lock");
-            let Some((live, _, _)) = self.lookup_locked(&mut g, &grant.id) else {
+            let Some((live, _, _)) = self.lookup_locked(&mut g, &auth.grant.id) else {
                 return Err(CliError::new(
                     "GRANT_REVOKED",
                     "This grant has expired or was revoked.",
@@ -769,5 +874,16 @@ impl CliApi {
             }
         }
         Ok(result)
+    }
+
+    /// Authenticates and executes `POST /api/cli/v1/command`.
+    pub async fn execute_command(
+        &self,
+        bearer: &str,
+        port: u16,
+        input: Value,
+    ) -> Result<Value, CliError> {
+        let auth = self.authenticate_command(bearer, port)?;
+        self.execute_authorized(auth, input).await
     }
 }

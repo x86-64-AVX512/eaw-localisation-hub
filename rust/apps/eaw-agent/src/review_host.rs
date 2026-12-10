@@ -24,16 +24,6 @@ type HmacSha256 = Hmac<Sha256>;
 pub const OWNER_PROBE_PATH: &str = "/api/review-endpoint-owner";
 const MAX_PENDING_LAUNCHES: usize = 8;
 
-/// WebView2 loader overrides stripped when spawning `EaWReview.exe` so inherited
-/// environment variables cannot redirect the browser profile or runtime.
-const WEBVIEW2_STRIPPED_ENV: &[&str] = &[
-    "WEBVIEW2_USER_DATA_FOLDER",
-    "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
-    "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-    "WEBVIEW2_RELEASE_CHANNEL_PREFERENCE",
-    "WEBVIEW2_DEFAULT_BACKGROUND_COLOR",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewEndpoint {
     pub schema: u32,
@@ -345,7 +335,8 @@ impl ReviewHostLauncher {
         }
     }
 
-    /// Spawns `EaWReview.exe` with WebView2 env overrides stripped and waits for `/api/review-open-result`.
+    /// Spawns `EaWReview.exe` with all `WEBVIEW2_*` env overrides stripped and waits
+    /// for `/api/review-open-result` under a single combined deadline and RAII cleanup guard.
     pub async fn open(
         &self,
         executable: &Path,
@@ -353,6 +344,20 @@ impl ReviewHostLauncher {
         fragment_params: &[(String, String)],
     ) -> Result<(), String> {
         let (id, mut rx) = self.register_launch()?;
+        struct LaunchGuard<'a> {
+            launcher: &'a ReviewHostLauncher,
+            id: String,
+        }
+        impl Drop for LaunchGuard<'_> {
+            fn drop(&mut self) {
+                self.launcher.clear_launch(&self.id);
+            }
+        }
+        let _guard = LaunchGuard {
+            launcher: self,
+            id: id.clone(),
+        };
+
         let url_arg = {
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
             for (k, v) in fragment_params {
@@ -367,20 +372,22 @@ impl ReviewHostLauncher {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        for var in WEBVIEW2_STRIPPED_ENV {
-            cmd.env_remove(var);
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("WEBVIEW2_")
+            {
+                cmd.env_remove(&key);
+            }
         }
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(_) => {
-                self.clear_launch(&id);
-                return Err("Не удалось запустить окно английского оригинала.".into());
-            }
-        };
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| "Не удалось запустить окно английского оригинала.".to_owned())?;
 
-        let timeout = self.timeout;
-        let outcome = tokio::select! {
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        tokio::select! {
             res = &mut rx => {
                 match res {
                     Ok(inner) => inner,
@@ -391,7 +398,7 @@ impl ReviewHostLauncher {
                 match exit {
                     Ok(status) if status.success() => {
                         // A delegating secondary EaWReview.exe exits with 0 before the existing window loads.
-                        tokio::time::timeout(timeout, rx)
+                        tokio::time::timeout_at(deadline, rx)
                             .await
                             .map_err(|_| "Review не подтвердил открытие английского файла.".to_owned())?
                             .map_err(|_| "Desktop Agent остановлен.".to_owned())?
@@ -399,11 +406,9 @@ impl ReviewHostLauncher {
                     _ => Err("Не удалось запустить окно английского оригинала.".into()),
                 }
             }
-            _ = tokio::time::sleep(timeout) => {
+            _ = tokio::time::sleep_until(deadline) => {
                 Err("Review не подтвердил открытие английского файла.".into())
             }
-        };
-        self.clear_launch(&id);
-        outcome
+        }
     }
 }

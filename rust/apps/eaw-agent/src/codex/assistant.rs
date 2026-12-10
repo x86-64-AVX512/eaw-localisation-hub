@@ -100,6 +100,7 @@ struct AssistantState {
     last_rate_limits: Option<ReviewRateLimits>,
     signed_in: bool,
     login_pending_id: Option<String>,
+    login_watcher: Option<tokio::task::JoinHandle<()>>,
     login_failed: bool,
     last_generation: Option<Instant>,
     automatic_results: IndexMap<String, Option<CachedCorrection>>,
@@ -214,6 +215,7 @@ impl CodexLocalisationAssistant {
                 last_rate_limits: None,
                 signed_in: false,
                 login_pending_id: None,
+                login_watcher: None,
                 login_failed: false,
                 last_generation: None,
                 automatic_results: IndexMap::new(),
@@ -279,6 +281,15 @@ impl CodexLocalisationAssistant {
         }
         let cwd = std::env::temp_dir().join(format!("eaw-codex-localisation-{}", Uuid::new_v4()));
         fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
+        struct CwdGuard(Option<PathBuf>);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                if let Some(p) = &self.0 {
+                    let _ = fs::remove_dir_all(p);
+                }
+            }
+        }
+        let mut cwd_guard = CwdGuard(Some(cwd.clone()));
 
         let mut cfg = base_codex_config();
         if self.profile_dir.is_some() {
@@ -286,18 +297,28 @@ impl CodexLocalisationAssistant {
         }
 
         let worker = CodexRpc::spawn(&exe, cwd, self.profile_dir.as_deref(), &cfg)?;
-        if let Err(err) = worker.initialise().await {
-            worker.close(&err);
-            return Err(err);
+        // Once spawned, CodexRpc's child lifecycle task owns temp cwd cleanup.
+        cwd_guard.0 = None;
+
+        // If this async startup is cancelled mid-flight, close the spawned worker immediately.
+        struct WorkerInitGuard(Option<Arc<CodexRpc>>);
+        impl Drop for WorkerInitGuard {
+            fn drop(&mut self) {
+                if let Some(w) = self.0.take() {
+                    w.close("Запрос ИИ отменён.");
+                }
+            }
         }
+        let mut init_guard = WorkerInitGuard(Some(Arc::clone(&worker)));
+
+        worker.initialise().await?;
         let settings = worker
             .call(
                 "config/read",
                 Some(json!({ "includeLayers": false })),
                 Duration::from_secs(10),
             )
-            .await
-            .unwrap_or_default();
+            .await?;
         let mut mcp_disable = serde_json::Map::new();
         if let Some(servers) = settings
             .get("config")
@@ -316,9 +337,9 @@ impl CodexLocalisationAssistant {
 
         let mut g = self.state.lock().await;
         if g.closed {
-            worker.close("Запрос ИИ отменён.");
             return Err("Запрос ИИ отменён.".into());
         }
+        init_guard.0 = None;
         g.worker = Some(Arc::clone(&worker));
         g.thread_config = Value::Object(thread_cfg);
         Ok(worker)
@@ -452,14 +473,18 @@ impl CodexLocalisationAssistant {
 
         // Watch completion notification asynchronously with 5-minute timeout.
         let state = Arc::clone(&self.state);
-        let worker_for_timeout = Arc::clone(&worker);
-        tokio::spawn(async move {
+        let worker_for_watch = Arc::clone(&worker);
+        let watcher = tokio::spawn(async move {
             let watched = tokio::time::timeout(Duration::from_secs(5 * 60), async {
                 while let Ok(msg) = rx.recv().await {
                     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
                     if method == "local/closed" {
                         let mut g = state.lock().await;
-                        if g.login_pending_id.as_deref() == Some(login_id.as_str()) {
+                        let same_worker = g
+                            .worker
+                            .as_ref()
+                            .is_some_and(|w| Arc::ptr_eq(w, &worker_for_watch));
+                        if same_worker && g.login_pending_id.as_deref() == Some(login_id.as_str()) {
                             g.login_pending_id = None;
                             g.login_failed = true;
                         }
@@ -474,28 +499,57 @@ impl CodexLocalisationAssistant {
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
                         let mut g = state.lock().await;
-                        g.login_pending_id = None;
-                        g.login_failed = !ok;
+                        let same_worker = g
+                            .worker
+                            .as_ref()
+                            .is_some_and(|w| Arc::ptr_eq(w, &worker_for_watch));
+                        if same_worker && g.login_pending_id.as_deref() == Some(login_id.as_str()) {
+                            g.login_pending_id = None;
+                            g.login_failed = !ok;
+                        }
                         break;
                     }
                 }
             })
             .await;
             if watched.is_err() {
-                let mut g = state.lock().await;
-                if g.login_pending_id.as_deref() == Some(login_id.as_str()) {
-                    g.login_pending_id = None;
-                    g.login_failed = true;
+                let should_close = {
+                    let mut g = state.lock().await;
+                    let same_worker = g
+                        .worker
+                        .as_ref()
+                        .is_some_and(|w| Arc::ptr_eq(w, &worker_for_watch));
+                    if same_worker && g.login_pending_id.as_deref() == Some(login_id.as_str()) {
+                        g.login_pending_id = None;
+                        g.login_failed = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_close {
+                    worker_for_watch.close("Превышено время ожидания входа в Codex.");
                 }
-                worker_for_timeout.close("Превышено время ожидания входа в Codex.");
             }
         });
+        {
+            let mut g = self.state.lock().await;
+            if let Some(prev) = g.login_watcher.replace(watcher) {
+                prev.abort();
+            }
+        }
 
         self.status().await
     }
 
     async fn cancel_codex_login(&self) -> Result<CodexAccountStatus, String> {
-        let login_id = { self.state.lock().await.login_pending_id.take() };
+        let (login_id, prev_watcher) = {
+            let mut g = self.state.lock().await;
+            (g.login_pending_id.take(), g.login_watcher.take())
+        };
+        if let Some(w) = prev_watcher {
+            w.abort();
+        }
         if let Some(id) = login_id {
             let worker = self.start_worker().await?;
             let _ = worker
@@ -737,10 +791,21 @@ impl CodexLocalisationAssistant {
         {
             self.state.lock().await.last_generation = Some(Instant::now());
         }
+        // Abort worker if caller cancels an active turn mid-flight (matching JS signal abort).
+        struct TurnCancelGuard(Option<Arc<CodexRpc>>);
+        impl Drop for TurnCancelGuard {
+            fn drop(&mut self) {
+                if let Some(w) = self.0.take() {
+                    w.close("Запрос ИИ отменён.");
+                }
+            }
+        }
+        let mut turn_guard = TurnCancelGuard(Some(Arc::clone(&worker)));
         let schema = ai_output_schema();
         let output = worker
             .generate(&thread_id, input, &schema, LOCALISATION_AI_MODEL)
             .await?;
+        turn_guard.0 = None;
 
         let mut g = self.state.lock().await;
         if let Some(conv) = g.conversation.as_mut() {
@@ -760,12 +825,16 @@ impl CodexLocalisationAssistant {
     }
 
     pub async fn close(&self) {
-        let worker = {
+        let (worker, watcher) = {
             let mut g = self.state.lock().await;
             g.closed = true;
             g.conversation = None;
-            g.worker.take()
+            g.login_pending_id = None;
+            (g.worker.take(), g.login_watcher.take())
         };
+        if let Some(w) = watcher {
+            w.abort();
+        }
         if let Some(w) = worker {
             w.close("Запрос ИИ отменён.");
         }

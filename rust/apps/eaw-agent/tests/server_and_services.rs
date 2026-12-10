@@ -12,7 +12,8 @@ use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use eaw_agent::cli_api::{
-    CliApi, CliError, CliGrantRecord, CliHubAccess, cli_digest, cli_proof, parse_cli_token,
+    CliApi, CliAuthorizationGuard, CliError, CliGrantRecord, CliHubAccess, cli_digest, cli_proof,
+    parse_cli_token,
 };
 use eaw_agent::codex::assistant::CodexLocalisationAssistant;
 use eaw_agent::codex::executable::discover_codex_executable;
@@ -29,7 +30,8 @@ use eaw_agent::review_host::{
 };
 use eaw_agent::review_server::{ReviewHubBackend, ReviewServerHandle, ReviewServerOptions};
 use eaw_agent::session::{
-    REVIEW_SESSION_CLOSED, is_session_rejected, read_ui_language, save_ui_language, server_http_url,
+    REVIEW_SESSION_CLOSED, SessionWatchEvent, is_session_rejected, read_ui_language,
+    save_ui_language, server_http_url, watch_agent_session_once,
 };
 use eaw_core::ai_localisation::ProofreadingProvider as CoreProvider;
 use futures_util::{SinkExt, StreamExt};
@@ -119,8 +121,10 @@ impl CliHubAccess for MockHub {
         &'a self,
         grant: &'a CliGrantRecord,
         input: Value,
+        auth_guard: CliAuthorizationGuard,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CliError>> + Send + 'a>> {
         Box::pin(async move {
+            auth_guard.ensure_authorized()?;
             let cmd = input["command"].as_str().unwrap_or("");
             Ok(json!({ "echo": cmd, "grantId": grant.id }))
         })
@@ -138,9 +142,9 @@ impl ReviewHubBackend for MockHub {
         &self,
         session_id: Option<&str>,
         message: Value,
-        reply_tx: &mpsc::UnboundedSender<Value>,
+        reply_tx: &mpsc::Sender<Value>,
     ) {
-        let _ = reply_tx.send(json!({
+        let _ = reply_tx.try_send(json!({
             "type": "ack",
             "session": session_id,
             "receivedType": message["type"],
@@ -853,12 +857,15 @@ impl CliHubAccess for SlowCliHub {
         &'a self,
         _grant: &'a CliGrantRecord,
         _input: Value,
+        auth_guard: CliAuthorizationGuard,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CliError>> + Send + 'a>> {
         Box::pin(async move {
+            auth_guard.ensure_authorized()?;
             if let Some(tx) = self.started_tx.lock().await.take() {
                 let _ = tx.send(());
             }
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            auth_guard.ensure_authorized()?;
             Ok(json!({ "done": true }))
         })
     }
@@ -965,4 +972,300 @@ async fn regression_cancel_safety_for_ai_busy_guard_and_cli_in_flight_revocation
         .unwrap_err();
     assert_eq!(err.code, "READ_ONLY");
     assert_eq!(err.status, 403);
+}
+
+struct HookTrackingHub {
+    repo: PathBuf,
+    deactivated: std::sync::Mutex<Vec<String>>,
+    allow_sleep: AtomicBool,
+    removal_withdrawn: Arc<AtomicBool>,
+}
+
+impl CliHubAccess for HookTrackingHub {
+    fn repository_path(&self) -> PathBuf {
+        self.repo.clone()
+    }
+    fn session_revision(&self) -> u64 {
+        1
+    }
+    fn signed_in_account_id(&self) -> Option<String> {
+        Some("acc-1".into())
+    }
+    fn review_access_allowed(&self) -> bool {
+        true
+    }
+    fn has_hub_token(&self) -> bool {
+        true
+    }
+    fn require_review_access(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn execute_cli_command<'a>(
+        &'a self,
+        _grant: &'a CliGrantRecord,
+        _input: Value,
+        auth_guard: CliAuthorizationGuard,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, CliError>> + Send + 'a>> {
+        Box::pin(async move {
+            auth_guard.ensure_authorized()?;
+            Ok(json!({ "ok": true }))
+        })
+    }
+}
+
+impl ReviewHubBackend for HookTrackingHub {
+    fn actor_roles(&self) -> Option<Vec<String>> {
+        Some(vec!["translator".into()])
+    }
+    fn on_review_session_deactivate(&self, session_id: &str) {
+        self.deactivated.lock().unwrap().push(session_id.to_owned());
+    }
+    fn prepare_review_session_sleep(
+        &self,
+        _session_id: &str,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        let ok = self.allow_sleep.load(Ordering::Relaxed);
+        Box::pin(async move { ok })
+    }
+    fn expect_ticket_removal(
+        &self,
+        _ticket_id: &str,
+        _remaining_files: Option<&[String]>,
+        _reason: &str,
+    ) -> Box<dyn FnOnce() + Send> {
+        let flag = Arc::clone(&self.removal_withdrawn);
+        Box::new(move || flag.store(true, Ordering::Relaxed))
+    }
+}
+
+#[tokio::test]
+async fn regression_sol_review_stage_2b2_fixes() {
+    // 1. CLI auth happens BEFORE body read; strict language/mode validation; multiplex hooks; ticket removal rollback.
+    let tmp = TempDir::new("sol-2b2");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let web_root = tmp.path().join("web");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&web_root).unwrap();
+    fs::write(web_root.join("index.html"), "<!doctype html>").unwrap();
+    git_ok(&repo, &["init", "-b", "main"]);
+    git_ok(&repo, &["config", "user.name", "Test"]);
+    git_ok(&repo, &["config", "user.email", "test@example.com"]);
+    write_bom_file(
+        &repo.join("localisation/russian/a_l_russian.yml"),
+        "l_russian:\n k1:0 \"Привет\"\n",
+    );
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-m", "Init"]);
+
+    let hub = Arc::new(HookTrackingHub {
+        repo: repo.clone(),
+        deactivated: std::sync::Mutex::new(Vec::new()),
+        allow_sleep: AtomicBool::new(false),
+        removal_withdrawn: Arc::new(AtomicBool::new(false)),
+    });
+    let cli = CliApi::new(hub.clone(), state.clone());
+    cli.change_settings(Some("read")).await.unwrap();
+    let diff_cache = Arc::new(DiffCache::new(state.join("diff-cache")));
+    let assistant = CodexLocalisationAssistant::new(None, None, None);
+
+    let server = ReviewServerHandle::start(
+        ReviewServerOptions {
+            repo: repo.clone(),
+            state: state.clone(),
+            workspace: "main".into(),
+            user: "Tester".into(),
+            color: "#6aa9ff".into(),
+            web_root,
+            review_host_dir: None,
+            review_host_exe: None,
+        },
+        hub.clone(),
+        cli,
+        diff_cache,
+        None,
+        assistant,
+    )
+    .await
+    .unwrap();
+
+    let origin = server.origin.clone();
+    let auth = format!("Bearer {}", server.token);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Unauthenticated CLI command with malformed body must fail with 401 GRANT_REQUIRED, NOT 400 INVALID_ARGUMENT.
+    let bad_cli = client
+        .post(format!("{origin}/api/cli/v1/command"))
+        .body("not valid json {{{")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cli.status(), StatusCode::UNAUTHORIZED);
+    let bad_cli_json: Value = bad_cli.json().await.unwrap();
+    assert_eq!(bad_cli_json["error"]["code"], "GRANT_REQUIRED");
+
+    // Invalid language/mode on key-replacements must be rejected with 400.
+    let bad_lang = client
+        .post(format!("{origin}/api/key-replacements/preview"))
+        .header("Authorization", &auth)
+        .json(&json!({ "input": "k1: \"X\"", "language": "englsh" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_lang.status(), StatusCode::BAD_REQUEST);
+
+    let bad_mode = client
+        .post(format!("{origin}/api/key-replacements/apply"))
+        .header("Authorization", &auth)
+        .json(&json!({ "input": "k1: \"X\"", "mode": "bogus" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_mode.status(), StatusCode::BAD_REQUEST);
+
+    // Failed DELETE /api/tickets/:id invokes expected-removal withdraw callback.
+    let del_resp = client
+        .delete(format!(
+            "{origin}/api/tickets/11111111-2222-3333-4444-555555555555"
+        ))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::BAD_REQUEST);
+    assert!(hub.removal_withdrawn.load(Ordering::Relaxed));
+
+    // Multiplex WS: select deactivates previous tab; sleep honors prepare_review_session_sleep.
+    let ws_url = format!(
+        "ws://127.0.0.1:{}/review-socket?token={}&multiplex=1",
+        server.port, server.token
+    );
+    let mut req = ws_url.into_client_request().unwrap();
+    req.headers_mut().insert("Origin", origin.parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    for sid in ["tab-1", "tab-2"] {
+        ws.send(WsMsg::Text(
+            json!({ "type": "reviewSession", "sessionId": sid, "operation": "open" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+    }
+    ws.send(WsMsg::Text(
+        json!({ "type": "reviewSession", "sessionId": "tab-1", "operation": "select" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(WsMsg::Text(
+        json!({ "type": "reviewSession", "sessionId": "tab-2", "operation": "select" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    // Sleep denied when prepare_review_session_sleep returns false.
+    ws.send(WsMsg::Text(
+        json!({ "type": "reviewSession", "sessionId": "tab-1", "operation": "sleep" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let denied_msg: Value =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(denied_msg["type"], "reviewSessionSleepDenied");
+    assert_eq!(hub.deactivated.lock().unwrap().as_slice(), &["tab-1"]);
+
+    // Sleep succeeds once prepare_review_session_sleep returns true.
+    hub.allow_sleep.store(true, Ordering::Relaxed);
+    ws.send(WsMsg::Text(
+        json!({ "type": "reviewSession", "sessionId": "tab-1", "operation": "sleep" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let closed_msg: Value =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(closed_msg["type"], "reviewSessionClosed");
+    assert_eq!(closed_msg["reason"], "sleep");
+    let _ = ws.close(None).await;
+    server.close().await;
+
+    // 2. RepositorySyncService honors expectedCheckout and expiresAtMs from request.json.
+    let sync = RepositorySyncService::new(
+        state.clone(),
+        repo.clone(),
+        "main".into(),
+        Arc::new(StandaloneSyncBridge),
+    );
+    let sync_dir = repository_sync_directory(&state, &repo);
+    fs::create_dir_all(&sync_dir).unwrap();
+    let future_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 60_000;
+    fs::write(
+        sync_dir.join("request.json"),
+        json!({
+            "schema": 1,
+            "id": "file-req-1",
+            "pid": std::process::id(),
+            "action": "update",
+            "expiresAtMs": future_ms,
+            "expectedCheckout": {
+                "branch": "main",
+                "head": "0000000000000000000000000000000000000000"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    sync.tick().await.unwrap();
+    let st = sync.review_status();
+    assert_eq!(st.status.stage, "blocked");
+    assert_eq!(st.status.reason.as_deref(), Some("changed"));
+    sync.close().await;
+
+    // 3. watch_agent_session_once exits immediately when shutdown is true or sender dropped.
+    let (tx, rx) = tokio::sync::watch::channel(true);
+    let _ = tx;
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        watch_agent_session_once("ws://127.0.0.1:9", "tok", rx),
+    )
+    .await
+    .expect("must return immediately");
+    assert_eq!(res, SessionWatchEvent::Disconnected);
+
+    let (tx2, rx2) = tokio::sync::watch::channel(false);
+    drop(tx2);
+    let res2 = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        watch_agent_session_once("ws://127.0.0.1:9", "tok", rx2),
+    )
+    .await
+    .expect("must not spin on dropped sender");
+    assert_eq!(res2, SessionWatchEvent::Disconnected);
+
+    // 4. ReviewHostLauncher::open always cleans up pending slot on spawn failure (no 8-slot leak).
+    let launcher = ReviewHostLauncher::default();
+    let missing_exe = tmp.path().join("does-not-exist-EaWReview.exe");
+    for _ in 0..10 {
+        let err = launcher
+            .open(&missing_exe, "http://127.0.0.1:1234", &[])
+            .await
+            .unwrap_err();
+        assert!(
+            !err.contains("Too many pending"),
+            "unexpected pending-slot leak: {err}"
+        );
+    }
 }

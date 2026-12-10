@@ -338,6 +338,32 @@ pub fn apply_key_replacements(
     language: ReplacementLanguage,
     mode: ReplacementMode,
 ) -> Result<KeyReplacementApplyResult, String> {
+    apply_key_replacements_checked(
+        repo,
+        actor_roles,
+        input,
+        expected_files,
+        language,
+        mode,
+        |_| Ok(()),
+    )
+}
+
+/// Applies key replacements while invoking `authorize_commit` right before
+/// opening/committing each file so revoked roles or changed checkouts abort
+/// before modifying disk (and roll back any earlier files in the batch).
+pub fn apply_key_replacements_checked<F>(
+    repo: &Path,
+    actor_roles: &[String],
+    input: &str,
+    expected_files: &[ExpectedFileHash],
+    language: ReplacementLanguage,
+    mode: ReplacementMode,
+    authorize_commit: F,
+) -> Result<KeyReplacementApplyResult, String>
+where
+    F: Fn(&str) -> Result<(), String>,
+{
     let lang_dir = match language {
         ReplacementLanguage::English => "english",
         ReplacementLanguage::Russian => "russian",
@@ -380,6 +406,7 @@ pub fn apply_key_replacements(
         .collect();
     for file in &preview.files {
         require_document_edit(Some(actor_roles), &file.path)?;
+        authorize_commit(&file.path)?;
     }
 
     struct RollbackEntry {
@@ -423,7 +450,8 @@ pub fn apply_key_replacements(
                         )));
                     }
                     require_document_edit(Some(actor_roles), actual_rel)
-                        .map_err(|msg| TrackedFsError::OutsideScope(msg.to_owned()))
+                        .map_err(|msg| TrackedFsError::OutsideScope(msg.to_owned()))?;
+                    authorize_commit(actual_rel).map_err(TrackedFsError::OutsideScope)
                 },
                 || true,
             )

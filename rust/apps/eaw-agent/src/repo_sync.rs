@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use eaw_core::constants::is_tracked_relative_path;
 use serde::{Deserialize, Serialize};
@@ -379,6 +379,13 @@ pub trait SyncHubBridge: Send + Sync {
 pub struct StandaloneSyncBridge;
 impl SyncHubBridge for StandaloneSyncBridge {}
 
+#[derive(Debug, Clone)]
+struct PendingManual {
+    id: String,
+    until: Instant,
+    checkout: Option<RepositorySnapshot>,
+}
+
 struct SyncInner {
     status: RepositorySyncStatus,
     settings: RepositorySyncSettings,
@@ -391,7 +398,7 @@ struct SyncInner {
     last_checkout_stamp: String,
     last_request_id: String,
     current_request_id: String,
-    pending_manual_checkout: Option<RepositorySnapshot>,
+    pending_manual: Option<PendingManual>,
     in_flight: bool,
     stopped: bool,
 }
@@ -468,7 +475,7 @@ impl RepositorySyncService {
                 last_checkout_stamp: String::new(),
                 last_request_id,
                 current_request_id: String::new(),
-                pending_manual_checkout: None,
+                pending_manual: None,
                 in_flight: false,
                 stopped: false,
             })),
@@ -486,6 +493,12 @@ impl RepositorySyncService {
         }
     }
 
+    /// Marks the service stopped and waits until any in-flight Git operation completes.
+    pub async fn close(&self) {
+        self.stop();
+        let _ = self.op_lock.lock().await;
+    }
+
     pub fn review_status(&self) -> ReviewSyncStatusResponse {
         let checkout = repository_snapshot(&self.repo).ok();
         let guard = self.inner.lock().expect("sync inner lock");
@@ -493,21 +506,57 @@ impl RepositorySyncService {
             status: guard.status.clone(),
             checkout,
             workspace: self.workspace.clone(),
-            busy: guard.in_flight || guard.pending_manual_checkout.is_some(),
+            busy: guard.in_flight
+                || guard
+                    .pending_manual
+                    .as_ref()
+                    .is_some_and(|p| p.until > Instant::now()),
         }
     }
 
-    /// Validates confirmed checkout identity and queues a serialised fast-forward update.
+    /// Atomically reserves a manual update slot, validates confirmed checkout identity,
+    /// and queues a serialised fast-forward update.
     pub fn request_update(&self, expected: &RepositorySnapshot) -> Result<String, String> {
+        let id = Uuid::new_v4().to_string();
         {
-            let guard = self.inner.lock().expect("sync inner lock");
+            let mut guard = self.inner.lock().expect("sync inner lock");
             if guard.stopped || self.bridge.is_closing() {
                 return Err("Agent останавливается.".into());
             }
-            if guard.in_flight || guard.pending_manual_checkout.is_some() {
+            if guard.in_flight
+                || guard
+                    .pending_manual
+                    .as_ref()
+                    .is_some_and(|p| p.until > Instant::now())
+            {
                 return Err("Проверка или обновление уже выполняется.".into());
             }
+            guard.pending_manual = Some(PendingManual {
+                id: id.clone(),
+                until: Instant::now() + Duration::from_secs(30),
+                checkout: Some(expected.clone()),
+            });
         }
+
+        struct ReservationGuard<'a> {
+            inner: &'a Mutex<SyncInner>,
+            id: Option<String>,
+        }
+        impl Drop for ReservationGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(ref id) = self.id
+                    && let Ok(mut g) = self.inner.lock()
+                    && g.pending_manual.as_ref().is_some_and(|p| &p.id == id)
+                {
+                    g.pending_manual = None;
+                }
+            }
+        }
+        let mut reservation = ReservationGuard {
+            inner: &self.inner,
+            id: Some(id.clone()),
+        };
+
         let current = repository_snapshot(&self.repo)?;
         if !current.same_checkout(expected) || current.branch != self.workspace {
             return Err(
@@ -515,7 +564,10 @@ impl RepositorySyncService {
                     .into(),
             );
         }
-        let id = Uuid::new_v4().to_string();
+        let now_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
         write_json_atomic(
             &self.directory.join("request.json"),
             &serde_json::json!({
@@ -524,14 +576,20 @@ impl RepositorySyncService {
                 "pid": std::process::id(),
                 "action": "update",
                 "expectedCheckout": current,
+                "expiresAtMs": now_ms.saturating_add(30_000),
             }),
         )
         .map_err(|e| e.to_string())?;
         {
             let mut guard = self.inner.lock().expect("sync inner lock");
             guard.current_request_id = id.clone();
-            guard.pending_manual_checkout = Some(current.clone());
+            guard.pending_manual = Some(PendingManual {
+                id: id.clone(),
+                until: Instant::now() + Duration::from_secs(30),
+                checkout: Some(current.clone()),
+            });
         }
+        reservation.id = None;
         self.publish("checking", Some(&current), None, None, None);
 
         let svc = self.clone();
@@ -633,43 +691,69 @@ impl RepositorySyncService {
     }
 
     pub async fn tick(&self) -> Result<(), String> {
-        let Ok(op_guard) = self.op_lock.try_lock() else {
+        let Ok(op_guard) = Arc::clone(&self.op_lock).try_lock_owned() else {
             return Ok(());
         };
-        self.run_locked_tick(op_guard).await
+        self.run_owned_tick(op_guard).await
     }
 
     async fn tick_wait(&self) -> Result<(), String> {
-        let op_guard = self.op_lock.lock().await;
-        self.run_locked_tick(op_guard).await
+        let op_guard = Arc::clone(&self.op_lock).lock_owned().await;
+        self.run_owned_tick(op_guard).await
     }
 
-    async fn run_locked_tick(
+    /// Runs the tick inside a service-owned task so cancelling an external caller
+    /// cannot drop `op_lock` or leave `in_flight` wedged while Git is executing.
+    async fn run_owned_tick(
         &self,
-        op_guard: tokio::sync::MutexGuard<'_, ()>,
+        op_guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), String> {
-        {
-            let mut g = self.inner.lock().expect("sync inner lock");
-            if g.stopped || self.bridge.is_closing() {
-                return Ok(());
-            }
-            g.in_flight = true;
-        }
-        let outcome = self.run_check().await;
-        if outcome.is_err() {
-            self.publish("error", None, Some("error"), None, None);
-        }
-        {
-            let mut g = self.inner.lock().expect("sync inner lock");
-            if g.status.stage != "blocked"
-                || !matches!(g.status.reason.as_deref(), Some("syncing" | "saving"))
+        let svc = self.clone();
+        let handle = tokio::spawn(async move {
+            let _op_guard = op_guard;
             {
-                g.pending_manual_checkout = None;
+                let mut g = svc.inner.lock().expect("sync inner lock");
+                if g.stopped || svc.bridge.is_closing() {
+                    return Ok(());
+                }
+                g.in_flight = true;
             }
-            g.in_flight = false;
-        }
-        drop(op_guard);
-        outcome
+            struct InFlightGuard {
+                inner: Arc<Mutex<SyncInner>>,
+                handled_manual_id: Option<String>,
+            }
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut g) = self.inner.lock() {
+                        if g.status.stage != "blocked"
+                            || !matches!(g.status.reason.as_deref(), Some("syncing" | "saving"))
+                        {
+                            let should_clear = match (&self.handled_manual_id, &g.pending_manual) {
+                                (Some(id), Some(pm)) => pm.id == *id || pm.until <= Instant::now(),
+                                (None, Some(pm)) => pm.until <= Instant::now(),
+                                _ => false,
+                            };
+                            if should_clear {
+                                g.pending_manual = None;
+                            }
+                        }
+                        g.in_flight = false;
+                    }
+                }
+            }
+            let mut guard = InFlightGuard {
+                inner: Arc::clone(&svc.inner),
+                handled_manual_id: None,
+            };
+            let outcome = svc.run_check(&mut guard.handled_manual_id).await;
+            if outcome.is_err() {
+                svc.publish("error", None, Some("error"), None, None);
+            }
+            outcome
+        });
+        handle
+            .await
+            .map_err(|_| "Repository sync task failed".to_owned())?
     }
 
     async fn snapshot_async(&self) -> Result<RepositorySnapshot, String> {
@@ -679,7 +763,7 @@ impl RepositorySyncService {
             .map_err(|_| "Git snapshot task failed".to_owned())?
     }
 
-    async fn run_check(&self) -> Result<(), String> {
+    async fn run_check(&self, handled_manual_id: &mut Option<String>) -> Result<(), String> {
         let settings = RepositorySyncSettings::from_json(
             read_json_file(&self.directory.join("settings.json")).as_ref(),
         );
@@ -689,18 +773,32 @@ impl RepositorySyncService {
             let was_auto = g.automation_enabled;
             g.settings = settings.clone();
             g.automation_enabled = settings.auto_fetch || settings.auto_pull;
+            let now_ms = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
             let fresh = req_json.as_ref().and_then(|v| {
                 let id = v.get("id")?.as_str()?;
                 let pid = v.get("pid")?.as_u64()? as u32;
                 let action = v.get("action")?.as_str()?;
-                if id != g.last_request_id
-                    && pid == std::process::id()
-                    && matches!(action, "check" | "update")
+                if id == g.last_request_id
+                    || pid != std::process::id()
+                    || !matches!(action, "check" | "update")
                 {
-                    Some((id.to_owned(), action.to_owned()))
-                } else {
-                    None
+                    return None;
                 }
+                if let Some(exp_ms) = v.get("expiresAtMs").and_then(serde_json::Value::as_u64)
+                    && exp_ms <= now_ms
+                {
+                    return None;
+                }
+                let expected: Option<RepositorySnapshot> = v
+                    .get("expectedCheckout")
+                    .and_then(|c| serde_json::from_value(c.clone()).ok());
+                if action == "update" && expected.is_none() {
+                    return None;
+                }
+                Some((id.to_owned(), action.to_owned(), expected))
             });
             if let Some(id) = req_json
                 .as_ref()
@@ -708,15 +806,47 @@ impl RepositorySyncService {
             {
                 g.last_request_id = id.to_owned();
             }
-            let pair = if let Some((id, action)) = fresh {
-                g.current_request_id = id;
-                (Some(action), g.pending_manual_checkout.clone())
-            } else if g.pending_manual_checkout.is_some() {
-                (Some("update".to_owned()), g.pending_manual_checkout.clone())
+            if let Some((id, action, expected)) = fresh {
+                g.current_request_id = id.clone();
+                if action == "update" {
+                    let chosen_expected = expected.or_else(|| {
+                        g.pending_manual
+                            .as_ref()
+                            .filter(|p| p.id == id)
+                            .and_then(|p| p.checkout.clone())
+                    });
+                    g.pending_manual = Some(PendingManual {
+                        id: id.clone(),
+                        until: Instant::now() + Duration::from_secs(30),
+                        checkout: chosen_expected.clone(),
+                    });
+                    *handled_manual_id = Some(id);
+                    (
+                        Some(action),
+                        chosen_expected,
+                        was_auto,
+                        g.status.stage.clone(),
+                    )
+                } else {
+                    g.pending_manual = None;
+                    (Some(action), None, was_auto, g.status.stage.clone())
+                }
+            } else if let Some(pm) = g
+                .pending_manual
+                .as_ref()
+                .filter(|p| p.until > Instant::now())
+            {
+                *handled_manual_id = Some(pm.id.clone());
+                (
+                    Some("update".to_owned()),
+                    pm.checkout.clone(),
+                    was_auto,
+                    g.status.stage.clone(),
+                )
             } else {
-                (None, None)
-            };
-            (pair.0, pair.1, was_auto, g.status.stage.clone())
+                g.pending_manual = None;
+                (None, None, was_auto, g.status.stage.clone())
+            }
         };
 
         let automation = settings.auto_fetch || settings.auto_pull;
