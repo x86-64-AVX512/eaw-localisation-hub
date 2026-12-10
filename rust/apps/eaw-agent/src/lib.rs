@@ -1,15 +1,24 @@
 //! EaW Localisation Hub native Desktop Agent.
 //!
-//! Stage 2B-1 provides the core OS, Git, tracked-filesystem, caching, key
-//! indexing, RU/EN audit, and key-replacement workflow layers. Stages 2B-2 and
-//! 2B-3 wire the loopback Review HTTP/WS server, CLI API, Codex RPC, and CRDT
-//! document synchronisation on top of these modules.
+//! - Stage 2B-1: core OS, Git, handle-verified tracked-FS, diff cache, parallel
+//!   key indexer, RU/EN audit, and transactional key-replacement workflow.
+//! - Stage 2B-2: loopback Axum HTTP/WS Review server with strict CSP, CLI v1 API,
+//!   Review endpoint/host launcher, session & Credential Manager helpers,
+//!   non-interactive Git repository sync, and Codex/DeepSeek/Kimi proofreading RPC.
+//! - Stage 2B-3 (next): CRDT (`yrs`) document sync, disk reconciliation, personal
+//!   variants, ticket workflow, and file watcher.
 
+pub mod cli_api;
+pub mod codex;
 pub mod config;
 pub mod diff_cache;
 pub mod git;
 pub mod instance_registry;
 pub mod localisation;
+pub mod repo_sync;
+pub mod review_host;
+pub mod review_server;
+pub mod session;
 pub mod tracked_fs;
 
 use std::time::{SystemTime, UNIX_EPOCH};

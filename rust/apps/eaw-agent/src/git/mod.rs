@@ -188,10 +188,47 @@ fn drain_bounded_sync<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
     out
 }
 
+fn apply_non_interactive_env(cmd: &mut Command) {
+    let ssh = std::env::var("GIT_SSH_COMMAND")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "ssh".to_owned());
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "Never")
+        .env("GIT_SSH_COMMAND", format!("{ssh} -o BatchMode=yes"));
+}
+
+fn apply_non_interactive_env_async(cmd: &mut tokio::process::Command) {
+    let ssh = std::env::var("GIT_SSH_COMMAND")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "ssh".to_owned());
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "Never")
+        .env("GIT_SSH_COMMAND", format!("{ssh} -o BatchMode=yes"));
+}
+
 pub fn run_git_sync_bounded(
     args: &[&str],
     cwd: &Path,
     max_stdout_bytes: usize,
+) -> io::Result<GitOutput> {
+    run_git_sync_impl(args, cwd, max_stdout_bytes, false)
+}
+
+pub fn run_git_sync_non_interactive(
+    args: &[&str],
+    cwd: &Path,
+    max_stdout_bytes: usize,
+) -> io::Result<GitOutput> {
+    run_git_sync_impl(args, cwd, max_stdout_bytes, true)
+}
+
+fn run_git_sync_impl(
+    args: &[&str],
+    cwd: &Path,
+    max_stdout_bytes: usize,
+    non_interactive: bool,
 ) -> io::Result<GitOutput> {
     let exe = git_executable()?;
     let mut cmd = Command::new(exe);
@@ -200,6 +237,9 @@ pub fn run_git_sync_bounded(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if non_interactive {
+        apply_non_interactive_env(&mut cmd);
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -284,6 +324,25 @@ pub async fn run_git_async(
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> io::Result<GitOutput> {
+    run_git_async_impl(args, cwd, timeout, max_stdout_bytes, false).await
+}
+
+pub async fn run_git_async_non_interactive(
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> io::Result<GitOutput> {
+    run_git_async_impl(args, cwd, timeout, max_stdout_bytes, true).await
+}
+
+async fn run_git_async_impl(
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    non_interactive: bool,
+) -> io::Result<GitOutput> {
     let exe = git_executable()?;
     let mut cmd = tokio::process::Command::new(exe);
     cmd.args(args)
@@ -292,6 +351,9 @@ pub async fn run_git_async(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if non_interactive {
+        apply_non_interactive_env_async(&mut cmd);
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 

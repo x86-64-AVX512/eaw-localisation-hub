@@ -1,0 +1,800 @@
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use eaw_agent::cli_api::{
+    CliApi, CliError, CliGrantRecord, CliHubAccess, cli_digest, cli_proof, parse_cli_token,
+};
+use eaw_agent::codex::assistant::CodexLocalisationAssistant;
+use eaw_agent::codex::executable::discover_codex_executable;
+use eaw_agent::codex::usage::review_rate_limits;
+use eaw_agent::diff_cache::DiffCache;
+use eaw_agent::git::context::current_git_commit;
+use eaw_agent::git::run_git_sync;
+use eaw_agent::repo_sync::{
+    RepositorySyncService, StandaloneSyncBridge, repository_snapshot, repository_sync_directory,
+};
+use eaw_agent::review_host::{
+    ReviewHostLauncher, bind_review_listener, load_review_endpoint, review_host_session_proof,
+    review_owner_proof,
+};
+use eaw_agent::review_server::{ReviewHubBackend, ReviewServerHandle, ReviewServerOptions};
+use eaw_agent::session::{
+    REVIEW_SESSION_CLOSED, is_session_rejected, read_ui_language, save_ui_language, server_http_url,
+};
+use eaw_core::ai_localisation::ProofreadingProvider as CoreProvider;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("eaw-agent-2b2-{label}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write_bom_file(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    let mut bytes = Vec::with_capacity(3 + content.len());
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(content.as_bytes());
+    fs::write(path, bytes).expect("write bom file");
+}
+
+fn git_ok(repo: &Path, args: &[&str]) -> String {
+    let out = run_git_sync(args, repo).expect("run git");
+    assert_eq!(
+        out.status, 0,
+        "git {:?} failed: stdout={} stderr={}",
+        args, out.stdout, out.stderr
+    );
+    out.stdout
+}
+
+struct MockHub {
+    repo: PathBuf,
+    denied: AtomicBool,
+    session_rev: AtomicU64,
+    roles: Vec<String>,
+}
+
+impl CliHubAccess for MockHub {
+    fn repository_path(&self) -> PathBuf {
+        self.repo.clone()
+    }
+    fn session_revision(&self) -> u64 {
+        self.session_rev.load(Ordering::Relaxed)
+    }
+    fn signed_in_account_id(&self) -> Option<String> {
+        Some("acc-1".into())
+    }
+    fn review_access_allowed(&self) -> bool {
+        !self.denied.load(Ordering::Relaxed)
+    }
+    fn has_hub_token(&self) -> bool {
+        true
+    }
+    fn require_review_access(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        let denied = self.denied.load(Ordering::Relaxed);
+        Box::pin(async move { if denied { Err("denied".into()) } else { Ok(()) } })
+    }
+    fn execute_cli_command<'a>(
+        &'a self,
+        grant: &'a CliGrantRecord,
+        input: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, CliError>> + Send + 'a>> {
+        Box::pin(async move {
+            let cmd = input["command"].as_str().unwrap_or("");
+            Ok(json!({ "echo": cmd, "grantId": grant.id }))
+        })
+    }
+}
+
+impl ReviewHubBackend for MockHub {
+    fn review_access_denied(&self) -> bool {
+        self.denied.load(Ordering::Relaxed)
+    }
+    fn actor_roles(&self) -> Option<Vec<String>> {
+        Some(self.roles.clone())
+    }
+    fn on_review_client_message(
+        &self,
+        session_id: Option<&str>,
+        message: Value,
+        reply_tx: &mpsc::UnboundedSender<Value>,
+    ) {
+        let _ = reply_tx.send(json!({
+            "type": "ack",
+            "session": session_id,
+            "receivedType": message["type"],
+        }));
+    }
+}
+
+#[test]
+fn session_urls_rejection_rules_ui_language_and_codex_helpers() {
+    assert_eq!(
+        server_http_url("wss://hub.example.org/ws", "/api/events?after=1")
+            .unwrap()
+            .as_str(),
+        "https://hub.example.org/api/events?after=1"
+    );
+    assert_eq!(
+        server_http_url("ws://127.0.0.1:3210", "/api/tickets")
+            .unwrap()
+            .as_str(),
+        "http://127.0.0.1:3210/api/tickets"
+    );
+    assert!(server_http_url("http://127.0.0.1:3210", "/api/events").is_err());
+    assert!(server_http_url("wss://hub.example.org", "//evil.example/x").is_err());
+    assert!(server_http_url("wss://hub.example.org", "/api/events#frag").is_err());
+
+    assert!(is_session_rejected(1008, "Session has expired"));
+    assert!(is_session_rejected(1008, "Password changed"));
+    assert!(!is_session_rejected(1000, "Session has expired"));
+    assert!(!is_session_rejected(1008, "Missing or invalid document id"));
+
+    let tmp = TempDir::new("ui-lang");
+    let initial = read_ui_language(tmp.path(), Some("ru-RU"));
+    assert_eq!(initial.preference, "auto");
+    assert_eq!(initial.language, "ru");
+    let saved = save_ui_language(tmp.path(), "en", Some("ru-RU")).unwrap();
+    assert_eq!(saved.preference, "en");
+    assert_eq!(saved.language, "en");
+    assert!(save_ui_language(tmp.path(), "fr", Some("ru-RU")).is_err());
+
+    // Codex executable discovery via npm .cmd shim -> vendor codex.exe.
+    let npm_dir = tmp.path().join("npm");
+    let vendor_exe = npm_dir
+        .join("node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/codex/codex.exe");
+    fs::create_dir_all(vendor_exe.parent().unwrap()).unwrap();
+    fs::write(npm_dir.join("codex.cmd"), "@echo off\n").unwrap();
+    fs::write(&vendor_exe, b"MZ").unwrap();
+    let found = discover_codex_executable(None, &npm_dir.to_string_lossy(), None, true, "x86_64")
+        .expect("discover vendor codex.exe");
+    assert_eq!(found, vendor_exe);
+
+    // Rate limit normalisation & deduplication.
+    let limits = review_rate_limits(&json!({
+        "rateLimits": {
+            "limitId": "codex-main",
+            "planType": "plus",
+            "primary": { "usedPercent": 25.0, "windowDurationMins": 300, "resetsAt": 1_700_000_000 }
+        },
+        "rateLimitsByLimitId": {
+            "codex": {
+                "limitId": "codex-main",
+                "planType": "plus",
+                "primary": { "usedPercent": 25.0, "windowDurationMins": 300, "resetsAt": 1_700_000_000 }
+            },
+            "dup": {
+                "limitId": "codex-main",
+                "primary": { "usedPercent": 25.0 }
+            },
+            "spark": {
+                "limitId": "spark-1",
+                "limitName": "Spark",
+                "secondary": { "usedPercent": 110.0, "windowDurationMins": 60 }
+            }
+        }
+    }));
+    assert_eq!(limits.plan.as_deref(), Some("plus"));
+    assert_eq!(limits.limits.len(), 2);
+    assert_eq!(limits.limits[0].name, "");
+    assert_eq!(limits.limits[0].remaining_percent, 75.0);
+    assert_eq!(limits.limits[0].resets_at, Some(1_700_000_000_000));
+    assert_eq!(limits.limits[1].name, "Spark");
+    assert_eq!(limits.limits[1].remaining_percent, 0.0);
+
+    // ReviewHostLauncher pending capacity & report.
+    let launcher = ReviewHostLauncher::default();
+    let (id, mut rx) = launcher.register_launch().unwrap();
+    assert!(launcher.report(&id, true));
+    assert!(rx.try_recv().unwrap().is_ok());
+    assert!(!launcher.report(&id, true));
+}
+
+#[tokio::test]
+async fn review_server_http_csp_cli_api_and_multiplex_websocket_work_end_to_end() {
+    let tmp = TempDir::new("server-e2e");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let host_dir = tmp.path().join("review-host");
+    let web_root = tmp.path().join("review-web");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&web_root).unwrap();
+    fs::write(
+        web_root.join("index.html"),
+        "<!doctype html><h1>Review</h1>",
+    )
+    .unwrap();
+
+    git_ok(&repo, &["init", "-b", "main"]);
+    git_ok(&repo, &["config", "user.name", "Test User"]);
+    git_ok(&repo, &["config", "user.email", "test@example.com"]);
+    let ru_file = repo.join("localisation/russian/events_l_russian.yml");
+    let en_file = repo.join("localisation/english/events_l_english.yml");
+    write_bom_file(&ru_file, "l_russian:\n greet:0 \"Привет\"\n");
+    write_bom_file(&en_file, "l_english:\n greet:0 \"Hello\"\n");
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-m", "Initial"]);
+    let commit1 = current_git_commit(&repo).unwrap();
+
+    write_bom_file(&ru_file, "l_russian:\n greet:0 \"Привет, мир\"\n");
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-m", "Update greeting"]);
+
+    let hub = Arc::new(MockHub {
+        repo: repo.clone(),
+        denied: AtomicBool::new(false),
+        session_rev: AtomicU64::new(1),
+        roles: vec!["translator".into()],
+    });
+    let cli = CliApi::new(hub.clone(), state.clone());
+    let diff_cache = Arc::new(DiffCache::new(state.join("diff-cache")));
+    let repo_sync = RepositorySyncService::new(
+        state.clone(),
+        repo.clone(),
+        "main".into(),
+        Arc::new(StandaloneSyncBridge),
+    );
+    let assistant = CodexLocalisationAssistant::new(Some(state.join("review-codex")), None, None);
+
+    let server = ReviewServerHandle::start(
+        ReviewServerOptions {
+            repo: repo.clone(),
+            state: state.clone(),
+            workspace: "main".into(),
+            user: "Tester".into(),
+            color: "#6aa9ff".into(),
+            web_root,
+            review_host_dir: Some(host_dir.clone()),
+            review_host_exe: None,
+        },
+        hub.clone(),
+        cli,
+        diff_cache,
+        Some(repo_sync),
+        assistant,
+    )
+    .await
+    .expect("start review server");
+
+    let origin = server.origin.clone();
+    let token = server.token.clone();
+    let port = server.port;
+
+    // 1. Discovery file & `<port>.session` proof published.
+    assert!(server.discovery_path.exists());
+    let session_file = host_dir.join(format!("{port}.session"));
+    let expected_proof = review_host_session_proof(&token, &origin);
+    assert_eq!(
+        fs::read_to_string(&session_file).unwrap(),
+        format!("{} {expected_proof}\n", std::process::id())
+    );
+
+    // 2. Trying to bind the same state dir detects live Agent via owner probe.
+    let mut second_ep = load_review_endpoint(&state).unwrap();
+    let bind_err = bind_review_listener(&mut second_ep).await.unwrap_err();
+    assert_eq!(bind_err.kind(), std::io::ErrorKind::AddrInUse);
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 3. Static HTML carries strict CSP (`frame-src 'self'`) & security headers.
+    let index_resp = client.get(format!("{origin}/")).send().await.unwrap();
+    assert_eq!(index_resp.status(), StatusCode::OK);
+    let csp = index_resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("frame-src 'self'"));
+    assert!(csp.contains(&format!("connect-src 'self' ws://127.0.0.1:{port}")));
+    assert_eq!(
+        index_resp.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+
+    // 4. Unauthenticated API -> 401; Owner probe -> 204 + valid HMAC.
+    assert_eq!(
+        client
+            .get(format!("{origin}/api/localisation-files"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let probe = client
+        .head(format!("{origin}/api/review-endpoint-owner?nonce={nonce}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        probe.headers().get("x-eaw-review-owner").unwrap(),
+        &review_owner_proof(&token, nonce)
+    );
+
+    // 5. Authenticated local APIs: files, key index (ETag + 304), bootstrap, history diff, audit, diff-cache.
+    let auth = format!("Bearer {token}");
+    let files_json: Value = client
+        .get(format!("{origin}/api/localisation-files"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(files_json["files"].as_array().unwrap().len(), 2);
+
+    let idx_resp = client
+        .get(format!("{origin}/api/localisation-key-index"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(idx_resp.status(), StatusCode::OK);
+    let etag = idx_resp
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let idx_304 = client
+        .get(format!("{origin}/api/localisation-key-index"))
+        .header("Authorization", &auth)
+        .header("If-None-Match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(idx_304.status(), StatusCode::NOT_MODIFIED);
+
+    let boot: Value = client
+        .get(format!(
+            "{origin}/api/bootstrap?path=localisation/russian/events_l_russian.yml"
+        ))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let decoded = String::from_utf8(
+        BASE64_STANDARD
+            .decode(boot["textBase64"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(decoded.contains("Привет, мир"));
+
+    let diff_json: Value = client
+        .get(format!(
+            "{origin}/api/git-history/diff?path=localisation/russian/events_l_russian.yml&from={commit1}&to=HEAD"
+        ))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(diff_json["baseBase64"].as_str().is_some());
+    assert!(diff_json["headBase64"].as_str().is_some());
+
+    let audit_json: Value = client
+        .get(format!(
+            "{origin}/api/localisation-audit?path=localisation/russian/events_l_russian.yml"
+        ))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audit_json["rows"].as_array().unwrap().len(), 1);
+
+    let cache_stats: Value = client
+        .get(format!("{origin}/api/diff-cache"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cache_stats["entries"], 2);
+
+    // 6. CLI v1 API: reject browser Origin, enable write mode, mint grant, verify owner proof & commands.
+    let browser_cli = client
+        .get(format!("{origin}/api/cli/v1/settings"))
+        .header("Authorization", &auth)
+        .header("Origin", &origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(browser_cli.status(), StatusCode::FORBIDDEN);
+
+    let set_write: Value = client
+        .put(format!("{origin}/api/cli/v1/settings"))
+        .header("Authorization", &auth)
+        .json(&json!({ "mode": "write" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(set_write["data"]["mode"], "write");
+
+    let grant_resp: Value = client
+        .post(format!("{origin}/api/cli/v1/grants"))
+        .header("Authorization", &auth)
+        .json(&json!({ "minutes": 15, "label": "e2e-cli" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cli_token = grant_resp["data"]["token"].as_str().unwrap();
+    let parsed_tok = parse_cli_token(cli_token).expect("valid eaw1 token");
+    assert_eq!(parsed_tok.port, port);
+
+    let cli_owner = client
+        .head(format!(
+            "{origin}/api/cli/v1/owner?id={}&nonce={nonce}",
+            parsed_tok.id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cli_owner.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        cli_owner.headers().get("x-eaw-cli-owner").unwrap(),
+        &cli_proof(&cli_digest(&parsed_tok.secret), &parsed_tok.id, nonce)
+    );
+
+    let cmd_ok: Value = client
+        .post(format!("{origin}/api/cli/v1/command"))
+        .header("Authorization", format!("Bearer {cli_token}"))
+        .json(&json!({ "command": "preview" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cmd_ok["ok"], true);
+    assert_eq!(cmd_ok["data"]["echo"], "preview");
+
+    // Downgrade to read-only -> write command rejected with 403 READ_ONLY.
+    client
+        .put(format!("{origin}/api/cli/v1/settings"))
+        .header("Authorization", &auth)
+        .json(&json!({ "mode": "read" }))
+        .send()
+        .await
+        .unwrap();
+    let cmd_ro = client
+        .post(format!("{origin}/api/cli/v1/command"))
+        .header("Authorization", format!("Bearer {cli_token}"))
+        .json(&json!({ "command": "preview" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cmd_ro.status(), StatusCode::FORBIDDEN);
+    let ro_json: Value = cmd_ro.json().await.unwrap();
+    assert_eq!(ro_json["error"]["code"], "READ_ONLY");
+
+    // 7. Key replacements preview + apply via HTTP.
+    let preview_resp: Value = client
+        .post(format!("{origin}/api/key-replacements/preview"))
+        .header("Authorization", &auth)
+        .json(&json!({ "input": "greet:0 \"Новое приветствие\"" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview_resp["changes"].as_array().unwrap().len(), 1);
+    let apply_resp: Value = client
+        .post(format!("{origin}/api/key-replacements/apply"))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "input": "greet:0 \"Новое приветствие\"",
+            "files": preview_resp["files"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(apply_resp["changedKeys"], 1);
+
+    // 8. Multiplexed WebSocket `/review-socket?token=...&multiplex=1`.
+    let ws_url = format!("ws://127.0.0.1:{port}/review-socket?token={token}&multiplex=1");
+    let mut ws_req = ws_url.into_client_request().unwrap();
+    ws_req
+        .headers_mut()
+        .insert("Origin", origin.parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("connect review-socket");
+
+    ws.send(WsMsg::Text(
+        json!({ "type": "reviewSession", "sessionId": "tab-1", "operation": "open" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let opened: Value =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(opened["type"], "reviewSessionOpened");
+    assert_eq!(opened["sessionId"], "tab-1");
+
+    ws.send(WsMsg::Text(
+        json!({ "type": "reviewSession", "sessionId": "tab-1", "operation": "select" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(WsMsg::Text(
+        json!({ "type": "reviewSession", "sessionId": "tab-1", "operation": "sleep" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let denied_sleep: Value =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(denied_sleep["type"], "reviewSessionSleepDenied");
+
+    // notify_access_lost closes WS with REVIEW_SESSION_CLOSED (4003).
+    server.notify_access_lost();
+    let close_msg = ws.next().await.unwrap().unwrap();
+    match close_msg {
+        WsMsg::Close(Some(frame)) => assert_eq!(u16::from(frame.code), REVIEW_SESSION_CLOSED),
+        other => panic!("expected close 4003, got {other:?}"),
+    }
+
+    let disc = server.discovery_path.clone();
+    server.close().await;
+    assert!(!disc.exists());
+    assert!(!session_file.exists());
+}
+
+#[tokio::test]
+async fn external_proofreading_provider_and_automatic_lru_cache_work_with_mock_api() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let app = Router::new()
+        .route(
+            "/models",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({ "data": [{ "id": "deepseek-flash" }] })),
+                )
+            }),
+        )
+        .route(
+            "/chat/completions",
+            post(|State(counter): State<Arc<AtomicU64>>| async move {
+                counter.fetch_add(1, Ordering::Relaxed);
+                let content = json!({
+                    "suggestions": [{
+                        "key": "k1",
+                        "text": "Исправленный текст.",
+                        "reason": "Исправлена опечатка"
+                    }]
+                })
+                .to_string();
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": { "content": content }
+                        }],
+                        "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+                    })),
+                )
+            }),
+        )
+        .with_state(Arc::clone(&calls));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let assistant = CodexLocalisationAssistant::new(None, Some(format!("http://{addr}/")), None);
+    assert!(
+        !assistant
+            .external_status(CoreProvider::Deepseek)
+            .unwrap()
+            .signed_in
+    );
+    let st = assistant
+        .set_provider_key(CoreProvider::Deepseek, Some("sk-test-12345"))
+        .await
+        .expect("set provider key");
+    assert!(st.signed_in);
+
+    let req = json!({
+        "mode": "review",
+        "language": "russian",
+        "automatic": true,
+        "entries": [{ "key": "k1", "text": "Исправленый текст." }]
+    });
+    let first = assistant
+        .run(&req, CoreProvider::Deepseek)
+        .await
+        .expect("first automatic run");
+    assert_eq!(first["suggestions"][0]["text"], "Исправленный текст.");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Second automatic call with the same sentence hits LRU cache (0 extra network calls).
+    let second = assistant
+        .run(&req, CoreProvider::Deepseek)
+        .await
+        .expect("cached automatic run");
+    assert_eq!(second["suggestions"][0]["text"], "Исправленный текст.");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Different sentence inside AI_AUTO_INTERVAL_MS returns retryAfterMs.
+    let req2 = json!({
+        "mode": "review",
+        "language": "russian",
+        "automatic": true,
+        "entries": [{ "key": "k2", "text": "Другой текст для проверки." }]
+    });
+    let throttled = assistant
+        .run(&req2, CoreProvider::Deepseek)
+        .await
+        .expect("throttled run");
+    assert!(throttled["retryAfterMs"].as_u64().unwrap() > 0);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn repository_sync_fast_forwards_clean_branch_and_blocks_dirty_worktree() {
+    let tmp = TempDir::new("repo-sync");
+    let bare = tmp.path().join("upstream.git");
+    let work_a = tmp.path().join("work-a");
+    let work_b = tmp.path().join("work-b");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&bare).unwrap();
+
+    git_ok(&bare, &["init", "--bare", "-b", "main"]);
+    git_ok(
+        tmp.path(),
+        &["clone", bare.to_str().unwrap(), work_a.to_str().unwrap()],
+    );
+    git_ok(&work_a, &["config", "user.name", "Test"]);
+    git_ok(&work_a, &["config", "user.email", "test@example.com"]);
+    write_bom_file(
+        &work_a.join("localisation/russian/sync_l_russian.yml"),
+        "l_russian:\n s1:0 \"Один\"\n",
+    );
+    git_ok(&work_a, &["add", "."]);
+    git_ok(&work_a, &["commit", "-m", "Initial"]);
+    git_ok(&work_a, &["push", "-u", "origin", "main"]);
+
+    git_ok(
+        tmp.path(),
+        &["clone", bare.to_str().unwrap(), work_b.to_str().unwrap()],
+    );
+    git_ok(&work_b, &["config", "user.name", "Test"]);
+    git_ok(&work_b, &["config", "user.email", "test@example.com"]);
+
+    // Push a second commit from work_a to upstream.
+    write_bom_file(
+        &work_a.join("localisation/russian/sync_l_russian.yml"),
+        "l_russian:\n s1:0 \"Два\"\n",
+    );
+    git_ok(&work_a, &["add", "."]);
+    git_ok(&work_a, &["commit", "-m", "Upstream update"]);
+    git_ok(&work_a, &["push"]);
+    let upstream_head = current_git_commit(&work_a).unwrap();
+
+    // Enable autoPull for work_b.
+    let sync_dir = repository_sync_directory(&state, &work_b);
+    fs::create_dir_all(&sync_dir).unwrap();
+    fs::write(
+        sync_dir.join("settings.json"),
+        json!({ "autoFetch": true, "autoPull": true, "intervalMinutes": 1 }).to_string(),
+    )
+    .unwrap();
+
+    let svc = RepositorySyncService::new(
+        state.clone(),
+        work_b.clone(),
+        "main".into(),
+        Arc::new(StandaloneSyncBridge),
+    );
+    svc.tick().await.expect("fast-forward tick");
+    let snap = repository_snapshot(&work_b).unwrap();
+    assert_eq!(snap.head, upstream_head);
+    assert_eq!(svc.review_status().status.stage, "updated");
+
+    // Push a third commit, dirty work_b, and verify tick blocks with `dirty`.
+    write_bom_file(
+        &work_a.join("localisation/russian/sync_l_russian.yml"),
+        "l_russian:\n s1:0 \"Три\"\n",
+    );
+    git_ok(&work_a, &["add", "."]);
+    git_ok(&work_a, &["commit", "-m", "Third commit"]);
+    git_ok(&work_a, &["push"]);
+
+    write_bom_file(
+        &work_b.join("localisation/russian/sync_l_russian.yml"),
+        "l_russian:\n s1:0 \"Локальная правка\"\n",
+    );
+    // Force immediate re-check via manual request.
+    let expected = repository_snapshot(&work_b).unwrap();
+    let _req_id = svc.request_update(&expected).expect("request update");
+    // Wait briefly for background tick to settle.
+    for _ in 0..40 {
+        if !svc.review_status().busy && svc.review_status().status.stage == "blocked" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let blocked = svc.review_status();
+    assert_eq!(blocked.status.stage, "blocked");
+    assert_eq!(blocked.status.reason.as_deref(), Some("dirty"));
+}
