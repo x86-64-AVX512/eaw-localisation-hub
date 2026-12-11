@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::format_utc_iso;
+use crate::git::context::current_git_commit;
 use crate::git::{GitOutput, run_git_async_non_interactive, run_git_sync_non_interactive};
 use crate::tracked_fs::clear_tracked_line_ending_preferences;
 
@@ -516,8 +517,16 @@ impl RepositorySyncService {
 
     /// Acquires the repository operation lock so batch disk writers (such as
     /// `/api/key-replacements/apply`) cannot race with a Git fast-forward merge.
-    pub async fn acquire_write_guard(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        Arc::clone(&self.op_lock).lock_owned().await
+    /// Refuses new writes once shutdown begins.
+    pub async fn acquire_write_guard(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        if self.is_stopped() || self.bridge.is_closing() {
+            return None;
+        }
+        let guard = Arc::clone(&self.op_lock).lock_owned().await;
+        if self.is_stopped() || self.bridge.is_closing() {
+            return None;
+        }
+        Some(guard)
     }
 
     pub fn review_status(&self) -> ReviewSyncStatusResponse {
@@ -1212,7 +1221,17 @@ impl RepositorySyncService {
                 &repo_merge,
                 MAX_SYNC_GIT_STDOUT,
             );
-            let after = repository_snapshot(&repo_merge)?;
+            let merge_ok = merge_res.is_ok_and(|o| o.status == 0);
+            let after = match repository_snapshot(&repo_merge) {
+                Ok(snapshot) => snapshot,
+                Err(err) if merge_ok => {
+                    let head = current_git_commit(&repo_merge).unwrap_or(target_merge);
+                    clear_tracked_line_ending_preferences();
+                    svc_merge.bridge.on_fast_forward_completed(&head);
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
             // Notify AgentHub of the new HEAD BEFORE releasing `_merge_permit`
             // so no document open/edit can observe the old HEAD after merge.
             if after.head != expected_checkout.head {
@@ -1220,10 +1239,7 @@ impl RepositorySyncService {
                 svc_merge.bridge.on_fast_forward_completed(&after.head);
             }
             drop(_merge_permit);
-            Ok(MergeStep::Done(
-                merge_res.is_ok_and(|o| o.status == 0),
-                after,
-            ))
+            Ok(MergeStep::Done(merge_ok, after))
         })
         .await
         .map_err(|_| "Git merge task failed".to_owned())??;

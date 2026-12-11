@@ -42,7 +42,7 @@ use eaw_core::localisation::language::{ReplacementLanguage, ReplacementMode};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -1278,6 +1278,7 @@ async fn regression_sol_review_stage_2b2_fixes() {
 struct RetainingSlowSleepHub {
     repo: PathBuf,
     retained_senders: std::sync::Mutex<Vec<mpsc::Sender<Value>>>,
+    sleep_started: std::sync::Mutex<Option<oneshot::Sender<()>>>,
 }
 
 impl CliHubAccess for RetainingSlowSleepHub {
@@ -1329,7 +1330,12 @@ impl ReviewHubBackend for RetainingSlowSleepHub {
         &self,
         _session_id: &str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        Box::pin(async {
+        let sleep_started = self.sleep_started.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(started) = sleep_started {
+                let _ = started.send(());
+                return std::future::pending().await;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             true
         })
@@ -1349,6 +1355,7 @@ async fn regression_sol_rereview_ws_close_and_sleep_cancel() {
     let hub = Arc::new(RetainingSlowSleepHub {
         repo: repo.clone(),
         retained_senders: std::sync::Mutex::new(Vec::new()),
+        sleep_started: std::sync::Mutex::new(None),
     });
     let cli = CliApi::new(hub.clone(), state.clone());
     let diff_cache = Arc::new(DiffCache::new(state.join("diff-cache")));
@@ -1696,7 +1703,7 @@ async fn regression_sol_round4_guards_permits_and_late_cursor_sleep() {
         RepositorySyncService::new(state.clone(), work_b.clone(), "main".into(), bridge.clone());
 
     // While write guard is held, tick() skips cleanly without modifying HEAD.
-    let write_guard = svc.acquire_write_guard().await;
+    let write_guard = svc.acquire_write_guard().await.unwrap();
     svc.tick().await.unwrap();
     assert_eq!(current_git_commit(&work_b).unwrap(), base_head);
     drop(write_guard);
@@ -1716,7 +1723,20 @@ async fn regression_sol_round4_guards_permits_and_late_cursor_sleep() {
     assert_eq!(current_git_commit(&work_b).unwrap(), upstream_head);
     assert!(bridge.saw_permit_held_in_callback.load(Ordering::Acquire));
     assert!(!bridge.permit_held.load(Ordering::Acquire));
+
+    let write_guard = svc.acquire_write_guard().await.unwrap();
+    let mut queued_writer = std::pin::pin!(svc.acquire_write_guard());
+    assert!(futures_util::poll!(&mut queued_writer).is_pending());
+    svc.stop();
+    let refused =
+        tokio::time::timeout(std::time::Duration::from_secs(2), svc.acquire_write_guard())
+            .await
+            .expect("a stopped service refuses new writers without waiting for the lock");
+    assert!(refused.is_none());
+    drop(write_guard);
+    assert!(queued_writer.await.is_none());
     svc.close().await;
+    assert!(svc.acquire_write_guard().await.is_none());
 
     // 3. Late `cursor` message on an inactive tab cancels pending `sleep` and sends
     //    `reviewSessionSleepDenied` without forwarding `cursor` to the backend.
@@ -1726,9 +1746,11 @@ async fn regression_sol_round4_guards_permits_and_late_cursor_sleep() {
     fs::create_dir_all(&ws_repo).unwrap();
     fs::create_dir_all(&web_root).unwrap();
     fs::write(web_root.join("index.html"), "<!doctype html>").unwrap();
+    let (sleep_started_tx, sleep_started_rx) = oneshot::channel();
     let hub = Arc::new(RetainingSlowSleepHub {
         repo: ws_repo.clone(),
         retained_senders: std::sync::Mutex::new(Vec::new()),
+        sleep_started: std::sync::Mutex::new(Some(sleep_started_tx)),
     });
     let server = ReviewServerHandle::start(
         ReviewServerOptions {
@@ -1786,7 +1808,10 @@ async fn regression_sol_round4_guards_permits_and_late_cursor_sleep() {
         ))
         .await
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), sleep_started_rx)
+        .await
+        .expect("sleep preparation started")
+        .expect("sleep preparation signalled readiness");
     // Send a late `cursor` on inactive `tab-1`: must cancel sleep and emit sleepDenied,
     // while NOT forwarding `cursor` to the backend.
     mux_ws

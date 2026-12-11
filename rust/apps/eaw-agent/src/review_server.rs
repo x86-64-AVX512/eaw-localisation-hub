@@ -1058,7 +1058,7 @@ async fn handle_ai_route(
 }
 
 async fn handle_authenticated_api(
-    state: &ReviewServerState,
+    state: &Arc<ReviewServerState>,
     method: Method,
     pathname: &str,
     url: &Url,
@@ -1426,6 +1426,9 @@ async fn handle_authenticated_api(
             Ok(v) => v,
             Err(e) => return json_response(StatusCode::CONFLICT, port, &json!({ "error": e })),
         };
+        if state.closing.load(Ordering::Acquire) {
+            return status_only(StatusCode::SERVICE_UNAVAILABLE);
+        }
         let lang = match parse_replacement_lang(parsed.get("language")) {
             Ok(v) => v,
             Err(e) => return json_response(StatusCode::BAD_REQUEST, port, &json!({ "error": e })),
@@ -1438,9 +1441,17 @@ async fn handle_authenticated_api(
         // Git fast-forward can advance HEAD between `assert_canonical_git_head`
         // and the final file rename / rollback.
         let sync_write_guard = match &state.repo_sync {
-            Some(sync) => Some(sync.acquire_write_guard().await),
+            Some(sync) => {
+                let Some(guard) = sync.acquire_write_guard().await else {
+                    return status_only(StatusCode::SERVICE_UNAVAILABLE);
+                };
+                Some(guard)
+            }
             None => None,
         };
+        if state.closing.load(Ordering::Acquire) {
+            return status_only(StatusCode::SERVICE_UNAVAILABLE);
+        }
         if state.backend.review_access_denied() {
             return json_response(
                 StatusCode::UNAUTHORIZED,
@@ -1477,7 +1488,7 @@ async fn handle_authenticated_api(
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
         let repo_clone = repo.clone();
-        let backend_clone = Arc::clone(&state.backend);
+        let commit_state = Arc::clone(state);
         let res = tokio::task::spawn_blocking(move || {
             let _sync_write_guard = sync_write_guard;
             let repo_for_check = repo_clone.clone();
@@ -1498,14 +1509,18 @@ async fn handle_authenticated_api(
                     Ok(())
                 },
                 move |actual_rel| {
-                    if backend_clone.review_access_denied()
-                        || backend_clone.session_revision() != verified_session_rev
+                    if commit_state.closing.load(Ordering::Acquire) {
+                        return Err("Desktop Agent останавливается.".into());
+                    }
+                    let backend = &commit_state.backend;
+                    if backend.review_access_denied()
+                        || backend.session_revision() != verified_session_rev
                     {
                         return Err(
                             "Сессия Hub была завершена или изменена перед записью файла.".into(),
                         );
                     }
-                    let live_roles = backend_clone
+                    let live_roles = backend
                         .actor_roles()
                         .ok_or_else(|| "Требуется подтверждённая сессия Hub.".to_owned())?;
                     require_document_edit(Some(&live_roles), actual_rel)?;

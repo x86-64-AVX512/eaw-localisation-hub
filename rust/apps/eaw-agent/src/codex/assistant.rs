@@ -96,7 +96,7 @@ impl Drop for BusyGuard {
 struct AssistantState {
     worker: Option<Arc<CodexRpc>>,
     /// Every spawned worker stays tracked here until its process exit + temp
-    /// directory cleanup has been confirmed via `wait_closed()`.
+    /// directory cleanup has been confirmed.
     live_workers: Vec<Arc<CodexRpc>>,
     thread_config: Value,
     conversation: Option<Conversation>,
@@ -313,13 +313,14 @@ impl CodexLocalisationAssistant {
             let worker = CodexRpc::spawn(&exe, cwd, self.profile_dir.as_deref(), &cfg)?;
             // Once spawned, CodexRpc's child lifecycle task owns temp cwd cleanup.
             cwd_guard.0 = None;
+            g.live_workers.retain(|worker| !worker.is_cleaned_up_ok());
             g.live_workers.push(Arc::clone(&worker));
             worker
         };
 
         // Guard is created immediately (before the next `.await`) so cancelling
         // startup closes the worker; it remains tracked in `live_workers` until
-        // `close()` confirms process exit and temp directory removal.
+        // process exit and temp directory removal are confirmed.
         struct WorkerInitGuard(Option<Arc<CodexRpc>>);
         impl Drop for WorkerInitGuard {
             fn drop(&mut self) {

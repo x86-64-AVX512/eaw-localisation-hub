@@ -565,6 +565,10 @@ impl CodexRpc {
         );
     }
 
+    pub fn is_cleaned_up_ok(&self) -> bool {
+        matches!(*self.done_rx.borrow(), Some(Ok(())))
+    }
+
     /// Waits for the child process to exit and its temporary working directory to be cleaned up.
     pub async fn wait_closed(&self) -> Result<(), String> {
         let mut rx = self.done_rx.clone();
