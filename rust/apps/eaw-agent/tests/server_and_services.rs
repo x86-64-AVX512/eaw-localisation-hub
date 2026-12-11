@@ -25,7 +25,8 @@ use eaw_agent::localisation::replace_workflow::{
     ExpectedFileHash, apply_key_replacements_checked, preview_key_replacements,
 };
 use eaw_agent::repo_sync::{
-    RepositorySyncService, StandaloneSyncBridge, repository_snapshot, repository_sync_directory,
+    RepositorySyncService, StandaloneSyncBridge, SyncHubBridge, repository_snapshot,
+    repository_sync_directory,
 };
 use eaw_agent::review_host::{
     ReviewHostLauncher, bind_review_listener, load_review_endpoint, review_host_session_proof,
@@ -1547,4 +1548,279 @@ async fn regression_sol_rereview_ws_close_and_sleep_cancel() {
         fs::read_to_string(&f2).unwrap(),
         "\u{feff}l_russian:\n k2:0 \"Два\"\n"
     );
+}
+
+struct PermitTrackingBridge {
+    allow_merge: AtomicBool,
+    permit_held: Arc<AtomicBool>,
+    saw_permit_held_in_callback: AtomicBool,
+}
+
+impl SyncHubBridge for PermitTrackingBridge {
+    fn try_begin_merge(&self, _expected_epoch: u64) -> Option<Box<dyn std::any::Any + Send>> {
+        if !self.allow_merge.load(Ordering::Acquire) {
+            return None;
+        }
+        struct HeldPermit(Arc<AtomicBool>);
+        impl Drop for HeldPermit {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.permit_held.store(true, Ordering::Release);
+        Some(Box::new(HeldPermit(Arc::clone(&self.permit_held))))
+    }
+
+    fn on_fast_forward_completed(&self, _new_head: &str) {
+        if self.permit_held.load(Ordering::Acquire) {
+            self.saw_permit_held_in_callback
+                .store(true, Ordering::Release);
+        }
+    }
+}
+
+#[tokio::test]
+async fn regression_sol_round4_guards_permits_and_late_cursor_sleep() {
+    let tmp = TempDir::new("sol-round4");
+
+    // 1. Concurrent external edit to file 2 during `verify_checkout` (before_recheck)
+    //    is caught by handle identity re-verification and rolls back file 1.
+    let batch_repo = tmp.path().join("batch-edit-race");
+    let f1 = batch_repo.join("localisation/russian/a_l_russian.yml");
+    let f2 = batch_repo.join("localisation/russian/b_l_russian.yml");
+    write_bom_file(&f1, "l_russian:\n k1:0 \"Один\"\n");
+    write_bom_file(&f2, "l_russian:\n k2:0 \"Два\"\n");
+    let batch_input = "k1:0 \"Один нов\"\nk2:0 \"Два нов\"";
+    let preview = preview_key_replacements(
+        &batch_repo,
+        batch_input,
+        ReplacementLanguage::Russian,
+        ReplacementMode::Classic,
+    )
+    .unwrap();
+    let expected: Vec<ExpectedFileHash> = preview
+        .files
+        .iter()
+        .map(|f| ExpectedFileHash {
+            path: f.path.clone(),
+            hash: f.hash.clone(),
+        })
+        .collect();
+    let verify_calls = AtomicU64::new(0);
+    let f2_for_cb = f2.clone();
+    let err = apply_key_replacements_checked(
+        &batch_repo,
+        &["translator".into()],
+        batch_input,
+        &expected,
+        ReplacementLanguage::Russian,
+        ReplacementMode::Classic,
+        move |rel| {
+            // Calls: pre-loop (2), file 1 before_recheck (3), file 2 before_recheck (4).
+            let n = verify_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 4 && rel.ends_with("b_l_russian.yml") {
+                // Simulate editor saving file 2 while Git HEAD verification runs.
+                write_bom_file(&f2_for_cb, "l_russian:\n k2:0 \"Внешняя правка\"\n");
+            }
+            Ok(())
+        },
+        |_rel| Ok(()),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("changed during atomic write"),
+        "expected identity mismatch error, got: {err}"
+    );
+    // File 1 must be rolled back to its original content; file 2 keeps external edit.
+    assert_eq!(
+        fs::read_to_string(&f1).unwrap(),
+        "\u{feff}l_russian:\n k1:0 \"Один\"\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&f2).unwrap(),
+        "\u{feff}l_russian:\n k2:0 \"Внешняя правка\"\n"
+    );
+
+    // 2. SyncHubBridge::try_begin_merge blocks merge when denied, holds permit across
+    //    `on_fast_forward_completed` when granted, and `acquire_write_guard` blocks `tick()`.
+    let bare = tmp.path().join("bare.git");
+    let work_a = tmp.path().join("work-a");
+    let work_b = tmp.path().join("work-b");
+    let state = tmp.path().join("sync-state");
+    fs::create_dir_all(&bare).unwrap();
+    git_ok(&bare, &["init", "--bare", "-b", "main"]);
+    git_ok(
+        tmp.path(),
+        &["clone", bare.to_str().unwrap(), work_a.to_str().unwrap()],
+    );
+    git_ok(&work_a, &["config", "user.name", "Tester"]);
+    git_ok(&work_a, &["config", "user.email", "tester@example.com"]);
+    write_bom_file(
+        &work_a.join("localisation/russian/s_l_russian.yml"),
+        "l_russian:\n k:0 \"Раз\"\n",
+    );
+    git_ok(&work_a, &["add", "."]);
+    git_ok(&work_a, &["commit", "-m", "Init"]);
+    git_ok(&work_a, &["push", "-u", "origin", "main"]);
+    git_ok(
+        tmp.path(),
+        &["clone", bare.to_str().unwrap(), work_b.to_str().unwrap()],
+    );
+    git_ok(&work_b, &["config", "user.name", "Tester"]);
+    git_ok(&work_b, &["config", "user.email", "tester@example.com"]);
+    let base_head = current_git_commit(&work_b).unwrap();
+
+    write_bom_file(
+        &work_a.join("localisation/russian/s_l_russian.yml"),
+        "l_russian:\n k:0 \"Два\"\n",
+    );
+    git_ok(&work_a, &["add", "."]);
+    git_ok(&work_a, &["commit", "-m", "Upstream"]);
+    git_ok(&work_a, &["push"]);
+    let upstream_head = current_git_commit(&work_a).unwrap();
+
+    let sync_dir = repository_sync_directory(&state, &work_b);
+    fs::create_dir_all(&sync_dir).unwrap();
+    fs::write(
+        sync_dir.join("settings.json"),
+        json!({ "autoFetch": true, "autoPull": true, "intervalMinutes": 1 }).to_string(),
+    )
+    .unwrap();
+
+    let bridge = Arc::new(PermitTrackingBridge {
+        allow_merge: AtomicBool::new(false),
+        permit_held: Arc::new(AtomicBool::new(false)),
+        saw_permit_held_in_callback: AtomicBool::new(false),
+    });
+    let svc =
+        RepositorySyncService::new(state.clone(), work_b.clone(), "main".into(), bridge.clone());
+
+    // While write guard is held, tick() skips cleanly without modifying HEAD.
+    let write_guard = svc.acquire_write_guard().await;
+    svc.tick().await.unwrap();
+    assert_eq!(current_git_commit(&work_b).unwrap(), base_head);
+    drop(write_guard);
+
+    // When `try_begin_merge` denies, merge does NOT run and stage becomes `blocked` (`syncing`).
+    svc.tick().await.unwrap();
+    assert_eq!(current_git_commit(&work_b).unwrap(), base_head);
+    assert_eq!(svc.review_status().status.stage, "blocked");
+    assert_eq!(
+        svc.review_status().status.reason.as_deref(),
+        Some("syncing")
+    );
+
+    // When `try_begin_merge` grants permit, merge succeeds and permit stays held during callback.
+    bridge.allow_merge.store(true, Ordering::Release);
+    svc.tick().await.unwrap();
+    assert_eq!(current_git_commit(&work_b).unwrap(), upstream_head);
+    assert!(bridge.saw_permit_held_in_callback.load(Ordering::Acquire));
+    assert!(!bridge.permit_held.load(Ordering::Acquire));
+    svc.close().await;
+
+    // 3. Late `cursor` message on an inactive tab cancels pending `sleep` and sends
+    //    `reviewSessionSleepDenied` without forwarding `cursor` to the backend.
+    let ws_repo = tmp.path().join("ws-repo");
+    let ws_state = tmp.path().join("ws-state");
+    let web_root = tmp.path().join("ws-web");
+    fs::create_dir_all(&ws_repo).unwrap();
+    fs::create_dir_all(&web_root).unwrap();
+    fs::write(web_root.join("index.html"), "<!doctype html>").unwrap();
+    let hub = Arc::new(RetainingSlowSleepHub {
+        repo: ws_repo.clone(),
+        retained_senders: std::sync::Mutex::new(Vec::new()),
+    });
+    let server = ReviewServerHandle::start(
+        ReviewServerOptions {
+            repo: ws_repo.clone(),
+            state: ws_state.clone(),
+            workspace: "main".into(),
+            user: "Tester".into(),
+            color: "#6aa9ff".into(),
+            web_root,
+            review_host_dir: None,
+            review_host_exe: None,
+        },
+        hub.clone(),
+        CliApi::new(hub.clone(), ws_state.clone()),
+        Arc::new(DiffCache::new(ws_state.join("diff-cache"))),
+        None,
+        CodexLocalisationAssistant::new(None, None, None),
+    )
+    .await
+    .unwrap();
+
+    let mux_url = format!(
+        "ws://127.0.0.1:{}/review-socket?token={}&multiplex=1",
+        server.port, server.token
+    );
+    let mut mux_req = mux_url.into_client_request().unwrap();
+    mux_req
+        .headers_mut()
+        .insert("Origin", server.origin.parse().unwrap());
+    let (mut mux_ws, _) = tokio_tungstenite::connect_async(mux_req).await.unwrap();
+    for sid in ["tab-1", "tab-2"] {
+        mux_ws
+            .send(WsMsg::Text(
+                json!({ "type": "reviewSession", "sessionId": sid, "operation": "open" })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = mux_ws.next().await.unwrap().unwrap();
+    }
+    mux_ws
+        .send(WsMsg::Text(
+            json!({ "type": "reviewSession", "sessionId": "tab-2", "operation": "select" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    mux_ws
+        .send(WsMsg::Text(
+            json!({ "type": "reviewSession", "sessionId": "tab-1", "operation": "sleep" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    // Send a late `cursor` on inactive `tab-1`: must cancel sleep and emit sleepDenied,
+    // while NOT forwarding `cursor` to the backend.
+    mux_ws
+        .send(WsMsg::Text(
+            json!({
+                "type": "reviewSession",
+                "sessionId": "tab-1",
+                "operation": "message",
+                "message": {
+                    "type": "cursor",
+                    "path": "localisation/russian/a_l_russian.yml",
+                    "positionByte": 0,
+                    "anchorByte": 0
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let denied_text = tokio::time::timeout(std::time::Duration::from_secs(2), mux_ws.next())
+        .await
+        .expect("received sleep denied on late cursor")
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    let denied: Value = serde_json::from_str(&denied_text).unwrap();
+    assert_eq!(denied["type"], "reviewSessionSleepDenied");
+    assert_eq!(denied["sessionId"], "tab-1");
+    assert!(
+        hub.retained_senders.lock().unwrap().is_empty(),
+        "inactive cursor must not be forwarded to backend"
+    );
+    let _ = mux_ws.close(None).await;
+    server.close().await;
 }

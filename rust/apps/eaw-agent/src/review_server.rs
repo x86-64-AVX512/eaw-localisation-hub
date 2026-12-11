@@ -430,7 +430,7 @@ impl ReviewServerHandle {
                     handle.abort();
                 }
             }
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let force_drained = tokio::time::timeout(Duration::from_secs(2), async {
                 while self.state.active_ws.load(Ordering::Acquire) > 0 {
                     let notified = self.state.ws_drained.notified();
                     if self.state.active_ws.load(Ordering::Acquire) == 0 {
@@ -440,6 +440,12 @@ impl ReviewServerHandle {
                 }
             })
             .await;
+            if force_drained.is_err() {
+                eprintln!(
+                    "Warning: {} Review WebSocket task(s) did not drain before shutdown.",
+                    self.state.active_ws.load(Ordering::Acquire)
+                );
+            }
         }
         if let Some(sync) = &self.state.repo_sync {
             sync.close().await;
@@ -1428,6 +1434,13 @@ async fn handle_authenticated_api(
             Ok(v) => v,
             Err(e) => return json_response(StatusCode::BAD_REQUEST, port, &json!({ "error": e })),
         };
+        // Serialize batch disk replacements with `RepositorySyncService` so no
+        // Git fast-forward can advance HEAD between `assert_canonical_git_head`
+        // and the final file rename / rollback.
+        let sync_write_guard = match &state.repo_sync {
+            Some(sync) => Some(sync.acquire_write_guard().await),
+            None => None,
+        };
         if state.backend.review_access_denied() {
             return json_response(
                 StatusCode::UNAUTHORIZED,
@@ -1466,6 +1479,7 @@ async fn handle_authenticated_api(
         let repo_clone = repo.clone();
         let backend_clone = Arc::clone(&state.backend);
         let res = tokio::task::spawn_blocking(move || {
+            let _sync_write_guard = sync_write_guard;
             let repo_for_check = repo_clone.clone();
             apply_key_replacements_checked(
                 &repo_clone,
@@ -2547,13 +2561,18 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
     mux_sessions.clear();
     let _ = stop_tx.send(close_code);
     drop(out_tx);
-    if let Some(mut writer) = writer_guard.0.take()
-        && tokio::time::timeout(WS_CLOSE_DRAIN_TIMEOUT * 2, &mut writer)
+    // Keep `writer` inside `writer_guard` while awaiting so cancelling
+    // `handle_review_ws` mid-wait still aborts `writer` via `WriterGuard::drop`.
+    if let Some(writer) = writer_guard.0.as_mut() {
+        if tokio::time::timeout(WS_CLOSE_DRAIN_TIMEOUT * 2, writer)
             .await
-            .is_err()
-    {
-        writer.abort();
-        let _ = writer.await;
+            .is_ok()
+        {
+            writer_guard.0 = None;
+        } else if let Some(w) = writer_guard.0.take() {
+            w.abort();
+            let _ = w.await;
+        }
     }
 }
 
@@ -2725,20 +2744,19 @@ async fn handle_multiplex_frame(
             };
             let msg = frame.get("message").cloned().unwrap_or(Value::Null);
             let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or("");
-            if id != active.as_str() && matches!(msg_type, "activate" | "cursor") {
-                return MuxStep::Continue;
-            }
             if validate_client_message(&msg).is_err() {
                 return MuxStep::Invalid;
             }
-            // Any client message on this channel invalidates an in-flight sleep attempt
-            // (matches JS `review-multiplexer.mjs` epoch bump on every message).
+            // Invalidate any in-flight sleep attempt BEFORE filtering inactive
+            // `activate`/`cursor` messages (matches JS `review-multiplexer.mjs`).
             let cancelled_sleep = ch.cancel_sleep();
             ch.epoch = ch.epoch.wrapping_add(1);
             let ch_tx = ch.tx.clone();
-            state
-                .backend
-                .on_review_client_message(Some(id), msg, &ch_tx);
+            if id == active.as_str() || !matches!(msg_type, "activate" | "cursor") {
+                state
+                    .backend
+                    .on_review_client_message(Some(id), msg, &ch_tx);
+            }
             if cancelled_sleep {
                 return match send_control_frame(
                     out_tx,

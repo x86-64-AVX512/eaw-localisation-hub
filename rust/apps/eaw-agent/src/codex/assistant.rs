@@ -95,8 +95,9 @@ impl Drop for BusyGuard {
 
 struct AssistantState {
     worker: Option<Arc<CodexRpc>>,
-    starting_worker: Option<Arc<CodexRpc>>,
-    closing_workers: Vec<Arc<CodexRpc>>,
+    /// Every spawned worker stays tracked here until its process exit + temp
+    /// directory cleanup has been confirmed via `wait_closed()`.
+    live_workers: Vec<Arc<CodexRpc>>,
     thread_config: Value,
     conversation: Option<Conversation>,
     last_rate_limits: Option<ReviewRateLimits>,
@@ -214,8 +215,7 @@ impl CodexLocalisationAssistant {
             spawn_lock: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(AssistantState {
                 worker: None,
-                starting_worker: None,
-                closing_workers: Vec::new(),
+                live_workers: Vec::new(),
                 thread_config: Value::Object(Default::default()),
                 conversation: None,
                 last_rate_limits: None,
@@ -313,36 +313,22 @@ impl CodexLocalisationAssistant {
             let worker = CodexRpc::spawn(&exe, cwd, self.profile_dir.as_deref(), &cfg)?;
             // Once spawned, CodexRpc's child lifecycle task owns temp cwd cleanup.
             cwd_guard.0 = None;
-            g.starting_worker = Some(Arc::clone(&worker));
+            g.live_workers.push(Arc::clone(&worker));
             worker
         };
 
         // Guard is created immediately (before the next `.await`) so cancelling
-        // startup closes the worker and records it in `closing_workers` for `close()`.
-        struct WorkerInitGuard {
-            worker: Option<Arc<CodexRpc>>,
-            state: Arc<Mutex<AssistantState>>,
-        }
+        // startup closes the worker; it remains tracked in `live_workers` until
+        // `close()` confirms process exit and temp directory removal.
+        struct WorkerInitGuard(Option<Arc<CodexRpc>>);
         impl Drop for WorkerInitGuard {
             fn drop(&mut self) {
-                if let Some(w) = self.worker.take() {
+                if let Some(w) = self.0.take() {
                     w.close("Запрос ИИ отменён.");
-                    if let Ok(mut g) = self.state.try_lock() {
-                        if g.starting_worker
-                            .as_ref()
-                            .is_some_and(|s| Arc::ptr_eq(s, &w))
-                        {
-                            g.starting_worker = None;
-                        }
-                        g.closing_workers.push(w);
-                    }
                 }
             }
         }
-        let mut init_guard = WorkerInitGuard {
-            worker: Some(Arc::clone(&worker)),
-            state: Arc::clone(&self.state),
-        };
+        let mut init_guard = WorkerInitGuard(Some(Arc::clone(&worker)));
 
         worker.initialise().await?;
         let settings = worker
@@ -369,16 +355,10 @@ impl CodexLocalisationAssistant {
         thread_cfg.insert("mcp_servers".into(), Value::Object(mcp_disable));
 
         let mut g = self.state.lock().await;
-        if g.starting_worker
-            .as_ref()
-            .is_some_and(|s| Arc::ptr_eq(s, &worker))
-        {
-            g.starting_worker = None;
-        }
         if g.closed {
             return Err("Запрос ИИ отменён.".into());
         }
-        init_guard.worker = None;
+        init_guard.0 = None;
         g.worker = Some(Arc::clone(&worker));
         g.thread_config = Value::Object(thread_cfg);
         Ok(worker)
@@ -913,20 +893,19 @@ impl CodexLocalisationAssistant {
     }
 
     pub async fn close(&self) -> Result<(), String> {
-        // Hold `spawn_lock` while marking `closed` and draining worker handles so
-        // no concurrent `CodexRpc::spawn` can register after `close()` snapshots state.
+        // Hold `spawn_lock` while marking `closed` and signalling EVERY tracked
+        // worker BEFORE any `.await`, keeping workers in `live_workers` until
+        // `wait_closed()` confirms cleanup so a cancelled `close()` can be retried.
         let (workers, watcher) = {
             let _spawn_guard = self.spawn_lock.lock().await;
             let mut g = self.state.lock().await;
             g.closed = true;
             g.conversation = None;
             g.login_pending_id = None;
-            let mut workers = std::mem::take(&mut g.closing_workers);
-            if let Some(w) = g.worker.take() {
-                workers.push(w);
-            }
-            if let Some(w) = g.starting_worker.take() {
-                workers.push(w);
+            g.worker = None;
+            let workers = g.live_workers.clone();
+            for w in &workers {
+                w.close("Запрос ИИ отменён.");
             }
             (workers, g.login_watcher.take())
         };
@@ -935,9 +914,12 @@ impl CodexLocalisationAssistant {
         }
         let mut errors = Vec::new();
         for w in workers {
-            w.close("Запрос ИИ отменён.");
-            if let Err(err) = w.wait_closed().await {
-                errors.push(err);
+            match w.wait_closed().await {
+                Ok(()) => {
+                    let mut g = self.state.lock().await;
+                    g.live_workers.retain(|item| !Arc::ptr_eq(item, &w));
+                }
+                Err(err) => errors.push(err),
             }
         }
         if errors.is_empty() {

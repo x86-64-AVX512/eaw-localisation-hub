@@ -373,10 +373,14 @@ pub trait SyncHubBridge: Send + Sync {
         false
     }
     /// Acquires an exclusive/coordinated permit right before invoking
-    /// `git merge --ff-only`, failing if `edit_epoch()` changed or shutdown began.
-    /// In Stage 2B-3 `AgentHub` implements this to coordinate with editing and close.
+    /// `git merge --ff-only`, atomically verifying that shutdown has not started,
+    /// `edit_epoch()` still matches `expected_epoch`, and no review blockers exist.
+    /// The returned permit is held across both the merge and `on_fast_forward_completed`.
     fn try_begin_merge(&self, expected_epoch: u64) -> Option<Box<dyn std::any::Any + Send>> {
-        if self.is_closing() || self.edit_epoch() != expected_epoch {
+        if self.is_closing()
+            || self.edit_epoch() != expected_epoch
+            || self.review_blocker_reason().is_some()
+        {
             None
         } else {
             Some(Box::new(()))
@@ -508,6 +512,12 @@ impl RepositorySyncService {
     pub async fn close(&self) {
         self.stop();
         let _ = self.op_lock.lock().await;
+    }
+
+    /// Acquires the repository operation lock so batch disk writers (such as
+    /// `/api/key-replacements/apply`) cannot race with a Git fast-forward merge.
+    pub async fn acquire_write_guard(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.op_lock).lock_owned().await
     }
 
     pub fn review_status(&self) -> ReviewSyncStatusResponse {
@@ -1067,6 +1077,9 @@ impl RepositorySyncService {
             return Ok(());
         }
 
+        // Capture `edit_epoch` BEFORE checking blockers so any CRDT edit started
+        // while `current_blocker()` runs is caught before merging.
+        let epoch = self.bridge.edit_epoch();
         let svc_blocker = self.clone();
         let blocker = tokio::task::spawn_blocking(move || svc_blocker.current_blocker())
             .await
@@ -1082,7 +1095,6 @@ impl RepositorySyncService {
             return Ok(());
         }
 
-        let epoch = self.bridge.edit_epoch();
         self.publish("updating", Some(&checkout), None, Some(ahead), Some(behind));
 
         if self.bridge.edit_epoch() != epoch {
@@ -1201,6 +1213,13 @@ impl RepositorySyncService {
                 MAX_SYNC_GIT_STDOUT,
             );
             let after = repository_snapshot(&repo_merge)?;
+            // Notify AgentHub of the new HEAD BEFORE releasing `_merge_permit`
+            // so no document open/edit can observe the old HEAD after merge.
+            if after.head != expected_checkout.head {
+                clear_tracked_line_ending_preferences();
+                svc_merge.bridge.on_fast_forward_completed(&after.head);
+            }
+            drop(_merge_permit);
             Ok(MergeStep::Done(
                 merge_res.is_ok_and(|o| o.status == 0),
                 after,
@@ -1245,10 +1264,6 @@ impl RepositorySyncService {
         };
 
         let updated = after.head != checkout.head;
-        if updated {
-            clear_tracked_line_ending_preferences();
-            self.bridge.on_fast_forward_completed(&after.head);
-        }
         let succeeded = merge_ok && after.head == target && after.branch == checkout.branch;
         if succeeded {
             self.publish("updated", Some(&after), None, Some(ahead), Some(0));
