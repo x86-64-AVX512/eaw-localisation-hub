@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use eaw_core::constants::{MAX_MESSAGE_BYTES, PROTOCOL_VERSION};
+use eaw_core::constants::{MAX_MESSAGE_BYTES, MAX_ROOM_STATE_BYTES, PROTOCOL_VERSION};
 use eaw_core::merge::wire::{decode_merge_text, encode_merge_text};
 use eaw_core::merge::{localisation_selection_changes, set_localisation_selection};
 use eaw_core::protocol::validate_server_message;
@@ -643,7 +643,7 @@ impl Room {
             Some("close") => self
                 .clients
                 .retain(|client| !client.reply.same_channel(&request.reply)),
-            Some(command @ ("reviewUpdate" | "undo" | "redo")) => {
+            Some(command @ ("reviewUpdate" | "edit" | "snapshot" | "undo" | "redo")) => {
                 let attached = self
                     .clients
                     .iter()
@@ -687,6 +687,100 @@ impl Room {
                         return Ok(());
                     }
                     update
+                } else if command == "edit" {
+                    let applied = (|| -> Result<Option<Vec<u8>>, String> {
+                        let position_byte = request.message["positionByte"]
+                            .as_u64()
+                            .and_then(|v| usize::try_from(v).ok())
+                            .ok_or("Некорректное смещение правки.")?;
+                        let delete_bytes = match request.message.get("deleteBytes") {
+                            None => 0usize,
+                            Some(v) => v
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .ok_or("Некорректная длина удаляемого фрагмента.")?,
+                        };
+                        let inserted = decode_base64_utf8_bounded(
+                            &request.message["insertBase64"],
+                            MAX_ROOM_STATE_BYTES,
+                        )?;
+                        let source = self.text.get_string(&self.doc.transact());
+                        let end_byte = position_byte
+                            .checked_add(delete_bytes)
+                            .ok_or("Смещение правки выходит за пределы документа.")?;
+                        let start = utf8_byte_offset_to_utf16_index(&source, position_byte)
+                            .map_err(|e| e.to_string())?;
+                        let end = utf8_byte_offset_to_utf16_index(&source, end_byte)
+                            .map_err(|e| e.to_string())?;
+                        let resulting_bytes = source
+                            .len()
+                            .saturating_sub(delete_bytes)
+                            .saturating_add(inserted.len());
+                        if resulting_bytes > MAX_ROOM_STATE_BYTES {
+                            return Err("Размер документа превышает допустимый лимит.".into());
+                        }
+                        if end == start && inserted.is_empty() {
+                            return Ok(None);
+                        }
+                        let mut txn = self.doc.transact_mut_with(client.origin.as_str());
+                        if end > start {
+                            self.text
+                                .remove_range(&mut txn, start as u32, (end - start) as u32);
+                        }
+                        if !inserted.is_empty() {
+                            self.text.insert(&mut txn, start as u32, &inserted);
+                        }
+                        let bytes = txn.encode_update_v1();
+                        Ok((bytes != [0, 0]).then_some(bytes))
+                    })();
+                    match applied {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => return Ok(()),
+                        Err(message) => {
+                            let _ = request.reply.try_send(json!({
+                                "type": "error", "path": request.path, "message": message,
+                            }));
+                            return Ok(());
+                        }
+                    }
+                } else if command == "snapshot" {
+                    let applied = (|| -> Result<Option<Vec<u8>>, String> {
+                        let next_text = decode_base64_utf8_bounded(
+                            &request.message["textBase64"],
+                            MAX_ROOM_STATE_BYTES,
+                        )?;
+                        let source = self.text.get_string(&self.doc.transact());
+                        let Some(edit) = compute_single_replace(&source, &next_text) else {
+                            return Ok(None);
+                        };
+                        let start = utf8_byte_offset_to_utf16_index(&source, edit.position_byte)
+                            .map_err(|e| e.to_string())?;
+                        let end = utf8_byte_offset_to_utf16_index(
+                            &source,
+                            edit.position_byte + edit.delete_bytes,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let mut txn = self.doc.transact_mut_with(client.origin.as_str());
+                        if end > start {
+                            self.text
+                                .remove_range(&mut txn, start as u32, (end - start) as u32);
+                        }
+                        if !edit.insert_text.is_empty() {
+                            self.text.insert(&mut txn, start as u32, &edit.insert_text);
+                        }
+                        let bytes = txn.encode_update_v1();
+                        Ok((bytes != [0, 0]).then_some(bytes))
+                    })();
+                    match applied {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => return Ok(()),
+                        Err(message) => {
+                            let _ = request.reply.try_send(json!({
+                                "type": "error", "path": request.path, "message": message,
+                            }));
+                            return Ok(());
+                        }
+                    }
                 } else {
                     let before = self.doc.transact().state_vector();
                     let changed = if command == "undo" {
@@ -714,7 +808,6 @@ impl Room {
                 self.request_flush(socket).await?;
                 self.publish_document();
             }
-            Some("activate") => {}
             Some("documentVariantsRequest") => self.publish_variants(),
             Some("documentVariantRequest") if self.synced && !self.ticket => {
                 self.variant_requests
@@ -857,7 +950,7 @@ impl Room {
                 &mut request.message,
             )?;
             match request.message["type"].as_str() {
-                Some("cursor") => {
+                Some("activate" | "cursor") => {
                     let position = request.message["positionByte"].as_u64().unwrap_or(0) as usize;
                     let anchor = request.message["anchorByte"]
                         .as_u64()
@@ -1644,6 +1737,20 @@ impl Room {
         }
         self.update_blocker();
     }
+}
+
+fn decode_base64_utf8_bounded(value: &Value, limit: usize) -> Result<String, String> {
+    let encoded = value.as_str().ok_or("Отсутствует текст правки.")?;
+    if encoded.len() > limit.div_ceil(3) * 4 {
+        return Err("Размер текста превышает допустимый лимит.".into());
+    }
+    let decoded = STANDARD
+        .decode(encoded)
+        .map_err(|error| format!("Некорректный base64: {error}"))?;
+    if decoded.len() > limit {
+        return Err("Размер текста превышает допустимый лимит.".into());
+    }
+    String::from_utf8(decoded).map_err(|error| format!("Некорректный UTF-8: {error}"))
 }
 
 fn hash_text(text: &str) -> String {

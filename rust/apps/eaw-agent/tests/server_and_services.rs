@@ -2166,3 +2166,293 @@ async fn live_hub_waits_for_a_stable_checkout_before_switching_workspace() {
     );
     hub.close().await;
 }
+
+#[tokio::test]
+async fn live_hub_handles_legacy_edit_snapshot_activate_and_undo_with_utf8_emoji() {
+    use axum::Json;
+    use axum::extract::ws::Message;
+    use axum::extract::{Query, WebSocketUpgrade};
+    use eaw_agent::agent_hub::AgentHub;
+    use eaw_agent::config::AgentOptions;
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use yrs::{GetString, Text, Transact};
+
+    const REL: &str = "localisation/russian/legacy_l_russian.yml";
+    const ID: &str = "main:localisation/russian/legacy_l_russian.yml";
+    const INITIAL: &str = "l_russian:\n KEY:0 \"А😀\"\n";
+
+    let tmp = TempDir::new("legacy-edit");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let web = tmp.path().join("web");
+    let file = repo.join(REL);
+    git_ok(tmp.path(), &["init", "-b", "main", repo.to_str().unwrap()]);
+    git_ok(&repo, &["config", "user.name", "Tester"]);
+    git_ok(&repo, &["config", "user.email", "tester@example.com"]);
+    write_bom_file(&file, INITIAL);
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-m", "Initial"]);
+    fs::create_dir_all(&web).unwrap();
+    fs::write(web.join("index.html"), "<!doctype html>").unwrap();
+
+    let saw_presence = Arc::new(AtomicBool::new(false));
+    let saw_presence_router = Arc::clone(&saw_presence);
+    let router = Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(json!({"version":"test", "cliAutomation":true})) }),
+        )
+        .route(
+            "/api/auth/me",
+            get(|| async {
+                Json(json!({"user":{"id":"tester", "displayName":"Tester", "roles":["translator"]}}))
+            }),
+        )
+        .route(
+            "/",
+            get(move |ws: WebSocketUpgrade, Query(_query): Query<HashMap<String, String>>| {
+                let saw_presence = Arc::clone(&saw_presence_router);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let (doc, text) = eaw_agent::crdt::text_document();
+                        let update = {
+                            let mut txn = doc.transact_mut();
+                            text.insert(&mut txn, 0, INITIAL);
+                            txn.encode_update_v1()
+                        };
+                        socket.send(Message::Binary(update.into())).await.unwrap();
+                        let synced = json!({
+                            "type":"synced", "protocol":21, "version":"test", "documentId":ID,
+                            "canSeed":false, "reservations":[], "commentThreads":[], "suggestions":[],
+                            "presences":[], "directory":[],
+                            "identity":{"id":"tester","displayName":"Tester","roles":["translator"]},
+                        });
+                        socket
+                            .send(Message::Text(synced.to_string().into()))
+                            .await
+                            .unwrap();
+                        while let Some(Ok(frame)) = socket.recv().await {
+                            match frame {
+                                Message::Binary(bytes) => {
+                                    let upd = eaw_agent::crdt::decode_text_update(&bytes).unwrap();
+                                    doc.transact_mut().apply_update(upd).unwrap();
+                                }
+                                Message::Text(frame) => {
+                                    let input: Value = serde_json::from_str(&frame).unwrap();
+                                    let reply = match input["type"].as_str() {
+                                        Some("personal-projection-get") => {
+                                            let content = text.get_string(&doc.transact());
+                                            json!({
+                                                "type":"personal-projection", "documentId":ID,
+                                                "requestId":input["requestId"], "subjectAuthorId":"tester",
+                                                "revision":"projection",
+                                                "textBase64":BASE64_STANDARD.encode(content),
+                                            })
+                                        }
+                                        Some("sync-flush") => json!({
+                                            "type":"sync-flushed", "requestId":input["requestId"],
+                                        }),
+                                        Some("presence") => {
+                                            saw_presence.store(true, Ordering::Release);
+                                            continue;
+                                        }
+                                        _ => continue,
+                                    };
+                                    if socket
+                                        .send(Message::Text(reply.to_string().into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Message::Close(_) => break,
+                                _ => {}
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("ws://{}", upstream_listener.local_addr().unwrap());
+    let upstream_task =
+        tokio::spawn(async move { axum::serve(upstream_listener, router).await.unwrap() });
+
+    let hub = Arc::new(
+        AgentHub::new(AgentOptions {
+            server: upstream,
+            repo: repo.clone(),
+            user: "Tester".into(),
+            color: "#6aa9ff".into(),
+            token: "test-token".into(),
+            workspace: "main".into(),
+            workspace_explicit: true,
+            state: state.clone(),
+            use_windows_credentials: false,
+            review_host_dir: None,
+        })
+        .unwrap(),
+    );
+    hub.refresh_account().await.unwrap();
+    let cli = CliApi::new(hub.clone(), state.clone());
+    let server = ReviewServerHandle::start(
+        ReviewServerOptions {
+            repo,
+            state: state.clone(),
+            workspace: "main".into(),
+            user: "Tester".into(),
+            color: "#6aa9ff".into(),
+            web_root: web,
+            review_host_dir: None,
+            review_host_exe: None,
+        },
+        hub.clone(),
+        cli,
+        Arc::new(DiffCache::new(state.join("diff-cache"))),
+        None,
+        CodexLocalisationAssistant::new(None, None, None),
+    )
+    .await
+    .unwrap();
+
+    let mut request = format!(
+        "ws://127.0.0.1:{}/review-socket?token={}",
+        server.port, server.token
+    )
+    .into_client_request()
+    .unwrap();
+    request
+        .headers_mut()
+        .insert("Origin", server.origin.parse().unwrap());
+    let (mut client, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    client
+        .send(WsMsg::Text(
+            json!({
+                "type":"open", "path":file, "textBase64":BASE64_STANDARD.encode(INITIAL), "crdt":"yjs-v1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let frame = client.next().await.unwrap().unwrap();
+            let message: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if message["type"] == "documentReady" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("document ready");
+
+    // 1. `activate` forwards cursor presence to server.
+    let emoji_byte = INITIAL.find('😀').unwrap();
+    client
+        .send(WsMsg::Text(
+            json!({
+                "type":"activate", "path":file, "positionByte":emoji_byte, "anchorByte":emoji_byte,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !saw_presence.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("activate published presence");
+
+    // 2. Invalid mid-UTF-8-codepoint `edit` returns an error cleanly without closing socket.
+    client
+        .send(WsMsg::Text(
+            json!({
+                "type":"edit", "path":file,
+                "positionByte":emoji_byte + 1, "deleteBytes":0,
+                "insertBase64":BASE64_STANDARD.encode("X"),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let frame = client.next().await.unwrap().unwrap();
+            let message: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if message["type"] == "error" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("mid-codepoint edit rejected with error");
+
+    // 3. Valid UTF-8 byte-offset `edit` inserts Cyrillic before 😀 and persists to disk.
+    client
+        .send(WsMsg::Text(
+            json!({
+                "type":"edit", "path":file,
+                "positionByte":emoji_byte, "deleteBytes":0,
+                "insertBase64":BASE64_STANDARD.encode("Я"),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !fs::read_to_string(&file).unwrap().contains("АЯ😀") {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("legacy edit persisted to disk");
+
+    // 4. `snapshot` replaces text with minimal single diff and persists to disk.
+    const AFTER_SNAPSHOT: &str = "l_russian:\n KEY:0 \"Мир😀!\"\n";
+    client
+        .send(WsMsg::Text(
+            json!({
+                "type":"snapshot", "path":file,
+                "textBase64":BASE64_STANDARD.encode(AFTER_SNAPSHOT),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !fs::read_to_string(&file).unwrap().contains("Мир😀!") {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("legacy snapshot persisted to disk");
+
+    // 5. `undo` rolls back the snapshot/edit group tracked under client origin.
+    client
+        .send(WsMsg::Text(
+            json!({ "type":"undo", "path":file }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while fs::read_to_string(&file).unwrap().contains("Мир😀!") {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("undo reverted legacy edit/snapshot");
+
+    hub.close().await;
+    server.close().await;
+    upstream_task.abort();
+}
