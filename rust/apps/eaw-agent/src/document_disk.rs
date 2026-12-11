@@ -11,11 +11,24 @@ use tokio::sync::watch;
 use crate::checkout_gate::CheckoutGate;
 use crate::config::AgentOptions;
 use crate::document_recovery::save_atomic;
-use crate::git::context::current_git_commit;
 use crate::tracked_fs::{
     MAX_TRACKED_TEXT_BYTES, TrackedFsError, read_tracked_bytes_bounded,
     write_tracked_text_file_checked,
 };
+
+#[derive(Debug)]
+pub(crate) enum MaterialiseError {
+    ExternalChange(String),
+    Other(String),
+}
+
+impl std::fmt::Display for MaterialiseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExternalChange(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
 
 pub(crate) struct DocumentDisk {
     repo: PathBuf,
@@ -118,6 +131,27 @@ impl DocumentDisk {
         .map_err(|error| error.to_string())?
     }
 
+    pub(crate) async fn save_base_snapshot(&self, text: String) -> Result<(), String> {
+        let repo = self.repo.clone();
+        let relative = self.relative.clone();
+        let snapshot_path = self.snapshot_path.clone();
+        let workspace = self.workspace.clone();
+        tokio::task::spawn_blocking(move || {
+            let snapshot = json!({
+                "schema": 1,
+                "repository": repo,
+                "workspace": workspace,
+                "relativePath": relative,
+                "savedAt": crate::format_utc_iso(std::time::SystemTime::now()),
+                "textBase64": STANDARD.encode(text),
+            });
+            save_atomic(&snapshot_path, snapshot.to_string().as_bytes())
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
     /// Writes only over the verified disk baseline. The permit lives in the
     /// blocking task so cancelling the room cannot release it during rename.
     pub(crate) async fn materialise(
@@ -126,12 +160,12 @@ impl DocumentDisk {
         text: String,
         head: String,
         is_current: impl Fn() -> bool + Send + 'static,
-    ) -> Result<(), String> {
+    ) -> Result<(), MaterialiseError> {
         let permit = self
             .gate
             .document_write()
             .await
-            .ok_or("Desktop Agent останавливается.")?;
+            .ok_or_else(|| MaterialiseError::Other("Desktop Agent останавливается.".into()))?;
         let repo = self.repo.clone();
         let path = self.path.clone();
         let relative = self.relative.clone();
@@ -157,7 +191,10 @@ impl DocumentDisk {
                     ))
                 }
             };
-            current().map_err(|error| error.to_string())?;
+            current().map_err(|error| MaterialiseError::Other(error.to_string()))?;
+            let checkout_repo = repo.clone();
+            let checkout_workspace = workspace.clone();
+            let checkout_head = head.clone();
             write_tracked_text_file_checked(
                 &repo,
                 &path,
@@ -165,9 +202,11 @@ impl DocumentDisk {
                 Some(&expected),
                 verify_path,
                 |_| {
-                    if current_git_commit(&repo).map_err(TrackedFsError::Io)? != head {
+                    let snapshot = crate::repo_sync::repository_snapshot(&checkout_repo)
+                        .map_err(TrackedFsError::Io)?;
+                    if snapshot.branch != checkout_workspace || snapshot.head != checkout_head {
                         return Err(TrackedFsError::OutsideScope(
-                            "Локальный Git HEAD изменился.".into(),
+                            "Локальный Git checkout изменился.".into(),
                         ));
                     }
                     Ok(true)
@@ -177,13 +216,17 @@ impl DocumentDisk {
                     current()
                 },
             )
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| match error {
+                TrackedFsError::ExternalChange(msg) => MaterialiseError::ExternalChange(msg),
+                other => MaterialiseError::Other(other.to_string()),
+            })?;
             let snapshot = json!({"schema":1,"repository":repo,"workspace":workspace,"relativePath":relative,
                 "savedAt":crate::format_utc_iso(std::time::SystemTime::now()), "textBase64":STANDARD.encode(text)});
-            save_atomic(&snapshot_path, snapshot.to_string().as_bytes()).map_err(|error| error.to_string())
+            save_atomic(&snapshot_path, snapshot.to_string().as_bytes())
+                .map_err(|error| MaterialiseError::Other(error.to_string()))
         })
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| MaterialiseError::Other(error.to_string()))?
     }
 
     /// Watch the containing directory so editor atomic-replace saves do not

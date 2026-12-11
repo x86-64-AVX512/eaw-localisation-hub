@@ -48,13 +48,18 @@ pub(crate) async fn execute(
         String::new()
     };
     let writes = matches!(action, "apply" | "rebase");
-    let permit = if writes {
+    let actor_roles = if writes {
         let roles = hub
             .actor_roles()
             .ok_or("Требуется подтверждённая сессия Hub.")?;
-        if !eaw_core::permissions::can_decide_suggestions(Some(&roles)) {
-            return Err("Для операции с тикетом требуется роль переводчика.".into());
+        if action == "apply" && !eaw_core::permissions::can_decide_suggestions(Some(&roles)) {
+            return Err("Для применения тикета требуется роль переводчика.".into());
         }
+        Some(roles)
+    } else {
+        None
+    };
+    let permit = if writes {
         Some(
             hub.checkout_gate()
                 .batch_write()
@@ -87,11 +92,19 @@ pub(crate) async fn execute(
     } else {
         None
     };
+    let mut applied_paths = Vec::new();
     for file in files {
         let relative = file["path"]
             .as_str()
             .filter(|path| is_tracked_relative_path(path))
             .ok_or("Некорректный путь файла тикета.")?;
+        if action == "rebase"
+            && let Some(roles) = actor_roles.as_deref()
+        {
+            eaw_core::permissions::require_document_edit(Some(roles), relative)
+                .map_err(|err| err.to_string())?;
+        }
+        applied_paths.push(relative.to_owned());
         let base = hub.git_text(base_commit, relative).await?;
         let proposed = snapshot_text(file, "ticketInitialised", "ticketTextBase64", &base)?;
         match action {
@@ -169,11 +182,26 @@ pub(crate) async fn execute(
             Ok(json!({"ticket":ticket,"files":output}))
         };
     }
+    let checkout_ok = {
+        let repo = hub.options().repo.clone();
+        let expected_workspace = workspace.clone();
+        let expected_head = head.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::repo_sync::repository_snapshot(&repo).is_ok_and(|snap| {
+                snap.branch == expected_workspace
+                    && expected_head.as_deref() == Some(snap.head.as_str())
+            })
+        })
+        .await
+        .unwrap_or(false)
+    };
     if hub.checkout_gate().is_closing()
+        || !hub.workspace_ready()
+        || hub.workspace() != workspace
         || hub.revision() != revision
-        || head.as_deref() != Some(&current_git_commit_async(&hub.options().repo).await?)
+        || !checkout_ok
     {
-        return Err("Сессия или Git HEAD изменились во время операции с тикетом.".into());
+        return Err("Сессия или Git checkout изменились во время операции с тикетом.".into());
     }
     let result = if conflicts.is_empty() {
         let mut body = json!({"results":output});
@@ -189,6 +217,7 @@ pub(crate) async fn execute(
             )
             .await?;
         if action == "apply" {
+            hub.refresh_open_projections(&applied_paths);
             Ok(json!({"ok":true,"ticket":payload["ticket"],"warnings":[]}))
         } else {
             Ok(json!({"ok":true,"ticket":payload["ticket"]}))

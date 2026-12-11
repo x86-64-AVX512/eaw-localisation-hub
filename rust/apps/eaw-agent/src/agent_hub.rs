@@ -58,6 +58,7 @@ struct HubState {
     clients: Vec<ClientRooms>,
     ticket_removals: HashMap<String, Vec<TicketRemoval>>,
     tasks: Vec<JoinHandle<()>>,
+    flush_timeout: Duration,
 }
 
 struct ClientRooms {
@@ -100,6 +101,7 @@ impl AgentHub {
                 clients: Vec::new(),
                 ticket_removals: HashMap::new(),
                 tasks: Vec::new(),
+                flush_timeout: Duration::from_secs(10),
             }),
             lifecycle,
             access_lost,
@@ -167,6 +169,33 @@ impl AgentHub {
 
     pub(crate) fn cli_supported(&self) -> bool {
         self.0.state.lock().expect("hub state").cli_supported
+    }
+
+    pub fn set_flush_timeout(&self, timeout: Duration) {
+        self.0.state.lock().expect("hub state").flush_timeout = timeout;
+    }
+
+    pub(crate) fn flush_timeout(&self) -> Duration {
+        self.0.state.lock().expect("hub state").flush_timeout
+    }
+
+    pub(crate) fn refresh_open_projections(&self, files: &[String]) {
+        let state = self.0.state.lock().expect("hub state");
+        for room in state.rooms.values() {
+            if room.ticket {
+                continue;
+            }
+            if files.is_empty() || files.iter().any(|path| path == &room.relative) {
+                room.request_projection_refresh();
+            }
+        }
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.0.gate.begin_shutdown();
+        self.0
+            .lifecycle
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 
     /// External Git operations do not participate in the agent's checkout gate.
@@ -748,19 +777,44 @@ impl ReviewHubBackend for AgentHub {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
         Box::pin(async {
-            if !self.workspace_ready() {
+            if self.0.gate.is_closing() || !self.workspace_ready() {
                 return Err("Рабочая ветка Git недоступна.".into());
             }
+            let revision_before = self.revision();
+            let workspace_before = self.workspace();
+            let repo = self.options().repo.clone();
+            let snapshot_before =
+                tokio::task::spawn_blocking(move || crate::repo_sync::repository_snapshot(&repo))
+                    .await
+                    .map_err(|error| error.to_string())??;
+            if snapshot_before.branch != workspace_before {
+                return Err("Рабочая ветка Git изменилась.".into());
+            }
             let branch: String =
-                url::form_urlencoded::byte_serialize(self.workspace().as_bytes()).collect();
+                url::form_urlencoded::byte_serialize(workspace_before.as_bytes()).collect();
             let remote = self
                 .request(&format!("/api/git/head?branch={branch}"), Method::GET, None)
                 .await?;
-            let head = current_git_commit_async(&self.options().repo).await?;
-            if remote["disabled"] != true && remote["commit"].as_str() != Some(&head) {
+            let repo = self.options().repo.clone();
+            let snapshot_after =
+                tokio::task::spawn_blocking(move || crate::repo_sync::repository_snapshot(&repo))
+                    .await
+                    .map_err(|error| error.to_string())??;
+            if self.0.gate.is_closing()
+                || !self.workspace_ready()
+                || self.revision() != revision_before
+                || self.workspace() != workspace_before
+                || snapshot_after.branch != workspace_before
+                || snapshot_after.head != snapshot_before.head
+            {
+                return Err("Рабочая ветка Git или HEAD изменились во время проверки.".into());
+            }
+            if remote["disabled"] != true
+                && remote["commit"].as_str() != Some(snapshot_after.head.as_str())
+            {
                 return Err("Локальная Git-ветка устарела.".into());
             }
-            Ok(Some(head))
+            Ok(Some(snapshot_after.head))
         })
     }
 

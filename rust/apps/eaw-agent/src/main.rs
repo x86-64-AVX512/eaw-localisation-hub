@@ -113,7 +113,7 @@ async fn run(mut options: AgentOptions) -> Result<(), String> {
         hub.checkout_gate().clone(),
     );
     let cli = CliApi::new(hub.clone(), state_dir.clone());
-    let server = ReviewServerHandle::start(
+    let mut server = ReviewServerHandle::start(
         review_options,
         hub.clone(),
         cli,
@@ -170,14 +170,15 @@ async fn run(mut options: AgentOptions) -> Result<(), String> {
             }
         }
     };
-    hub.checkout_gate().begin_shutdown();
+    server.begin_shutdown();
+    hub.begin_shutdown();
     let _ = stop_session.send(true);
     account_task.abort();
     sync_task.abort();
     let _ = account_task.await;
     let _ = sync_task.await;
     let _ = session_task.await;
-    hub.close().await;
     server.close().await;
+    hub.close().await;
     stopped.map_err(|error| error.to_string())
 }

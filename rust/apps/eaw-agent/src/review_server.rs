@@ -411,9 +411,10 @@ impl ReviewServerHandle {
         &self.state.host_launcher
     }
 
-    pub async fn close(mut self) {
-        // 1. Stop accepting new HTTP/WS connections immediately BEFORE awaiting
-        //    any background services so no fresh socket can slip past shutdown.
+    /// Immediately stops accepting new HTTP/WS connections and CheckoutGate permits,
+    /// and notifies active Review WebSockets to send close code 4003 before waiting
+    /// on background tasks or active checkout permits.
+    pub fn begin_shutdown(&mut self) {
         self.state.closing.store(true, Ordering::Release);
         self.state.checkout_gate.begin_shutdown();
         self.state.cli.close();
@@ -424,6 +425,12 @@ impl ReviewServerHandle {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+    }
+
+    pub async fn close(mut self) {
+        // 1. Stop accepting new HTTP/WS connections immediately BEFORE awaiting
+        //    any background services so no fresh socket can slip past shutdown.
+        self.begin_shutdown();
         if let Some(mut task) = self.server_task.take()
             && tokio::time::timeout(std::time::Duration::from_millis(250), &mut task)
                 .await

@@ -279,13 +279,24 @@ pub(crate) async fn read_document(
             crate::git::context::current_git_commit_async(repo),
             crate::git::context::current_git_file_blob_async(repo, &relative),
         );
-        if let Ok(head) = head {
-            url.query_pairs_mut().append_pair("head", &head);
-            verified_head = Some(head);
-        }
-        if let Ok(blob) = blob {
-            url.query_pairs_mut().append_pair("blob", &blob);
-        }
+        let head = head.map_err(|_| {
+            CliError::new(
+                "GIT_UNAVAILABLE",
+                "Could not verify the local Git HEAD before writing.",
+                503,
+            )
+        })?;
+        let blob = blob.map_err(|_| {
+            CliError::new(
+                "GIT_UNAVAILABLE",
+                "Could not verify the local Git file blob before writing.",
+                503,
+            )
+        })?;
+        url.query_pairs_mut()
+            .append_pair("head", &head)
+            .append_pair("blob", &blob);
+        verified_head = Some(head);
     }
     let mut request = url
         .as_str()

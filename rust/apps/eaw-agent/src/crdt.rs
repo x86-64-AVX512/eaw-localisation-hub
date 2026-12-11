@@ -106,15 +106,22 @@ fn text_item(input: &mut Cursor<'_>, info: u8, any_elements: &mut u32) -> Result
     {
         return Err(Error::UnexpectedValue);
     }
-    Ok(match info & 0x0f {
+    // Yjs reads 5-bit content type tags (`info & 0x1f`) whereas yrs 0.28.2 masks
+    // `ItemContent::decode` with 4 bits (`0x0f`). Matching 5 bits prevents bit-4
+    // tags from being accepted by yrs and rejected by Yjs.
+    let kind = info & 0x1f;
+    Ok(match kind {
         BLOCK_ITEM_DELETED_REF_NUMBER => input.read_var()?,
         BLOCK_ITEM_STRING_REF_NUMBER => input.read_string()?.encode_utf16().count() as u32,
         BLOCK_ITEM_EMBED_REF_NUMBER | BLOCK_ITEM_FORMAT_REF_NUMBER => {
-            if info & 0x0f == BLOCK_ITEM_FORMAT_REF_NUMBER {
+            if kind == BLOCK_ITEM_FORMAT_REF_NUMBER {
                 input.read_string()?;
             }
-            // Legacy v1 embeds use JSON. Parse with serde_json's depth limit.
-            serde_json::from_str::<serde_json::Value>(input.read_string()?)?;
+            // Legacy v1 embeds/formats use JSON strings decoded into yrs::Any via
+            // serde_json. Enforce the same depth and element budgets iteratively
+            // before Update::decode_v1 runs.
+            let value = serde_json::from_str::<serde_json::Value>(input.read_string()?)?;
+            check_json_budget(&value, any_elements)?;
             1
         }
         BLOCK_ITEM_ANY_REF_NUMBER => {
@@ -130,6 +137,36 @@ fn text_item(input: &mut Cursor<'_>, info: u8, any_elements: &mut u32) -> Result
         }
         _ => return Err(Error::UnexpectedValue),
     })
+}
+
+fn check_json_budget(root: &serde_json::Value, budget: &mut u32) -> Result<(), Error> {
+    let mut stack = vec![(root, 0usize)];
+    while let Some((value, depth)) = stack.pop() {
+        if depth >= MAX_ANY_DEPTH {
+            return Err(Error::UnexpectedValue);
+        }
+        *budget = budget.checked_sub(1).ok_or(Error::UnexpectedValue)?;
+        match value {
+            serde_json::Value::Array(items) => {
+                if items.len() > *budget as usize {
+                    return Err(Error::UnexpectedValue);
+                }
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+            }
+            serde_json::Value::Object(map) => {
+                if map.len() > *budget as usize {
+                    return Err(Error::UnexpectedValue);
+                }
+                for item in map.values() {
+                    stack.push((item, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn scan_any(input: &mut Cursor<'_>, budget: &mut u32, depth: usize) -> Result<(), Error> {
@@ -220,5 +257,85 @@ mod tests {
         assert!(scan_any(&mut Cursor::new(&depth), &mut budget, 0).is_err());
         assert!(scan_any(&mut Cursor::new(&[117, 3, 126, 126, 126]), &mut 3, 0).is_err());
         assert!(scan_any(&mut Cursor::new(&[118, 1, 1, b'k', 126]), &mut 2, 0).is_ok());
+    }
+
+    fn single_root_item_update(info: u8, payload: &[u8]) -> Vec<u8> {
+        let mut wire = vec![
+            1, // 1 client
+            1, // 1 block
+            1, // client id = 1
+            0, // clock = 0
+            info,
+            1, // parent info = named root
+            ROOT.len() as u8,
+        ];
+        wire.extend_from_slice(ROOT.as_bytes());
+        wire.extend_from_slice(payload);
+        wire.push(0); // empty delete set
+        wire
+    }
+
+    fn encode_var_str(s: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut n = s.len();
+        while n >= 0x80 {
+            out.push(((n as u8) & 0x7f) | 0x80);
+            n >>= 7;
+        }
+        out.push(n as u8);
+        out.extend_from_slice(s.as_bytes());
+        out
+    }
+
+    #[test]
+    fn rejects_bit4_in_item_info_to_match_yjs_5bit_mask() {
+        // 0x14 has bit 4 set + BLOCK_ITEM_STRING_REF_NUMBER (4). yrs 0.28.2 would
+        // decode this as String, while Yjs rejects type 20.
+        let wire =
+            single_root_item_update(0x10 | BLOCK_ITEM_STRING_REF_NUMBER, &encode_var_str("hi"));
+        assert!(decode_text_update(&wire).is_err());
+    }
+
+    #[test]
+    fn accepts_zero_length_deleted_item_matching_yrs_and_yjs() {
+        let wire = single_root_item_update(BLOCK_ITEM_DELETED_REF_NUMBER, &[0]);
+        let update = decode_text_update(&wire).expect("zero-length deleted item");
+        let (doc, text) = text_document();
+        doc.transact_mut().apply_update(update).unwrap();
+        assert_eq!(text.get_string(&doc.transact()), "");
+    }
+
+    #[test]
+    fn accepts_bounded_embed_and_format_and_rejects_deep_json() {
+        let valid_embed = single_root_item_update(
+            BLOCK_ITEM_EMBED_REF_NUMBER,
+            &encode_var_str(r#"{"image":"ok"}"#),
+        );
+        assert!(decode_text_update(&valid_embed).is_ok());
+
+        let mut valid_format_payload = encode_var_str("bold");
+        valid_format_payload.extend_from_slice(&encode_var_str("true"));
+        let valid_format =
+            single_root_item_update(BLOCK_ITEM_FORMAT_REF_NUMBER, &valid_format_payload);
+        assert!(decode_text_update(&valid_format).is_ok());
+
+        let deep_json = format!(
+            "{}1{}",
+            "[".repeat(MAX_ANY_DEPTH),
+            "]".repeat(MAX_ANY_DEPTH)
+        );
+        let deep_embed =
+            single_root_item_update(BLOCK_ITEM_EMBED_REF_NUMBER, &encode_var_str(&deep_json));
+        assert!(decode_text_update(&deep_embed).is_err());
+
+        let mut deep_format_payload = encode_var_str("attr");
+        deep_format_payload.extend_from_slice(&encode_var_str(&deep_json));
+        let deep_format =
+            single_root_item_update(BLOCK_ITEM_FORMAT_REF_NUMBER, &deep_format_payload);
+        assert!(decode_text_update(&deep_format).is_err());
+
+        let mut tiny_budget = 3;
+        let many_elements: serde_json::Value = serde_json::from_str("[1,2,3]").unwrap();
+        assert!(check_json_budget(&many_elements, &mut tiny_budget).is_err());
     }
 }
