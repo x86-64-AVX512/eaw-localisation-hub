@@ -1,10 +1,23 @@
-use std::process::ExitCode;
+#![forbid(unsafe_code)]
 
-use eaw_agent::config::{ParseOutcome, USAGE, parse_arguments};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use eaw_agent::agent_hub::AgentHub;
+use eaw_agent::cli_api::CliApi;
+use eaw_agent::codex::assistant::CodexLocalisationAssistant;
+use eaw_agent::config::{AgentOptions, ParseOutcome, USAGE, parse_arguments};
+use eaw_agent::diff_cache::DiffCache;
 use eaw_agent::instance_registry::{acquire_instance_lock, register_instance, unregister_instance};
+use eaw_agent::repo_sync::RepositorySyncService;
+use eaw_agent::review_server::{ReviewServerHandle, ReviewServerOptions};
+use eaw_agent::session::SessionWatchEvent;
 use eaw_core::constants::DISPLAY_VERSION;
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let env_token = std::env::var("EAW_HUB_TOKEN").ok();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let options = match parse_arguments(&argv, env_token) {
@@ -47,6 +60,124 @@ fn main() -> ExitCode {
         options.repo.display()
     );
 
+    let result = run(*options).await;
     unregister_instance(&registration);
-    ExitCode::SUCCESS
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("[agent] {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(mut options: AgentOptions) -> Result<(), String> {
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let bin = executable.parent().ok_or("Не найден каталог агента.")?;
+    let web_root = [
+        bin.join("review-web"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../apps/agent/review-web"),
+    ]
+    .into_iter()
+    .find(|path| path.join("index.html").is_file())
+    .ok_or("Не найден собранный Review (review-web/index.html).")?;
+    if options.use_windows_credentials {
+        let token = eaw_agent::session::read_windows_agent_token(&options.server)
+            .map_err(|error| error.to_string())?;
+        options.token = token.to_string();
+    }
+    let review_options = ReviewServerOptions {
+        repo: options.repo.clone(),
+        state: options.state.clone(),
+        workspace: options.workspace.clone(),
+        user: options.user.clone(),
+        color: options.color.clone(),
+        web_root,
+        review_host_dir: options.review_host_dir.clone(),
+        review_host_exe: [
+            bin.join("EaWReview.exe"),
+            bin.join("EawReview/EaWReview.exe"),
+        ]
+        .into_iter()
+        .find(|path| path.is_file()),
+    };
+    let state_dir = options.state.clone();
+    let repo = options.repo.clone();
+    let workspace = options.workspace.clone();
+    let hub = Arc::new(AgentHub::new(options)?);
+    let sync = RepositorySyncService::with_checkout_gate(
+        state_dir.clone(),
+        repo,
+        workspace,
+        hub.clone(),
+        hub.checkout_gate().clone(),
+    );
+    let cli = CliApi::new(hub.clone(), state_dir.clone());
+    let server = ReviewServerHandle::start(
+        review_options,
+        hub.clone(),
+        cli,
+        Arc::new(DiffCache::new(state_dir.join("diff-cache"))),
+        Some(sync.clone()),
+        CodexLocalisationAssistant::new(Some(state_dir.join("codex-review")), None, None),
+    )
+    .await?;
+    println!("[agent] review application: ready");
+    let mut access_changes = hub.access_changes();
+    let account_hub = Arc::clone(&hub);
+    let account_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            tick.tick().await;
+            let _ = account_hub.refresh_account().await;
+        }
+    });
+    let watcher_hub = Arc::clone(&hub);
+    let (stop_session, session_stop_rx) = tokio::sync::watch::channel(false);
+    let session_task = tokio::spawn(async move {
+        loop {
+            match watcher_hub.watch_session(session_stop_rx.clone()).await {
+                SessionWatchEvent::Rejected { .. } => {
+                    watcher_hub.reject_session();
+                    break;
+                }
+                SessionWatchEvent::Unsupported => break,
+                SessionWatchEvent::Disconnected => {}
+            }
+            if *session_stop_rx.borrow() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+    let checkout_hub = Arc::clone(&hub);
+    let sync_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            checkout_hub.refresh_checkout().await;
+            let _ = sync.tick().await;
+        }
+    });
+    let signal = tokio::signal::ctrl_c();
+    tokio::pin!(signal);
+    let stopped = loop {
+        tokio::select! {
+            result = &mut signal => break result,
+            change = access_changes.changed() => {
+                if change.is_err() { break Ok(()); }
+                server.notify_access_lost();
+            }
+        }
+    };
+    hub.checkout_gate().begin_shutdown();
+    let _ = stop_session.send(true);
+    account_task.abort();
+    sync_task.abort();
+    let _ = account_task.await;
+    let _ = sync_task.await;
+    let _ = session_task.await;
+    hub.close().await;
+    server.close().await;
+    stopped.map_err(|error| error.to_string())
 }

@@ -5,13 +5,23 @@
 //! - Stage 2B-2: loopback Axum HTTP/WS Review server with strict CSP, CLI v1 API,
 //!   Review endpoint/host launcher, session & Credential Manager helpers,
 //!   non-interactive Git repository sync, and Codex/DeepSeek/Kimi proofreading RPC.
-//! - Stage 2B-3 (next): CRDT (`yrs`) document sync, disk reconciliation, personal
-//!   variants, ticket workflow, and file watcher.
+//! - Stage 2B-3: live Hub, CRDT document rooms, checkout coordination, disk
+//!   reconciliation and file watching.
 
+#![forbid(unsafe_code)]
+
+pub mod agent_hub;
+pub mod checkout_gate;
 pub mod cli_api;
+mod cli_commands;
 pub mod codex;
 pub mod config;
+pub mod crdt;
 pub mod diff_cache;
+mod document;
+mod document_actions;
+mod document_disk;
+mod document_recovery;
 pub mod git;
 pub mod instance_registry;
 pub mod localisation;
@@ -19,6 +29,7 @@ pub mod repo_sync;
 pub mod review_host;
 pub mod review_server;
 pub mod session;
+mod ticket_workflow;
 pub mod tracked_fs;
 
 use std::time::{SystemTime, UNIX_EPOCH};

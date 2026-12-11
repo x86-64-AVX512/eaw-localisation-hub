@@ -139,6 +139,12 @@ fn status_only(status: StatusCode) -> Response {
 
 /// Bridge from `ReviewServer` to the live `AgentHub` (Stage 2B-3 plugs CRDT + server auth here).
 pub trait ReviewHubBackend: Send + Sync {
+    fn active_workspace(&self) -> Option<String> {
+        None
+    }
+
+    fn on_review_client_connected(&self, _reply: &mpsc::Sender<Value>) {}
+
     fn review_access_denied(&self) -> bool {
         false
     }
@@ -264,6 +270,7 @@ struct CachedKeyIndex {
 }
 
 struct ReviewServerState {
+    checkout_gate: crate::checkout_gate::CheckoutGate,
     port: u16,
     token: String,
     options: ReviewServerOptions,
@@ -280,6 +287,14 @@ struct ReviewServerState {
     ws_drained: Notify,
     next_ws_id: AtomicU64,
     ws_tasks: std::sync::Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+}
+
+impl ReviewServerState {
+    fn workspace(&self) -> String {
+        self.backend
+            .active_workspace()
+            .unwrap_or_else(|| self.options.workspace.clone())
+    }
 }
 
 pub struct ReviewServerHandle {
@@ -330,7 +345,12 @@ impl ReviewServerHandle {
         .map_err(|e| e.to_string())?;
 
         let (access_epoch_tx, _) = watch::channel(0u64);
+        let checkout_gate = repo_sync
+            .as_ref()
+            .map(|sync| sync.checkout_gate().clone())
+            .unwrap_or_default();
         let state = Arc::new(ReviewServerState {
+            checkout_gate,
             port,
             token: token.clone(),
             options,
@@ -395,6 +415,7 @@ impl ReviewServerHandle {
         // 1. Stop accepting new HTTP/WS connections immediately BEFORE awaiting
         //    any background services so no fresh socket can slip past shutdown.
         self.state.closing.store(true, Ordering::Release);
+        self.state.checkout_gate.begin_shutdown();
         self.state.cli.close();
         self.state.host_launcher.close();
         self.state
@@ -447,6 +468,7 @@ impl ReviewServerHandle {
                 );
             }
         }
+        self.state.checkout_gate.shutdown().await;
         if let Some(sync) = &self.state.repo_sync {
             sync.close().await;
         }
@@ -1441,13 +1463,11 @@ async fn handle_authenticated_api(
         // Git fast-forward can advance HEAD between `assert_canonical_git_head`
         // and the final file rename / rollback.
         let sync_write_guard = match &state.repo_sync {
-            Some(sync) => {
-                let Some(guard) = sync.acquire_write_guard().await else {
-                    return status_only(StatusCode::SERVICE_UNAVAILABLE);
-                };
-                Some(guard)
-            }
-            None => None,
+            Some(sync) => sync.acquire_write_guard().await,
+            None => state.checkout_gate.batch_write().await,
+        };
+        let Some(sync_write_guard) = sync_write_guard else {
+            return status_only(StatusCode::SERVICE_UNAVAILABLE);
         };
         if state.closing.load(Ordering::Acquire) {
             return status_only(StatusCode::SERVICE_UNAVAILABLE);
@@ -1830,7 +1850,7 @@ async fn handle_bootstrap(state: &ReviewServerState, params: &HashMap<String, St
         &json!({
             "path": abs.to_string_lossy(),
             "relativePath": relative,
-            "workspace": state.options.workspace,
+            "workspace": state.workspace(),
             "ticket": ticket_obj,
             "user": state.options.user,
             "color": state.options.color,
@@ -1995,7 +2015,7 @@ async fn handle_ticket_route(
                     match base_commit {
                         Ok(sha) => {
                             if let Some(obj) = v.as_object_mut() {
-                                obj.insert("baseBranch".into(), json!(state.options.workspace));
+                                obj.insert("baseBranch".into(), json!(state.workspace()));
                                 obj.insert("baseCommit".into(), json!(sha));
                             }
                             state
@@ -2440,6 +2460,9 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
     })));
 
     let mut mux_sessions: HashMap<String, MuxChannel> = HashMap::new();
+    if !multiplex {
+        state.backend.on_review_client_connected(&out_tx);
+    }
     let mut active_session = String::new();
     let mut next_channel_instance: u64 = 1;
     let mut next_sleep_id: u64 = 1;
@@ -2717,7 +2740,12 @@ async fn handle_multiplex_frame(
             )
             .await
             {
-                ControlSendOutcome::Sent => MuxStep::Continue,
+                ControlSendOutcome::Sent => {
+                    if let Some(channel) = sessions.get(id) {
+                        state.backend.on_review_client_connected(&channel.tx);
+                    }
+                    MuxStep::Continue
+                }
                 ControlSendOutcome::Backpressure => {
                     sessions.remove(id);
                     MuxStep::Backpressure

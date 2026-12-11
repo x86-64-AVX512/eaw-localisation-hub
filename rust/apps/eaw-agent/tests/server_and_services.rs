@@ -11,6 +11,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use eaw_agent::agent_hub::AgentHub;
 use eaw_agent::cli_api::{
     CliApi, CliAuthorizationGuard, CliError, CliGrantRecord, CliHubAccess, cli_digest, cli_proof,
     parse_cli_token,
@@ -18,6 +19,7 @@ use eaw_agent::cli_api::{
 use eaw_agent::codex::assistant::CodexLocalisationAssistant;
 use eaw_agent::codex::executable::discover_codex_executable;
 use eaw_agent::codex::usage::review_rate_limits;
+use eaw_agent::config::AgentOptions;
 use eaw_agent::diff_cache::DiffCache;
 use eaw_agent::git::context::current_git_commit;
 use eaw_agent::git::run_git_sync;
@@ -1848,4 +1850,319 @@ async fn regression_sol_round4_guards_permits_and_late_cursor_sleep() {
     );
     let _ = mux_ws.close(None).await;
     server.close().await;
+}
+
+#[tokio::test]
+async fn live_hub_relays_ehsp_updates_and_preserves_a_conflicting_disk_save() {
+    use axum::Json;
+    use axum::extract::Query;
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use yrs::{GetString, ReadTxn, Text, Transact};
+
+    const REL: &str = "localisation/russian/test_l_russian.yml";
+    const ID: &str = "main:localisation/russian/test_l_russian.yml";
+    const INITIAL: &str = "l_russian:\n KEY:0 \"А😀\"\n";
+    const EXTERNAL: &str = "l_russian:\n KEY:0 \"Внешняя правка\"\n";
+
+    let tmp = TempDir::new("live-hub");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let web = tmp.path().join("review-web");
+    let file = repo.join(REL);
+    write_bom_file(&file, INITIAL);
+    git_ok(&repo, &["init", "-b", "main"]);
+    git_ok(&repo, &["config", "user.name", "Tester"]);
+    git_ok(&repo, &["config", "user.email", "tester@example.com"]);
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-m", "Initial"]);
+    fs::create_dir_all(&web).unwrap();
+    fs::write(web.join("index.html"), "<!doctype html>").unwrap();
+
+    let router = Router::new()
+        .route("/health", get(|| async { Json(json!({"version":"test", "cliAutomation":true})) }))
+        .route("/api/auth/me", get(|| async {
+            Json(json!({"user":{"id":"tester", "displayName":"Tester", "roles":["translator"]}}))
+        }))
+        .route("/", get(|ws: WebSocketUpgrade, Query(query): Query<HashMap<String, String>>| async move {
+            assert_eq!(query.get("document").map(String::as_str), Some(ID));
+            let automation = query.get("automation").cloned();
+            if automation.as_deref() != Some("1") {
+                assert!(query.contains_key("head") && query.contains_key("blob"));
+            }
+            ws.on_upgrade(move |mut socket| async move {
+                let (doc, text) = eaw_agent::crdt::text_document();
+                let update = {
+                    let mut txn = doc.transact_mut();
+                    text.insert(&mut txn, 0, INITIAL);
+                    txn.encode_update_v1()
+                };
+                socket.send(Message::Binary(update.into())).await.unwrap();
+                let synced = json!({
+                    "type":"synced", "protocol":21, "version":"test", "documentId":ID,
+                    "canSeed":false, "reservations":[], "commentThreads":[], "suggestions":[],
+                    "presences":[], "directory":[],
+                    "identity":{"id":"tester","displayName":"Tester","roles":["translator"]},
+                    "automationReadOnly":automation.as_deref() == Some("1"),
+                    "automationWrites":automation.as_deref() == Some("write"),
+                });
+                socket.send(Message::Text(synced.to_string().into())).await.unwrap();
+                while let Some(Ok(frame)) = socket.recv().await {
+                    match frame {
+                        Message::Binary(bytes) => {
+                            let update = eaw_agent::crdt::decode_text_update(&bytes).unwrap();
+                            doc.transact_mut().apply_update(update).unwrap();
+                        }
+                        Message::Text(frame) => {
+                            let input: Value = serde_json::from_str(&frame).unwrap();
+                            let reply = match input["type"].as_str() {
+                                Some("personal-projection-get") => {
+                                    let content = text.get_string(&doc.transact());
+                                    json!({
+                                        "type":"personal-projection", "documentId":ID,
+                                        "requestId":input["requestId"], "subjectAuthorId":"tester",
+                                        "revision":"projection", "textBase64":BASE64_STANDARD.encode(content),
+                                    })
+                                }
+                                Some("sync-flush") => json!({
+                                    "type":"sync-flushed", "requestId":input["requestId"],
+                                }),
+                                Some("suggestion-create") => {
+                                    assert_eq!(automation.as_deref(), Some("write"));
+                                    assert_eq!(input["originalText"], "А😀");
+                                    assert_eq!(input["replacementText"], "Б😀");
+                                    assert_eq!(input["requestId"], input["id"]);
+                                    assert!(input["startRelative"].is_string() && input["endRelative"].is_string());
+                                    json!({
+                                        "type":"discussion-result", "requestId":input["requestId"],
+                                        "id":input["id"], "status":"saved",
+                                    })
+                                }
+                                Some("disk-merge-check") => {
+                                    let patch = serde_json::from_value(input["textPatches"]["externalText"].clone()).unwrap();
+                                    let shared = text.get_string(&doc.transact());
+                                    assert_eq!(
+                                        eaw_core::merge::wire::decode_merge_text(&shared, &patch).unwrap(),
+                                        EXTERNAL,
+                                    );
+                                    json!({
+                                        "type":"disk-merge-result", "requestId":input["requestId"],
+                                        "sharedHash":input["sharedHash"], "mergeRevision":"revision",
+                                        "stale":false, "conflicts":[{
+                                            "conflictId":"conflict", "key":"KEY", "label":"KEY",
+                                            "baseLine":INITIAL, "collaborativeLine":shared,
+                                            "externalLine":EXTERNAL,
+                                        }],
+                                    })
+                                }
+                                _ => continue,
+                            };
+                            if socket.send(Message::Text(reply.to_string().into())).await.is_err() { break; }
+                        }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            })
+        }));
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("ws://{}", upstream_listener.local_addr().unwrap());
+    let upstream_task =
+        tokio::spawn(async move { axum::serve(upstream_listener, router).await.unwrap() });
+
+    let hub = Arc::new(
+        AgentHub::new(AgentOptions {
+            server: upstream,
+            repo: repo.clone(),
+            user: "Tester".into(),
+            color: "#6aa9ff".into(),
+            token: "test-token".into(),
+            workspace: "main".into(),
+            workspace_explicit: true,
+            state: state.clone(),
+            use_windows_credentials: false,
+            review_host_dir: None,
+        })
+        .unwrap(),
+    );
+    hub.refresh_account().await.unwrap();
+    let sync = RepositorySyncService::with_checkout_gate(
+        state.clone(),
+        repo.clone(),
+        "main".into(),
+        hub.clone(),
+        hub.checkout_gate().clone(),
+    );
+    let cli = CliApi::new(hub.clone(), state.clone());
+    cli.change_settings(Some("write")).await.unwrap();
+    let server = ReviewServerHandle::start(
+        ReviewServerOptions {
+            repo,
+            state: state.clone(),
+            workspace: "main".into(),
+            user: "Tester".into(),
+            color: "#6aa9ff".into(),
+            web_root: web,
+            review_host_dir: None,
+            review_host_exe: None,
+        },
+        hub.clone(),
+        cli.clone(),
+        Arc::new(DiffCache::new(state.join("diff-cache"))),
+        Some(sync),
+        CodexLocalisationAssistant::new(None, None, None),
+    )
+    .await
+    .unwrap();
+    let grant = cli
+        .create_grant(&json!({"minutes":15,"label":"live test"}), server.port)
+        .await
+        .unwrap();
+    let bearer = grant["token"].as_str().unwrap();
+    let preview = cli
+        .execute_command(
+            bearer,
+            server.port,
+            json!({
+                "command":"preview", "file":REL, "key":"KEY", "text":"Б😀",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview["diff"], json!({"before":"А😀","after":"Б😀"}));
+    let submitted = cli
+        .execute_command(
+            bearer,
+            server.port,
+            json!({
+                "command":"submit","plan":preview["planId"],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(submitted["status"], "saved");
+    assert_eq!(submitted["requestId"], preview["planId"]);
+    let mut request = format!(
+        "ws://127.0.0.1:{}/review-socket?token={}",
+        server.port, server.token
+    )
+    .into_client_request()
+    .unwrap();
+    request
+        .headers_mut()
+        .insert("Origin", server.origin.parse().unwrap());
+    let (mut client, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    client
+        .send(WsMsg::Text(
+            json!({
+                "type":"open", "path":file, "textBase64":BASE64_STANDARD.encode(INITIAL), "crdt":"yjs-v1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let (local, local_text) = eaw_agent::crdt::text_document();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let frame = client.next().await.unwrap().unwrap();
+            let message: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            match message["type"].as_str() {
+                Some("documentSync") => {
+                    let bytes = BASE64_STANDARD
+                        .decode(message["updateBase64"].as_str().unwrap())
+                        .unwrap();
+                    local
+                        .transact_mut()
+                        .apply_update(eaw_agent::crdt::decode_text_update(&bytes).unwrap())
+                        .unwrap();
+                }
+                Some("documentReady") => break,
+                Some("error") => panic!("{message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("document became ready");
+    assert_eq!(local_text.get_string(&local.transact()), INITIAL);
+    let update = {
+        let mut txn = local.transact_mut();
+        let before = txn.state_vector();
+        let index = INITIAL.find('😀').unwrap();
+        let offset = INITIAL[..index].encode_utf16().count() as u32;
+        local_text.insert(&mut txn, offset, "Я");
+        txn.encode_diff_v1(&before)
+    };
+    client.send(WsMsg::Text(json!({
+        "type":"reviewUpdate", "path":file, "documentId":ID, "updateBase64":BASE64_STANDARD.encode(update),
+    }).to_string().into())).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !fs::read_to_string(&file).unwrap().contains("АЯ😀") {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("personal projection reached disk");
+    write_bom_file(&file, EXTERNAL);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let frame = client.next().await.unwrap().unwrap();
+            let message: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if message["type"] == "externalConflict" {
+                assert_eq!(message["conflictId"], "conflict");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("watcher detected external conflict");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        format!("\u{feff}{EXTERNAL}")
+    );
+    hub.close().await;
+    server.close().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn live_hub_waits_for_a_stable_checkout_before_switching_workspace() {
+    let tmp = TempDir::new("workspace-switch");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &["init", "-b", "main"]);
+    git_ok(&repo, &["config", "user.name", "Tester"]);
+    git_ok(&repo, &["config", "user.email", "tester@example.com"]);
+    git_ok(&repo, &["commit", "--allow-empty", "-m", "Initial"]);
+    let hub = AgentHub::new(AgentOptions {
+        server: "ws://127.0.0.1:3210".into(),
+        repo: repo.clone(),
+        user: "Tester".into(),
+        color: "#6aa9ff".into(),
+        token: String::new(),
+        workspace: "main".into(),
+        workspace_explicit: false,
+        state: tmp.path().join("state"),
+        use_windows_credentials: false,
+        review_host_dir: None,
+    })
+    .unwrap();
+    git_ok(&repo, &["switch", "-c", "next"]);
+    hub.refresh_checkout().await;
+    assert!(SyncHubBridge::is_workspace_transitioning(&hub));
+    assert_eq!(
+        SyncHubBridge::active_workspace(&hub).as_deref(),
+        Some("main")
+    );
+    hub.refresh_checkout().await;
+    assert!(!SyncHubBridge::is_workspace_transitioning(&hub));
+    assert_eq!(
+        SyncHubBridge::active_workspace(&hub).as_deref(),
+        Some("next")
+    );
+    hub.close().await;
 }

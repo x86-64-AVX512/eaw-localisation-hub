@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::checkout_gate::{BatchWrite, CheckoutGate, CheckoutPermit, RepositorySync};
 use crate::format_utc_iso;
 use crate::git::context::current_git_commit;
 use crate::git::{GitOutput, run_git_async_non_interactive, run_git_sync_non_interactive};
@@ -280,6 +281,9 @@ pub fn repository_worktree_reason(repo: &Path) -> Result<&'static str, String> {
 }
 
 pub fn has_pending_workspace_recovery(state_dir: &Path, repo: &Path, workspace: &str) -> bool {
+    if crate::document_recovery::has_pending_update(state_dir, repo, workspace) {
+        return true;
+    }
     let dir = state_dir.join("pending-document-updates");
     let Ok(entries) = fs::read_dir(&dir) else {
         return false;
@@ -361,6 +365,10 @@ fn stage_message(stage: &str) -> &'static str {
 /// Bridge to the live `AgentHub` document state (implemented in Stage 2B-3;
 /// default no-op implementation works cleanly for standalone / test runs).
 pub trait SyncHubBridge: Send + Sync {
+    fn active_workspace(&self) -> Option<String> {
+        None
+    }
+
     fn review_blocker_reason(&self) -> Option<&'static str> {
         None
     }
@@ -427,7 +435,7 @@ pub struct RepositorySyncService {
     workspace: String,
     bridge: Arc<dyn SyncHubBridge>,
     inner: Arc<Mutex<SyncInner>>,
-    op_lock: Arc<tokio::sync::Mutex<()>>,
+    checkout_gate: CheckoutGate,
 }
 
 impl RepositorySyncService {
@@ -436,6 +444,16 @@ impl RepositorySyncService {
         repo: PathBuf,
         workspace: String,
         bridge: Arc<dyn SyncHubBridge>,
+    ) -> Self {
+        Self::with_checkout_gate(state_dir, repo, workspace, bridge, CheckoutGate::default())
+    }
+
+    pub fn with_checkout_gate(
+        state_dir: PathBuf,
+        repo: PathBuf,
+        workspace: String,
+        bridge: Arc<dyn SyncHubBridge>,
+        checkout_gate: CheckoutGate,
     ) -> Self {
         let directory = repository_sync_directory(&state_dir, &repo);
         let settings = RepositorySyncSettings::from_json(
@@ -495,7 +513,7 @@ impl RepositorySyncService {
                 in_flight: false,
                 stopped: false,
             })),
-            op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            checkout_gate,
         }
     }
 
@@ -504,6 +522,7 @@ impl RepositorySyncService {
     }
 
     pub fn stop(&self) {
+        self.checkout_gate.begin_shutdown();
         if let Ok(mut g) = self.inner.lock() {
             g.stopped = true;
         }
@@ -512,17 +531,27 @@ impl RepositorySyncService {
     /// Marks the service stopped and waits until any in-flight Git operation completes.
     pub async fn close(&self) {
         self.stop();
-        let _ = self.op_lock.lock().await;
+        self.checkout_gate.shutdown().await;
+    }
+
+    pub fn checkout_gate(&self) -> &CheckoutGate {
+        &self.checkout_gate
+    }
+
+    fn workspace(&self) -> String {
+        self.bridge
+            .active_workspace()
+            .unwrap_or_else(|| self.workspace.clone())
     }
 
     /// Acquires the repository operation lock so batch disk writers (such as
     /// `/api/key-replacements/apply`) cannot race with a Git fast-forward merge.
     /// Refuses new writes once shutdown begins.
-    pub async fn acquire_write_guard(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    pub async fn acquire_write_guard(&self) -> Option<CheckoutPermit<BatchWrite>> {
         if self.is_stopped() || self.bridge.is_closing() {
             return None;
         }
-        let guard = Arc::clone(&self.op_lock).lock_owned().await;
+        let guard = self.checkout_gate.batch_write().await?;
         if self.is_stopped() || self.bridge.is_closing() {
             return None;
         }
@@ -535,7 +564,7 @@ impl RepositorySyncService {
         ReviewSyncStatusResponse {
             status: guard.status.clone(),
             checkout,
-            workspace: self.workspace.clone(),
+            workspace: self.workspace(),
             busy: guard.in_flight
                 || guard
                     .pending_manual
@@ -589,7 +618,7 @@ impl RepositorySyncService {
         };
 
         let current = repository_snapshot(&self.repo)?;
-        if !current.same_checkout(expected) || current.branch != self.workspace {
+        if !current.same_checkout(expected) || current.branch != self.workspace() {
             return Err(
                 "Ветка или HEAD изменились. Повторите обновление и подтвердите текущую ветку."
                     .into(),
@@ -730,23 +759,22 @@ impl RepositorySyncService {
     }
 
     pub async fn tick(&self) -> Result<(), String> {
-        let Ok(op_guard) = Arc::clone(&self.op_lock).try_lock_owned() else {
+        let Some(op_guard) = self.checkout_gate.try_repository_sync() else {
             return Ok(());
         };
         self.run_owned_tick(op_guard).await
     }
 
     async fn tick_wait(&self) -> Result<(), String> {
-        let op_guard = Arc::clone(&self.op_lock).lock_owned().await;
+        let Some(op_guard) = self.checkout_gate.repository_sync().await else {
+            return Ok(());
+        };
         self.run_owned_tick(op_guard).await
     }
 
     /// Runs the tick inside a service-owned task so cancelling an external caller
-    /// cannot drop `op_lock` or leave `in_flight` wedged while Git is executing.
-    async fn run_owned_tick(
-        &self,
-        op_guard: tokio::sync::OwnedMutexGuard<()>,
-    ) -> Result<(), String> {
+    /// cannot release the checkout or leave `in_flight` wedged while Git is executing.
+    async fn run_owned_tick(&self, op_guard: CheckoutPermit<RepositorySync>) -> Result<(), String> {
         let svc = self.clone();
         let handle = tokio::spawn(async move {
             let _op_guard = op_guard;
@@ -956,7 +984,7 @@ impl RepositorySyncService {
             self.publish("blocked", Some(&checkout), Some("changed"), None, None);
             return Ok(());
         }
-        if checkout.branch != self.workspace || self.bridge.is_workspace_transitioning() {
+        if checkout.branch != self.workspace() || self.bridge.is_workspace_transitioning() {
             self.publish("blocked", Some(&checkout), Some("changed"), None, None);
             return Ok(());
         }
@@ -1308,7 +1336,7 @@ impl RepositorySyncService {
         if let Some(reason) = self.bridge.review_blocker_reason() {
             return Ok(reason);
         }
-        if has_pending_workspace_recovery(&self.state_dir, &self.repo, &self.workspace) {
+        if has_pending_workspace_recovery(&self.state_dir, &self.repo, &self.workspace()) {
             return Ok("recovery");
         }
         Ok("")

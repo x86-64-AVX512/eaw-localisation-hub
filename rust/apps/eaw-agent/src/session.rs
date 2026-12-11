@@ -257,8 +257,26 @@ async fn wait_shutdown_true(shutdown: &mut watch::Receiver<bool>) {
 pub async fn watch_agent_session_once(
     server: &str,
     token: &str,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> SessionWatchEvent {
+    watch_agent_session_once_observed(server, token, shutdown, None).await
+}
+
+pub(crate) async fn watch_agent_session_once_observed(
+    server: &str,
+    token: &str,
+    mut shutdown: watch::Receiver<bool>,
+    connected: Option<&std::sync::atomic::AtomicBool>,
+) -> SessionWatchEvent {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct ConnectionStatus<'a>(Option<&'a AtomicBool>);
+    impl Drop for ConnectionStatus<'_> {
+        fn drop(&mut self) {
+            if let Some(connected) = self.0 {
+                connected.store(false, Ordering::Release);
+            }
+        }
+    }
     if *shutdown.borrow() {
         return SessionWatchEvent::Disconnected;
     }
@@ -294,6 +312,10 @@ pub async fn watch_agent_session_once(
             }
         }
     };
+    if let Some(connected) = connected {
+        connected.store(true, Ordering::Release);
+    }
+    let _status = ConnectionStatus(connected);
 
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     heartbeat.tick().await; // consume initial immediate tick
