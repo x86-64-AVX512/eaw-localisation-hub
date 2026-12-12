@@ -264,7 +264,7 @@ pub fn close_for_update(exe: &std::path::Path) -> Result<()> {
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let p = crate::desktop::Process::open(pid)?;
-        if p.image()?.as_os_str().eq_ignore_ascii_case(exe.as_os_str()) {
+        if crate::desktop::same_image_path(&p.image()?, exe) {
             PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))?;
             if !p.wait(15000)? {
                 return Err(ERROR_TIMEOUT.to_hresult().into());

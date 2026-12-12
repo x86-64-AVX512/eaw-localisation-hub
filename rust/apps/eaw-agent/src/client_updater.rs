@@ -256,33 +256,30 @@ fn finish(process: &Process, timeout: u32) -> Result<()> {
     Ok(())
 }
 
+fn matches_start(at: &str, ticks: u64) -> bool {
+    const UNIX_EPOCH_TICKS: i128 = 621_355_968_000_000_000;
+    let start_ns = (i128::from(ticks) - UNIX_EPOCH_TICKS) * 100;
+    at.parse::<jiff::Timestamp>().is_ok_and(|stamp| {
+        stamp.as_nanosecond().abs_diff(start_ns) <= Duration::from_secs(10).as_nanos()
+    })
+}
+
 async fn stop(root: &Path, state: &Path, owner: Option<&Process>) -> Result<()> {
-    for review in desktop::processes_at(&root.join("review/EaWReview.exe"))? {
+    for review in desktop::processes_at(&root.join("review").join("EaWReview.exe"))? {
         finish(&review, 3000)?;
     }
     let file = state.join("agent-instance.json");
     if file.try_exists()? {
         let raw = fs::read(file)?;
-        let record: serde_json::Value =
-            serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))?;
+        let record: serde_json::Value = crate::instance_registry::parse_record(&raw)?;
         let pid = u32::try_from(record["pid"].as_u64().ok_or("Missing Agent PID")?)?;
         if let Some(p) = Process::if_running(pid)? {
             let image = p.image()?;
-            let matches = |n: &str| {
-                image
-                    .as_os_str()
-                    .eq_ignore_ascii_case(root.join(n).as_os_str())
-            };
-            let start = SystemTime::UNIX_EPOCH
-                + Duration::from_micros((p.started_ticks()? - 621355968000000000) / 10);
+            let matches = |n: &str| desktop::same_image_path(&image, &root.join(n));
             let at = record["startedAt"]
                 .as_str()
                 .ok_or("Missing Agent timestamp")?;
-            let valid = start - Duration::from_secs(10)..=start + Duration::from_secs(10);
-            if at.len() != 24
-                || at < crate::format_utc_iso(*valid.start()).as_str()
-                || at > crate::format_utc_iso(*valid.end()).as_str()
-            {
+            if !matches_start(at, p.started_ticks()?) {
                 return Err("Agent PID changed".into());
             }
             if matches("node.exe") {
@@ -381,6 +378,41 @@ async fn update(
     owner: Option<&Process>,
     fetch: impl Future<Output = Result<Vec<Release>>>,
 ) -> Result<()> {
+    let mut stopped = false;
+    let result = perform_update(root, installed_version, status, owner, fetch, &mut stopped).await;
+    finish_update(status, installed_version, result, || {
+        if stopped && root.join("scripts/start-agent-ui.ps1").is_file() {
+            desktop_commands::settings(root, &["-AfterUpdate"])?;
+        }
+        Ok(())
+    })
+}
+
+fn finish_update(
+    status: &Status<'_>,
+    version: &str,
+    result: Result<()>,
+    reopen: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    // Success and cancellation already have a terminal record. Publish errors
+    // before starting the panel, which reads the file immediately on startup.
+    if let Err(e) = &result {
+        status.report("error", &e.to_string(), version, 0, 0)?;
+    }
+    if let Err(e) = reopen() {
+        eprintln!("Could not reopen Agent settings: {e}");
+    }
+    result
+}
+
+async fn perform_update(
+    root: &Path,
+    installed_version: &str,
+    status: &Status<'_>,
+    owner: Option<&Process>,
+    fetch: impl Future<Output = Result<Vec<Release>>>,
+    stopped: &mut bool,
+) -> Result<()> {
     let cancelled = || status.report("cancelled", "Update cancelled", "", 0, 0);
     let signal = async {
         if tokio::signal::ctrl_c().await.is_err() {
@@ -425,15 +457,12 @@ async fn update(
     }
     status.report("installing", "Starting Setup", &s.version, 0, 0)?;
     stop(root, status.state, owner).await?;
+    *stopped = true;
     let args = format!(
         "/SILENT /SP- /NORESTART /RESTARTEXITCODE=3010 /CLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /DIR=\"{}\"",
         root.display()
     );
-    let result = desktop::run_setup(&path, &args);
-    if root.join("scripts/start-agent-ui.ps1").is_file() {
-        desktop_commands::settings(root, &["-AfterUpdate"])?;
-    }
-    match result? {
+    match desktop::run_setup(&path, &args)? {
         None | Some(2 | 5) => cancelled(),
         Some(0) if installed(root)? == s.version => {
             status.report("complete", "Client updated", &s.version, 0, 0)
@@ -534,11 +563,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         if install {
             fs::create_dir_all(&state)?;
         }
-        let result = update(&root, &v, &status, owner.as_ref(), releases()).await;
-        if let Err(e) = &result {
-            let _ = status.report("error", &e.to_string(), &v, 0, 0);
-        }
-        result
+        update(&root, &v, &status, owner.as_ref(), releases()).await
     }
     .await;
     if install
@@ -618,6 +643,62 @@ mod tests {
         let mut bad = release("v0.8.9F4", "0.8.9F4");
         bad.assets[0].browser_download_url = "https://example.org/setup.exe".into();
         assert!(select("0.8.9F3", &[bad]).is_err());
+    }
+
+    #[test]
+    fn instance_time_accepts_js_and_dotnet_precision_with_the_same_tolerance() {
+        let ticks = 621_355_968_001_234_567;
+        for at in [
+            "1970-01-01T00:00:00.123Z",
+            "1970-01-01T00:00:00.1234567Z",
+            "1970-01-01T03:00:00.1234567+03:00",
+            "1970-01-01T00:00:10.1234567Z",
+        ] {
+            assert!(matches_start(at, ticks), "{at}");
+        }
+        for at in [
+            "1970-01-01T00:00:10.1234568Z",
+            "1969-12-31T23:59:50.1234566Z",
+            "bad",
+        ] {
+            assert!(!matches_start(at, ticks), "{at}");
+        }
+    }
+
+    #[test]
+    fn panel_observes_terminal_status_and_cannot_overwrite_it() {
+        let dir = temp();
+        let status = Status {
+            state: &dir.0,
+            install: true,
+            json: false,
+        };
+        let stage = || {
+            serde_json::from_slice::<serde_json::Value>(
+                &fs::read(dir.0.join("update-status.json")).unwrap(),
+            )
+            .unwrap()["Stage"]
+                .clone()
+        };
+        for expected in ["complete", "cancelled", "error"] {
+            status
+                .report("installing", "Setup", "1.2.3F4", 0, 0)
+                .unwrap();
+            let result = if expected == "error" {
+                Err("Setup failed".into())
+            } else {
+                status.report(expected, "done", "1.2.3F4", 0, 0)
+            };
+            let mut opened = false;
+            let outcome = finish_update(&status, "1.2.3F4", result, || {
+                opened = true;
+                assert_eq!(stage(), expected);
+                Err("Panel failed".into())
+            });
+            assert!(opened);
+            assert_eq!(outcome.is_err(), expected == "error");
+            assert_eq!(stage(), expected);
+        }
     }
 
     #[test]

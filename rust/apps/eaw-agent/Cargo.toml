@@ -21,6 +21,7 @@ futures-util = "0.3"
 getrandom = "0.4"
 hex = "0.4"
 hmac = "0.12"
+jiff = { version = "1", default-features = false, features = ["std"] }
 indexmap = { version = "2", features = ["serde"] }
 notify = "8"
 rayon = "1"

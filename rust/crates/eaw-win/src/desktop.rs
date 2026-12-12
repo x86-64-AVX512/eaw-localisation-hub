@@ -137,6 +137,16 @@ impl Process {
     }
 }
 
+/// Compare native path components, not raw strings containing mixed separators.
+pub fn same_image_path(image: &Path, expected: &Path) -> bool {
+    let mut parts = expected.components();
+    image.components().all(|part| {
+        parts
+            .next()
+            .is_some_and(|other| part.as_os_str().eq_ignore_ascii_case(other.as_os_str()))
+    }) && parts.next().is_none()
+}
+
 pub fn processes_at(path: &Path) -> Result<Vec<Process>> {
     let mut ids = vec![0u32; 1024];
     loop {
@@ -155,10 +165,7 @@ pub fn processes_at(path: &Path) -> Result<Vec<Process>> {
     Ok(ids
         .into_iter()
         .filter_map(|id| Process::open(id).ok())
-        .filter(|p| {
-            p.image()
-                .is_ok_and(|image| image.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
-        })
+        .filter(|p| p.image().is_ok_and(|image| same_image_path(&image, path)))
         .collect())
 }
 
@@ -279,6 +286,21 @@ fn task_definition(name: Option<&str>, xml: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn image_paths_accept_mixed_separators_but_not_sibling_installs() {
+        let image = Path::new(r"C:\Программы\Hub\review\EaWReview.exe");
+        assert!(same_image_path(
+            image,
+            Path::new(r"c:\Программы\Hub\Review/EaWReview.exe")
+        ));
+        assert!(!same_image_path(
+            image,
+            Path::new(r"C:\Программы\Hub2\review\EaWReview.exe")
+        ));
+        assert!(!same_image_path(image, image.parent().unwrap()));
+        assert!(!same_image_path(image.parent().unwrap(), image));
+    }
+
     #[test]
     fn mutex_excludes_another_thread_and_process_identity_is_stable() {
         let pid = std::process::id();

@@ -27,8 +27,26 @@ pub struct AgentInstanceRegistration {
     pub record: AgentInstanceRecord,
 }
 
+pub(crate) fn parse_record<T: serde::de::DeserializeOwned>(raw: &[u8]) -> serde_json::Result<T> {
+    serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw))
+}
+
 pub fn instance_registry_path(state_dir: &Path) -> PathBuf {
     state_dir.join("agent-instance.json")
+}
+
+#[test]
+fn instance_with_or_without_utf8_bom() {
+    let json = r#"{"schema":1,"pid":42,"startedAt":"2026-12-12T12:00:00.1234567Z","server":"ws://localhost","repository":"repo","version":"1"}"#;
+    for prefix in ["", "\u{feff}"] {
+        let raw = format!("{prefix}{json}");
+        assert_eq!(
+            parse_record::<AgentInstanceRecord>(raw.as_bytes())
+                .unwrap()
+                .pid,
+            42
+        );
+    }
 }
 
 /// Acquires the OS-enforced exclusive lock for `state_dir`.
@@ -89,10 +107,10 @@ pub fn register_instance(
 
 /// Removes `agent-instance.json` only if it still belongs to this process and start time.
 pub fn unregister_instance(registration: &AgentInstanceRegistration) {
-    let Ok(raw) = fs::read_to_string(&registration.target) else {
+    let Ok(raw) = fs::read(&registration.target) else {
         return;
     };
-    let Ok(current) = serde_json::from_str::<AgentInstanceRecord>(&raw) else {
+    let Ok(current) = parse_record::<AgentInstanceRecord>(&raw) else {
         return;
     };
     if current.pid == registration.record.pid

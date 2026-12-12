@@ -132,7 +132,7 @@ impl Controller {
         } else if self.state.join("agent-instance.json").exists() {
             let raw = fs::read(self.state.join("agent-instance.json"))?;
             let record: crate::instance_registry::AgentInstanceRecord =
-                serde_json::from_slice(&raw)?;
+                crate::instance_registry::parse_record(&raw)?;
             if Process::if_running(record.pid)?.is_some() {
                 return Err("Agent is not ready for shutdown".into());
             }
