@@ -155,6 +155,7 @@ impl Controller {
         &mut self,
         deadline: Instant,
         interrupt_on_window_close: Option<Arc<AtomicBool>>,
+        allow_other_installation: bool,
     ) -> Result<()> {
         // Always verify installation ownership via inspect_registered_agent first
         // so a dev tray never shuts down an installed Agent (or vice versa).
@@ -162,6 +163,9 @@ impl Controller {
             match desktop_commands::inspect_registered_agent(&self.state, &self.exe, None).await? {
                 RegisteredAgent::None => return Ok(()),
                 RegisteredAgent::LegacyNode { .. } | RegisteredAgent::OtherInstallation => {
+                    if allow_other_installation {
+                        return Ok(());
+                    }
                     return Err("Another installation owns the Agent".into());
                 }
                 RegisteredAgent::Native { pid, process } => {
@@ -241,8 +245,12 @@ impl Controller {
             }
             Action::Start => self.start(exit_rx, handled_seq).await?,
             Action::Stop => {
-                self.stop(Instant::now() + EXIT_BUDGET, Some(window_close_pending))
-                    .await?
+                self.stop(
+                    Instant::now() + EXIT_BUDGET,
+                    Some(window_close_pending),
+                    false,
+                )
+                .await?
             }
             Action::Exit => {}
         }
@@ -276,7 +284,7 @@ impl Controller {
             self.close_panel_best_effort();
             return Ok(());
         }
-        let stop_result = self.stop(deadline, None).await;
+        let stop_result = self.stop(deadline, None, true).await;
         if stop_result.is_ok() {
             self.close_panel_best_effort();
         }
@@ -286,9 +294,10 @@ impl Controller {
 
 async fn run_worker<RunAction, ActionFut, RunExit, ExitFut>(
     mut actions: mpsc::Receiver<Action>,
-    mut exit_rx: watch::Receiver<ExitSignal>,
+    exit_tx: watch::Sender<ExitSignal>,
     reply: mpsc::Sender<Reply>,
     should_exit: Arc<AtomicBool>,
+    window_close_pending: Arc<AtomicBool>,
     mut run_action: RunAction,
     mut run_exit: RunExit,
 ) where
@@ -297,6 +306,7 @@ async fn run_worker<RunAction, ActionFut, RunExit, ExitFut>(
     RunExit: FnMut(ExitMode, Instant) -> ExitFut,
     ExitFut: Future<Output = Result<()>>,
 {
+    let mut exit_rx = exit_tx.subscribe();
     let mut handled_seq = 0u64;
     loop {
         let signal = *exit_rx.borrow_and_update();
@@ -310,6 +320,19 @@ async fn run_worker<RunAction, ActionFut, RunExit, ExitFut>(
                     break;
                 }
                 Err(e) => {
+                    // Reset exit state if no newer exit request arrived while we ran,
+                    // so subsequent Stop actions wait normally and future exit retries
+                    // receive a fresh deadline.
+                    exit_tx.send_if_modified(|s| {
+                        if s.seq == handled_seq {
+                            s.mode = ExitMode::None;
+                            s.requested_at = None;
+                            window_close_pending.store(false, Ordering::Release);
+                            true
+                        } else {
+                            false
+                        }
+                    });
                     let _ = reply.try_send(Reply::Notify(e.to_string()));
                     continue;
                 }
@@ -380,7 +403,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }));
     let (send, actions) = mpsc::channel(8);
     let (reply, mut replies) = mpsc::channel(8);
-    let (exit_tx, exit_rx) = watch::channel(ExitSignal {
+    let (exit_tx, _exit_rx) = watch::channel(ExitSignal {
         seq: 0,
         mode: ExitMode::None,
         requested_at: None,
@@ -389,17 +412,20 @@ pub fn run(args: &[String]) -> Result<()> {
     let window_close_pending = Arc::new(AtomicBool::new(false));
     let worker_exit = Arc::clone(&should_exit);
     let worker_wc = Arc::clone(&window_close_pending);
+    let worker_exit_tx = exit_tx.clone();
     let worker = tokio::spawn(async move {
         let ctrl_action = Arc::clone(&controller);
         let ctrl_exit = Arc::clone(&controller);
+        let action_wc = Arc::clone(&worker_wc);
         run_worker(
             actions,
-            exit_rx,
+            worker_exit_tx,
             reply,
             worker_exit,
+            worker_wc,
             move |action, mut rx, seq| {
                 let ctrl = Arc::clone(&ctrl_action);
-                let wc = Arc::clone(&worker_wc);
+                let wc = Arc::clone(&action_wc);
                 async move { ctrl.lock().await.handle(action, &mut rx, seq, wc).await }
             },
             move |mode, requested_at| {
@@ -483,7 +509,7 @@ mod tests {
     async fn window_close_bypasses_full_queue_and_cancels_running_action() {
         let (send, actions) = mpsc::channel(2);
         let (reply, mut replies) = mpsc::channel(8);
-        let (exit_tx, exit_rx) = watch::channel(ExitSignal {
+        let (exit_tx, _exit_rx) = watch::channel(ExitSignal {
             seq: 0,
             mode: ExitMode::None,
             requested_at: None,
@@ -498,9 +524,10 @@ mod tests {
 
         let worker = tokio::spawn(run_worker(
             actions,
-            exit_rx,
+            exit_tx.clone(),
             reply,
             Arc::clone(&should_exit),
+            Arc::new(AtomicBool::new(false)),
             move |_action, mut rx, seq| {
                 let started = Arc::clone(&started_flag);
                 let count = Arc::clone(&action_count_worker);
@@ -547,7 +574,7 @@ mod tests {
     async fn menu_exit_notifies_on_live_agent_error_then_allows_retry_and_window_close() {
         let (_send, actions) = mpsc::channel(2);
         let (reply, mut replies) = mpsc::channel(8);
-        let (exit_tx, exit_rx) = watch::channel(ExitSignal {
+        let (exit_tx, _exit_rx) = watch::channel(ExitSignal {
             seq: 0,
             mode: ExitMode::None,
             requested_at: None,
@@ -556,11 +583,13 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let attempts_worker = Arc::clone(&attempts);
 
+        let wc = Arc::new(AtomicBool::new(false));
         let worker = tokio::spawn(run_worker(
             actions,
-            exit_rx,
+            exit_tx.clone(),
             reply,
             Arc::clone(&should_exit),
+            Arc::clone(&wc),
             |_, _, _| async { Ok(()) },
             move |mode, _requested_at| {
                 let attempts = Arc::clone(&attempts_worker);
@@ -613,7 +642,7 @@ mod tests {
         };
         // Corrupt JSON must not block tray stop/exit.
         fs::write(dir.join("agent-instance.json"), "{broken").unwrap();
-        ctrl.stop(Instant::now() + Duration::from_secs(1), None)
+        ctrl.stop(Instant::now() + Duration::from_secs(1), None, false)
             .await
             .unwrap();
 
@@ -624,10 +653,160 @@ mod tests {
             "startedAt": "2000-01-01T00:00:00.000Z"
         });
         fs::write(dir.join("agent-instance.json"), stale.to_string()).unwrap();
-        ctrl.stop(Instant::now() + Duration::from_secs(1), None)
+        ctrl.stop(Instant::now() + Duration::from_secs(1), None, false)
             .await
             .unwrap();
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_window_close_resets_state_and_gives_next_attempt_a_fresh_deadline() {
+        let (_send, actions) = mpsc::channel(2);
+        let (reply, mut replies) = mpsc::channel(8);
+        let (exit_tx, exit_rx) = watch::channel(ExitSignal {
+            seq: 0,
+            mode: ExitMode::None,
+            requested_at: None,
+        });
+        let should_exit = Arc::new(AtomicBool::new(false));
+        let wc = Arc::new(AtomicBool::new(false));
+        let seen_times = Arc::new(tokio::sync::Mutex::new(Vec::<Instant>::new()));
+        let seen_worker = Arc::clone(&seen_times);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_worker = Arc::clone(&attempts);
+
+        let worker = tokio::spawn(run_worker(
+            actions,
+            exit_tx.clone(),
+            reply,
+            Arc::clone(&should_exit),
+            Arc::clone(&wc),
+            |_, _, _| async { Ok(()) },
+            move |_mode, requested_at| {
+                let seen = Arc::clone(&seen_worker);
+                let attempts = Arc::clone(&attempts_worker);
+                async move {
+                    seen.lock().await.push(requested_at);
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err("Agent is still starting".into())
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        ));
+
+        let old_time = Instant::now() - Duration::from_secs(30);
+        wc.store(true, Ordering::Release);
+        exit_tx.send_modify(|s| {
+            s.seq += 1;
+            s.mode = ExitMode::WindowClose;
+            s.requested_at = Some(old_time);
+        });
+        let first = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+            .await
+            .unwrap();
+        assert!(matches!(first, Some(Reply::Notify(_))));
+        // Failed WM_CLOSE must clear window_close_pending and reset mode/requested_at.
+        assert!(!wc.load(Ordering::Acquire));
+        assert_eq!(exit_rx.borrow().mode, ExitMode::None);
+        assert!(exit_rx.borrow().requested_at.is_none());
+
+        // Subsequent WM_CLOSE receives a fresh requested_at timestamp and exits cleanly.
+        wc.store(true, Ordering::Release);
+        let fresh = Instant::now();
+        exit_tx.send_modify(|s| {
+            s.seq += 1;
+            if s.mode != ExitMode::WindowClose {
+                s.requested_at = Some(fresh);
+            }
+            s.mode = ExitMode::WindowClose;
+        });
+        tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(should_exit.load(Ordering::Acquire));
+        let recorded = seen_times.lock().await;
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[1] > recorded[0]);
+    }
+
+    #[tokio::test]
+    async fn exit_allows_closing_tray_when_another_installation_owns_agent() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let ticks = Process::open_query_sync(pid)
+            .unwrap()
+            .started_ticks()
+            .unwrap();
+        let unix_ns = (i128::from(ticks) - 621_355_968_000_000_000) * 100;
+        let started_at = jiff::Timestamp::from_nanosecond(unix_ns)
+            .unwrap()
+            .to_string();
+        // Copy current test binary as "eaw-agent.exe" in another dir isn't possible for live PID,
+        // so verify directly via inspect_registered_agent semantics: a matching eaw-agent.exe
+        // in another dir returns OtherInstallation when filename is eaw-agent.exe; here we check
+        // allow_other_installation behavior on stop vs exit with a mock session pointing to current PID
+        // at a different path.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "a".repeat(43);
+        let session = serde_json::json!({
+            "schema": 1,
+            "pid": pid,
+            "origin": format!("http://127.0.0.1:{port}"),
+            "token": token,
+            "repository": dir.to_string_lossy(),
+            "workspace": "main"
+        });
+        fs::write(dir.join("review-session.json"), session.to_string()).unwrap();
+        let token_probe = token.clone();
+        let app = axum::Router::new().route(
+            crate::review_host::OWNER_PROBE_PATH,
+            axum::routing::head(
+                move |axum::extract::Query(params): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| {
+                    let token = token_probe.clone();
+                    async move {
+                        let nonce = params.get("nonce").map(String::as_str).unwrap_or_default();
+                        let proof = crate::review_host::review_owner_proof(&token, nonce);
+                        (
+                            axum::http::StatusCode::NO_CONTENT,
+                            [("X-EaW-Review-Owner", proof)],
+                        )
+                    }
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        // Also write instance record for completeness (non-matching filename falls back to live_session).
+        let inst = serde_json::json!({"schema": 1, "pid": pid, "startedAt": started_at});
+        fs::write(dir.join("agent-instance.json"), inst.to_string()).unwrap();
+
+        let mut ctrl = Controller {
+            exe: dir.join("other-install/eaw-agent.exe"),
+            root: dir.clone(),
+            state: dir.clone(),
+            panel: None,
+            starting_child: None,
+        };
+        // Stop must refuse to shut down another installation's Agent.
+        let err = ctrl
+            .stop(Instant::now() + Duration::from_secs(1), None, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Another installation"));
+
+        // Exit must still allow this tray to close without touching the other Agent.
+        ctrl.handle_exit(ExitMode::Menu, Instant::now())
+            .await
+            .unwrap();
+
+        server.abort();
         fs::remove_dir_all(&dir).unwrap();
     }
 

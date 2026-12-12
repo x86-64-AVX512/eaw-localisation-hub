@@ -111,25 +111,51 @@ async fn main() -> ExitCode {
         }
     };
 
-    let _lock = match acquire_instance_lock(&options.state) {
-        Ok(lock) => lock,
-        Err(err) => {
-            eprintln!("[agent] {err}");
+    // Serialize startup lock/registration against the client updater's stop gate so
+    // no Agent (whether launched natively or via PowerShell) can start during an update.
+    let (_lock, registration) = {
+        let _start_gate = match eaw_win::desktop::MutexGuard::acquire_timeout(
+            eaw_agent::AGENT_START_GATE_MUTEX,
+            5000,
+        ) {
+            Ok(Some(gate)) => gate,
+            Ok(None) => {
+                eprintln!("[agent] Timed out waiting for client update gate");
+                return ExitCode::FAILURE;
+            }
+            Err(err) => {
+                eprintln!("[agent] Failed to acquire startup gate: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if eaw_win::desktop::NamedEvent::is_open_and_signaled(eaw_agent::UPDATE_STOPPING_EVENT) {
+            eprintln!("[agent] Client update in progress; refusing to start");
             return ExitCode::FAILURE;
         }
-    };
-
-    let registration = match register_instance(
-        &options.state,
-        &options.server,
-        &options.repo,
-        DISPLAY_VERSION,
-    ) {
-        Ok(reg) => reg,
-        Err(err) => {
-            eprintln!("[agent] failed to register instance: {err}");
+        let lock = match acquire_instance_lock(&options.state) {
+            Ok(lock) => lock,
+            Err(err) => {
+                eprintln!("[agent] {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if eaw_win::desktop::NamedEvent::is_open_and_signaled(eaw_agent::UPDATE_STOPPING_EVENT) {
+            eprintln!("[agent] Client update in progress; refusing to start");
             return ExitCode::FAILURE;
         }
+        let registration = match register_instance(
+            &options.state,
+            &options.server,
+            &options.repo,
+            DISPLAY_VERSION,
+        ) {
+            Ok(reg) => reg,
+            Err(err) => {
+                eprintln!("[agent] failed to register instance: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        (lock, registration)
     };
 
     println!("[agent] EaW Localisation Hub {DISPLAY_VERSION} (native Rust core)");

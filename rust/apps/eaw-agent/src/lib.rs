@@ -20,7 +20,7 @@ pub mod codex;
 pub mod config;
 pub mod crdt;
 mod desktop_commands;
-pub use desktop_commands::install_codex;
+pub use desktop_commands::{AGENT_START_GATE_MUTEX, UPDATE_STOPPING_EVENT, install_codex};
 pub mod diff_cache;
 mod document;
 mod document_actions;

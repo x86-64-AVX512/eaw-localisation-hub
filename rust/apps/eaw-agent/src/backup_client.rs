@@ -538,19 +538,21 @@ fn scheduled_xml(
     ))
 }
 
-fn server_backup_prefix(normalized_base: &str) -> String {
+fn server_backup_tag(normalized_base: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(normalized_base.as_bytes());
-    format!("eaw-hub-{}-", hex::encode(&digest[..4]))
+    hex::encode(&digest[..4])
 }
 
-fn rotate(
-    dir: &Path,
-    new: &Path,
-    prefix: &str,
-    keep: usize,
-    allow_delete: bool,
-) -> std::io::Result<usize> {
+fn server_backup_prefix(normalized_base: &str) -> String {
+    format!("eaw-hub-{}-", server_backup_tag(normalized_base))
+}
+
+fn empty_server_backup_prefix(normalized_base: &str) -> String {
+    format!("eaw-hub-empty-{}-", server_backup_tag(normalized_base))
+}
+
+fn rotate(dir: &Path, new: &Path, prefix: &str, keep: usize) -> std::io::Result<usize> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -563,9 +565,6 @@ fn rotate(
         {
             files.push((entry.metadata()?.modified()?, entry.path()));
         }
-    }
-    if !allow_delete {
-        return Ok(files.len() + 1);
     }
     files.sort_unstable_by(|a, b| b.cmp(a));
     for (_, path) in files.iter().skip(keep - 1) {
@@ -635,10 +634,8 @@ pub async fn managed(args: &[String], schedule: bool) -> crate::desktop_commands
     eaw_win::desktop::detach_private_console();
     let prefix = server_backup_prefix(&normalized_base);
     let stamp = format_utc_iso(SystemTime::now()).replace(':', "-");
-    let output = dest.join(format!(
-        "{prefix}{stamp}-{}.eawhub.enc",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let output = dest.join(format!("{prefix}{stamp}-{unique}.eawhub.enc"));
     let options = BackupOptions {
         server: server.into(),
         token,
@@ -651,11 +648,16 @@ pub async fn managed(args: &[String], schedule: bool) -> crate::desktop_commands
     let _guard = eaw_win::desktop::MutexGuard::acquire(r"Local\EaWHubBackupRun")?
         .ok_or("Backup is already running")?;
     let (mut result, file_count) = execute(options).await?;
-    // Never rotate away older non-empty backups when the server returns an empty manifest.
-    let allow_delete = file_count > 0;
-    result["retained"] = rotate(&dest, &output, &prefix, keep as usize, allow_delete)?.into();
-    if !allow_delete {
+    if file_count == 0 {
+        // Store empty manifests under a separate prefix so they never displace
+        // meaningful backups during subsequent rotations.
+        let empty_prefix = empty_server_backup_prefix(&normalized_base);
+        let empty_output = dest.join(format!("{empty_prefix}{stamp}-{unique}.eawhub.enc"));
+        fs::rename(&output, &empty_output)?;
+        result["backup"] = empty_output.to_string_lossy().into();
         result["rotationSkippedEmpty"] = true.into();
+    } else {
+        result["retained"] = rotate(&dest, &output, &prefix, keep as usize)?.into();
     }
     println!("{result}");
     Ok(())
@@ -719,26 +721,30 @@ mod managed_tests {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&dir).unwrap();
         let prefix_a = server_backup_prefix("https://server-a.example");
+        let empty_prefix_a = empty_server_backup_prefix("https://server-a.example");
         let prefix_b = server_backup_prefix("https://server-b.example");
         assert_ne!(prefix_a, prefix_b);
+        assert!(!empty_prefix_a.starts_with(&prefix_a));
 
-        let old_a = dir.join(format!("{prefix_a}2026-01-01.eawhub.enc"));
-        let new_a = dir.join(format!("{prefix_a}2026-01-02.eawhub.enc"));
+        let a1 = dir.join(format!("{prefix_a}2026-01-01.eawhub.enc"));
+        let empty_b = dir.join(format!("{empty_prefix_a}2026-01-02.eawhub.enc"));
+        let a2 = dir.join(format!("{prefix_a}2026-01-03.eawhub.enc"));
         let only_b = dir.join(format!("{prefix_b}2026-01-01.eawhub.enc"));
         let legacy = dir.join("eaw-hub-2025-12-31T00-00-00.000Z.eawhub.enc");
         let unrelated = dir.join("keep.txt");
-        for path in [&old_a, &new_a, &only_b, &legacy, &unrelated] {
+        for path in [&a1, &empty_b, &a2, &only_b, &legacy, &unrelated] {
             fs::write(path, "data").unwrap();
         }
 
-        // Empty manifest skips deletion so old_a is preserved.
-        assert_eq!(rotate(&dir, &new_a, &prefix_a, 1, false).unwrap(), 2);
-        assert!(old_a.exists() && new_a.exists());
+        // With keep=2, an empty backup saved under empty_prefix_a must NOT displace a1 when a2 arrives.
+        assert_eq!(rotate(&dir, &a2, &prefix_a, 2).unwrap(), 2);
+        assert!(a1.exists() && a2.exists() && empty_b.exists());
 
-        // Non-empty manifest rotates only server A's older backup; server B, legacy, and unrelated remain.
-        assert_eq!(rotate(&dir, &new_a, &prefix_a, 1, true).unwrap(), 1);
-        assert!(new_a.exists());
-        assert!(!old_a.exists());
+        // With keep=1, only server A's older meaningful backup a1 is removed; empty_b, server B, legacy and unrelated remain.
+        assert_eq!(rotate(&dir, &a2, &prefix_a, 1).unwrap(), 1);
+        assert!(a2.exists());
+        assert!(!a1.exists());
+        assert!(empty_b.exists());
         assert!(only_b.exists());
         assert!(legacy.exists());
         assert!(unrelated.exists());

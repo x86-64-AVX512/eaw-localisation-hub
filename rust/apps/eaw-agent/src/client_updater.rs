@@ -1,6 +1,6 @@
 //! GitHub release selection, bounded download and explicit Inno Setup handoff.
 use crate::desktop_commands::{
-    self, CREATE_NO_WINDOW, RegisteredAgent, Result, UPDATE_STOPPING_EVENT,
+    self, AGENT_START_GATE_MUTEX, CREATE_NO_WINDOW, RegisteredAgent, Result, UPDATE_STOPPING_EVENT,
 };
 use eaw_win::desktop::{self, MutexGuard, NamedEvent, Process};
 use reqwest::{Client, StatusCode, redirect::Policy};
@@ -347,14 +347,16 @@ async fn stop(
             return Err("Another installation owns the Agent".into());
         }
     }
+    // Close the confirmed owner (which in Stage 3C may itself be an `eaw-agent.exe`
+    // control-panel process) BEFORE the final check for remaining installation binaries.
+    *stopped = true;
+    if let Some(owner) = owner {
+        finish(owner, 5000)?;
+    }
     // Confirm no unregistered `eaw-agent.exe` from this installation remains running
     // before launching Setup.
     if !desktop::processes_at(&installed_agent)?.is_empty() {
         return Err("Desktop Agent is still running in this installation".into());
-    }
-    *stopped = true;
-    if let Some(owner) = owner {
-        finish(owner, 5000)?;
     }
     Ok(())
 }
@@ -425,7 +427,7 @@ async fn update(
     installed_version: &str,
     status: &Status<'_>,
     owner: Option<&Process>,
-    cancel_event: Option<&NamedEvent>,
+    cancel_event: Option<NamedEvent>,
     fetch: impl Future<Output = Result<Vec<Release>>>,
 ) -> Result<()> {
     let mut stopped = false;
@@ -469,72 +471,88 @@ async fn perform_update(
     installed_version: &str,
     status: &Status<'_>,
     owner: Option<&Process>,
-    cancel_event: Option<&NamedEvent>,
+    cancel_event: Option<NamedEvent>,
     fetch: impl Future<Output = Result<Vec<Release>>>,
     stopped: &mut bool,
 ) -> Result<()> {
     let cancelled = || status.report("cancelled", "Update cancelled", "", 0, 0);
-    let signal = async {
-        let ctrl_c = async {
-            if tokio::signal::ctrl_c().await.is_err() {
-                std::future::pending::<()>().await
-            }
-        };
-        let named = async {
-            let Some(ev) = cancel_event else {
-                std::future::pending::<()>().await;
-                return;
+    let cancel_ref = cancel_event.as_ref();
+    let (s, path, _image, _work) = {
+        let signal = async {
+            let ctrl_c = async {
+                if tokio::signal::ctrl_c().await.is_err() {
+                    std::future::pending::<()>().await
+                }
             };
-            while !ev.is_signaled() {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            let named = async {
+                let Some(ev) = cancel_ref else {
+                    std::future::pending::<()>().await;
+                    return;
+                };
+                while !ev.is_signaled() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            tokio::select! {
+                () = ctrl_c => {}
+                () = named => {}
             }
         };
-        tokio::select! {
-            () = ctrl_c => {}
-            () = named => {}
+        tokio::pin!(signal);
+        if cancel_ref.is_some_and(NamedEvent::is_signaled) {
+            return cancelled();
         }
-    };
-    tokio::pin!(signal);
-    if cancel_event.is_some_and(NamedEvent::is_signaled) {
-        return cancelled();
-    }
-    if status.install {
-        status.report(
-            "checking",
-            "Checking GitHub Releases",
-            installed_version,
-            0,
-            0,
-        )?;
-    }
-    let Some(list) = cancellable(fetch, &mut signal).await? else {
-        return cancelled();
-    };
-    let Some(s) = select(installed_version, &list)? else {
-        return status.report("current", "No newer release", installed_version, 0, 0);
-    };
-    if !status.install {
-        return status.report("available", "Update available", &s.version, 0, 0);
-    }
-    let updates = status.state.join("updates");
-    fs::create_dir_all(&updates)?;
-    let dir = updates.join(Uuid::new_v4().simple().to_string());
-    fs::create_dir(&dir)?;
-    let work = Work(dir);
-    let Some((path, _image)) = cancellable(download(status, &s, &work.0), &mut signal).await?
-    else {
-        return cancelled();
+        if status.install {
+            status.report(
+                "checking",
+                "Checking GitHub Releases",
+                installed_version,
+                0,
+                0,
+            )?;
+        }
+        let Some(list) = cancellable(fetch, &mut signal).await? else {
+            return cancelled();
+        };
+        let Some(s) = select(installed_version, &list)? else {
+            return status.report("current", "No newer release", installed_version, 0, 0);
+        };
+        if !status.install {
+            return status.report("available", "Update available", &s.version, 0, 0);
+        }
+        let updates = status.state.join("updates");
+        fs::create_dir_all(&updates)?;
+        let dir = updates.join(Uuid::new_v4().simple().to_string());
+        fs::create_dir(&dir)?;
+        let work = Work(dir);
+        let Some((path, image)) = cancellable(download(status, &s, &work.0), &mut signal).await?
+        else {
+            return cancelled();
+        };
+        (s.version, path, image, work)
     };
     if let Some(p) = owner
         && p.wait(0)?
     {
         return cancelled();
     }
+    // Re-check cancellation right before crossing the point-of-no-return into
+    // `installing` (covers late --cancel signals during final SHA-256 verification).
+    if cancel_event.as_ref().is_some_and(NamedEvent::is_signaled) {
+        return cancelled();
+    }
     if installed(root)? != installed_version {
         return Err("Installation changed while downloading".into());
     }
-    status.report("installing", "Starting Setup", &s.version, 0, 0)?;
-    let _stopping_gate = NamedEvent::create(UPDATE_STOPPING_EVENT, true, true)?;
+    // Close the cancel event once installation begins so subsequent `--cancel`
+    // requests clearly report that cancellation is no longer possible.
+    drop(cancel_event);
+    status.report("installing", "Starting Setup", &s, 0, 0)?;
+    let _stopping_gate = {
+        let _start_gate = MutexGuard::acquire_timeout(AGENT_START_GATE_MUTEX, 5000)?
+            .ok_or("Timed out waiting for Agent startup gate")?;
+        NamedEvent::create(UPDATE_STOPPING_EVENT, true, true)?
+    };
     stop(root, status.state, owner, stopped).await?;
     let args = format!(
         "/SILENT /SP- /NORESTART /RESTARTEXITCODE=3010 /CLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /DIR=\"{}\"",
@@ -542,13 +560,11 @@ async fn perform_update(
     );
     match desktop::run_setup(&path, &args)? {
         None | Some(2 | 5) => cancelled(),
-        Some(0) if installed(root)? == s.version => {
-            status.report("complete", "Client updated", &s.version, 0, 0)
-        }
-        Some(3010) if installed(root)? == s.version => status.report(
+        Some(0) if installed(root)? == s => status.report("complete", "Client updated", &s, 0, 0),
+        Some(3010) if installed(root)? == s => status.report(
             "restart-required",
             "Client updated; restart Windows to finish",
-            &s.version,
+            &s,
             0,
             0,
         ),
@@ -559,6 +575,10 @@ async fn perform_update(
 
 fn cancel_event_name(id: Uuid) -> String {
     format!(r"Local\EaWHubClientUpdateCancel-{id}")
+}
+
+fn ready_event_name(id: Uuid) -> String {
+    format!(r"Local\EaWHubClientUpdateReady-{id}")
 }
 
 struct WorkerCleanupGuard {
@@ -658,6 +678,9 @@ pub async fn run(args: &[String]) -> Result<()> {
                 serde_json::json!({ "OperationId": id.to_string(), "Signaled": signaled })
             );
         }
+        if !signaled {
+            return Err("Update operation is not active or can no longer be cancelled".into());
+        }
         return Ok(());
     }
     let install = mode.ok_or("Specify --check, --install, or --cancel <uuid>")?;
@@ -699,6 +722,11 @@ pub async fn run(args: &[String]) -> Result<()> {
         && cur == inst
     {
         let _ = installed(&root)?;
+        let op_id = operation_id.ok_or("Missing operation ID")?;
+        // Hold the cancel event continuously from before worker spawn until the
+        // worker confirms it has opened its own handle (zero window for missed --cancel).
+        let _cancel_hold = NamedEvent::create(&cancel_event_name(op_id), false, false)?;
+        let ready_ev = NamedEvent::create(&ready_event_name(op_id), false, false)?;
         fs::create_dir_all(&state)?;
         let copy = worker(&state, Uuid::new_v4());
         if let Err(e) = fs::copy(&exe, &copy) {
@@ -709,16 +737,27 @@ pub async fn run(args: &[String]) -> Result<()> {
         cmd.creation_flags(CREATE_NO_WINDOW)
             .arg("update")
             .args(args);
-        if !opts.contains_key("--operation-id")
-            && let Some(op_id) = operation_id
-        {
+        if !opts.contains_key("--operation-id") {
             cmd.args(["--operation-id", &op_id.to_string()]);
         }
-        if let Err(e) = cmd.spawn() {
-            let _ = fs::remove_file(&copy);
-            return Err(e.into());
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = fs::remove_file(&copy);
+                return Err(e.into());
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_ev.wait_ms(50)? {
+            if child.try_wait()?.is_some() {
+                let _ = fs::remove_file(&copy);
+                return Err("Update worker exited before initializing".into());
+            }
+            if Instant::now() >= deadline {
+                return Err("Update worker did not initialize in time".into());
+            }
         }
-        if json && let Some(op_id) = operation_id {
+        if json {
             let status = Status {
                 state: &state,
                 install: false,
@@ -729,6 +768,15 @@ pub async fn run(args: &[String]) -> Result<()> {
         }
         return Ok(());
     }
+    // Open the worker's own handle to the cancel event BEFORE signalling ready to the
+    // parent so ownership is continuous even if the mutex is busy or initialization fails.
+    let cancel_event = if let Some(op_id) = operation_id {
+        let ev = NamedEvent::create(&cancel_event_name(op_id), false, false)?;
+        let _ = NamedEvent::signal_existing(&ready_event_name(op_id));
+        Some(ev)
+    } else {
+        None
+    };
     let status = Status {
         state: &state,
         install,
@@ -744,7 +792,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         fs::create_dir_all(&state)?;
         sweep_stale_workers(&state, &exe);
     }
-    let init = (|| -> Result<(String, Option<Process>, Option<NamedEvent>)> {
+    let init = (|| -> Result<(String, Option<Process>)> {
         let v = installed(&root)?;
         let owner = if !install {
             None
@@ -764,14 +812,9 @@ pub async fn run(args: &[String]) -> Result<()> {
                 _ => return Err("Specify both owner PID and start ticks".into()),
             }
         };
-        let cancel_event = if let Some(op_id) = operation_id {
-            Some(NamedEvent::create(&cancel_event_name(op_id), false, false)?)
-        } else {
-            None
-        };
-        Ok((v, owner, cancel_event))
+        Ok((v, owner))
     })();
-    let (v, owner, cancel_event) = match init {
+    let (v, owner) = match init {
         Ok(ready) => ready,
         Err(err) => {
             if install {
@@ -780,15 +823,7 @@ pub async fn run(args: &[String]) -> Result<()> {
             return Err(err);
         }
     };
-    update(
-        &root,
-        &v,
-        &status,
-        owner.as_ref(),
-        cancel_event.as_ref(),
-        releases(),
-    )
-    .await
+    update(&root, &v, &status, owner.as_ref(), cancel_event, releases()).await
 }
 
 #[cfg(test)]
@@ -1059,7 +1094,7 @@ mod tests {
             "0.8.9F3",
             &status,
             None,
-            Some(&cancel_ev),
+            Some(cancel_ev),
             std::future::pending(),
         )
         .await
@@ -1068,6 +1103,10 @@ mod tests {
             serde_json::from_slice(&fs::read(dir.0.join("update-status.json")).unwrap()).unwrap();
         assert_eq!(cancelled_json["Stage"], "cancelled");
         assert_eq!(cancelled_json["OperationId"], op_id.to_string());
+
+        // Missing cancel event returns an error from `--cancel <uuid>` instead of silent success.
+        let absent = Uuid::new_v4();
+        assert!(run(&["--cancel".into(), absent.to_string()]).await.is_err());
     }
 
     #[tokio::test]

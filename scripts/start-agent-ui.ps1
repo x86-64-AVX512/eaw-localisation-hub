@@ -331,10 +331,10 @@ function Set-StartupShortcut {
     param([bool]$Enabled)
     $startup = [Environment]::GetFolderPath('Startup')
     $shortcutPath = Join-Path $startup 'EaW Localisation Hub Agent.lnk'
-    if ($NativeTray) {
+    $launch = Get-AgentLaunchSpec
+    if ($launch.Native) {
         $mode = if ($Enabled) { 'on' } else { 'off' }
-        $native = (Get-AgentLaunchSpec).Executable
-        & $native tray --autostart $mode
+        & $launch.Executable tray --autostart $mode
         if ($LASTEXITCODE -ne 0) { throw 'Could not change Agent startup.' }
         Remove-Item -LiteralPath $shortcutPath -Force -ErrorAction SilentlyContinue
         return
@@ -594,10 +594,9 @@ $repoBox.Text = if ($saved.Repo) { [string]$saved.Repo } else { '' }
 $nameBox.Text = if ($saved.User) { [string]$saved.User } else { '' }
 $colorBox.Text = if ($saved.Color) { [string]$saved.Color } else { '#6aa9ff' }
 $startupShortcut = Join-Path ([Environment]::GetFolderPath('Startup')) 'EaW Localisation Hub Agent.lnk'
-$startupCheck.Checked = Test-Path -LiteralPath $startupShortcut
+$runKey = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+$startupCheck.Checked = (Test-Path -LiteralPath $startupShortcut) -or [bool]$runKey.EaWLocalisationHubAgent
 if ($NativeTray) {
-    $runKey = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
-    $startupCheck.Checked = $startupCheck.Checked -or [bool]$runKey.EaWLocalisationHubAgent
     $trayModeCheck.Enabled = $false
 }
 $trayModeCheck.Checked = $saved.KeepInTray -eq $true

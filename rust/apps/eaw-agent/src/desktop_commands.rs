@@ -9,7 +9,8 @@ use std::{
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x08000000;
-pub(crate) const UPDATE_STOPPING_EVENT: &str = r"Local\EaWHubClientUpdateStopping";
+pub const UPDATE_STOPPING_EVENT: &str = r"Local\EaWHubClientUpdateStopping";
+pub const AGENT_START_GATE_MUTEX: &str = r"Local\EaWHubAgentStartGate";
 
 pub(crate) fn matches_start(at: &str, ticks: u64) -> bool {
     const UNIX_EPOCH_TICKS: i128 = 621_355_968_000_000_000;

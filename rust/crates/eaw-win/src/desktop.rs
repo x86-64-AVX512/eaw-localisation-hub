@@ -25,11 +25,14 @@ impl Drop for Owned {
 pub struct MutexGuard(Owned);
 impl MutexGuard {
     pub fn acquire(name: &str) -> Result<Option<Self>> {
+        Self::acquire_timeout(name, 0)
+    }
+    pub fn acquire_timeout(name: &str, timeout_ms: u32) -> Result<Option<Self>> {
         // SAFETY: non-inherited handle, name lives through call. HANDLE is !Send so
         // ReleaseMutex will execute on this same thread.
         unsafe {
             let handle = Owned(CreateMutexW(None, false, &HSTRING::from(name))?);
-            match WaitForSingleObject(handle.0, 0) {
+            match WaitForSingleObject(handle.0, timeout_ms) {
                 WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Some(Self(handle))),
                 WAIT_TIMEOUT => Ok(None),
                 _ => Err(windows::core::Error::from_thread()),
@@ -78,6 +81,15 @@ impl NamedEvent {
     pub fn is_signaled(&self) -> bool {
         // SAFETY: handle is valid for the lifetime of Self.
         unsafe { WaitForSingleObject(self.handle.0, 0) == WAIT_OBJECT_0 }
+    }
+
+    pub fn wait_ms(&self, ms: u32) -> Result<bool> {
+        // SAFETY: handle is valid for the lifetime of Self.
+        match unsafe { WaitForSingleObject(self.handle.0, ms) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(windows::core::Error::from_thread()),
+        }
     }
 
     pub fn signal_existing(name: &str) -> Result<bool> {
