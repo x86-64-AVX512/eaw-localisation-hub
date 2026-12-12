@@ -263,9 +263,19 @@ pub fn close_for_update(exe: &std::path::Path) -> Result<()> {
         };
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let p = crate::desktop::Process::open(pid)?;
+        if pid == 0 {
+            return Ok(());
+        }
+        let Some(p) = crate::desktop::Process::if_running_query_sync(pid)? else {
+            return Ok(());
+        };
         if crate::desktop::same_image_path(&p.image()?, exe) {
-            PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))?;
+            if let Err(err) = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) {
+                if p.wait(0)? {
+                    return Ok(());
+                }
+                return Err(err);
+            }
             if !p.wait(15000)? {
                 return Err(ERROR_TIMEOUT.to_hresult().into());
             }
@@ -316,19 +326,7 @@ mod tests {
     }
 }
 
-/// A shortcut starts a console-subsystem program in its own console. Do not
-/// detach when launched from the user's existing terminal.
-pub fn detach_private_console() {
-    use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
-    let mut pids = [0; 2];
-    // SAFETY: the slice size is supplied by the binding. FreeConsole affects
-    // only this process, and is used only when no other process shares it.
-    unsafe {
-        if GetConsoleProcessList(&mut pids) == 1 && pids[0] == std::process::id() {
-            let _ = FreeConsole();
-        }
-    }
-}
+pub use crate::desktop::detach_private_console;
 
 #[cfg(test)]
 mod shell_tests {

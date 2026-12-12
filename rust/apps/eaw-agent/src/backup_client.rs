@@ -607,6 +607,7 @@ pub async fn managed(args: &[String], schedule: bool) -> crate::desktop_commands
         println!("Scheduled {name}");
         return Ok(());
     }
+    eaw_win::desktop::detach_private_console();
     let stamp = format_utc_iso(SystemTime::now()).replace(':', "-");
     let output = dest.join(format!(
         "eaw-hub-{stamp}-{}.eawhub.enc",

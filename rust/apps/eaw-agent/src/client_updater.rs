@@ -1,5 +1,5 @@
 //! GitHub release selection, bounded download and explicit Inno Setup handoff.
-use crate::desktop_commands::{self, Result};
+use crate::desktop_commands::{self, RegisteredAgent, Result};
 use eaw_win::desktop::{self, MutexGuard, Process};
 use reqwest::{Client, StatusCode, redirect::Policy};
 use serde::Deserialize;
@@ -7,10 +7,13 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const API: &str =
     "https://api.github.com/repos/x86-64-AVX512/eaw-localisation-hub/releases?per_page=100";
@@ -256,54 +259,61 @@ fn finish(process: &Process, timeout: u32) -> Result<()> {
     Ok(())
 }
 
-fn matches_start(at: &str, ticks: u64) -> bool {
-    const UNIX_EPOCH_TICKS: i128 = 621_355_968_000_000_000;
-    let start_ns = (i128::from(ticks) - UNIX_EPOCH_TICKS) * 100;
-    at.parse::<jiff::Timestamp>().is_ok_and(|stamp| {
-        stamp.as_nanosecond().abs_diff(start_ns) <= Duration::from_secs(10).as_nanos()
-    })
-}
-
-async fn stop(root: &Path, state: &Path, owner: Option<&Process>) -> Result<()> {
+async fn stop(
+    root: &Path,
+    state: &Path,
+    owner: Option<&Process>,
+    stopped: &mut bool,
+) -> Result<()> {
     for review in desktop::processes_at(&root.join("review").join("EaWReview.exe"))? {
+        if owner.is_none() {
+            *stopped = true;
+        }
         finish(&review, 3000)?;
     }
-    let file = state.join("agent-instance.json");
-    if file.try_exists()? {
-        let raw = fs::read(file)?;
-        let record: serde_json::Value = crate::instance_registry::parse_record(&raw)?;
-        let pid = u32::try_from(record["pid"].as_u64().ok_or("Missing Agent PID")?)?;
-        if let Some(p) = Process::if_running(pid)? {
-            let image = p.image()?;
-            let matches = |n: &str| desktop::same_image_path(&image, &root.join(n));
-            let at = record["startedAt"]
-                .as_str()
-                .ok_or("Missing Agent timestamp")?;
-            if !matches_start(at, p.started_ticks()?) {
-                return Err("Agent PID changed".into());
-            }
-            if matches("node.exe") {
-                p.terminate()?;
-            } else if matches("eaw-agent.exe") {
-                // The connection can close while the Agent is already draining.
-                // Keep the original process handle and re-confirm the listener
-                // before retrying. Never interrupt a pending checkout write.
-                if desktop_commands::shutdown(state, pid).await.is_err()
-                    && !p.wait(1000)?
-                    && let Err(error) = desktop_commands::shutdown(state, pid).await
-                    && !p.wait(9000)?
-                {
-                    return Err(format!("Agent did not stop after retry: {error}").into());
+    match desktop_commands::inspect_registered_agent(
+        state,
+        &root.join("eaw-agent.exe"),
+        Some(&root.join("node.exe")),
+    )
+    .await?
+    {
+        RegisteredAgent::None => {}
+        RegisteredAgent::LegacyNode { pid } => {
+            if let Some(p) = Process::if_running(pid)? {
+                if owner.is_none() {
+                    *stopped = true;
                 }
-            } else {
-                return Err("Another installation owns the Agent".into());
+                p.terminate()?;
+                if !p.wait(10000)? {
+                    return Err("Legacy Agent did not exit in time".into());
+                }
             }
-            if !p.wait(10000)? {
+        }
+        RegisteredAgent::Native { pid, process } => {
+            if owner.is_none() {
+                *stopped = true;
+            }
+            // The connection can close while the Agent is already draining.
+            // Keep the original process handle and re-confirm the listener
+            // before retrying. Never interrupt a pending checkout write.
+            if desktop_commands::shutdown(state, pid).await.is_err()
+                && !process.wait(1000)?
+                && let Err(error) = desktop_commands::shutdown(state, pid).await
+                && !process.wait(9000)?
+            {
+                return Err(format!("Agent did not stop after retry: {error}").into());
+            }
+            if !process.wait(10000)? {
                 return Err("Agent still draining writes. Retry after shutdown.".into());
             }
         }
+        RegisteredAgent::OtherInstallation => {
+            return Err("Another installation owns the Agent".into());
+        }
     }
     eaw_win::tray::close_for_update(&root.join("eaw-agent.exe"))?;
+    *stopped = true;
     if let Some(owner) = owner {
         finish(owner, 5000)?;
     }
@@ -456,8 +466,7 @@ async fn perform_update(
         return Err("Installation changed while downloading".into());
     }
     status.report("installing", "Starting Setup", &s.version, 0, 0)?;
-    stop(root, status.state, owner).await?;
-    *stopped = true;
+    stop(root, status.state, owner, stopped).await?;
     let args = format!(
         "/SILENT /SP- /NORESTART /RESTARTEXITCODE=3010 /CLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /DIR=\"{}\"",
         root.display()
@@ -477,22 +486,52 @@ async fn perform_update(
 fn worker(state: &Path, id: Uuid) -> PathBuf {
     state.join(format!("update-{id}.exe"))
 }
+
+fn worker_id_for_exe(exe: &Path, state: &Path) -> Option<Uuid> {
+    let stem = exe.file_stem()?.to_str()?;
+    let (prefix, rest) = stem.split_at_checked("update-".len())?;
+    if !prefix.eq_ignore_ascii_case("update-") {
+        return None;
+    }
+    let id = rest.parse::<Uuid>().ok()?;
+    desktop::same_image_path(exe, &worker(state, id)).then_some(id)
+}
+
+fn cleanup_worker_file(state: &Path, id: Uuid) -> Result<()> {
+    let path = worker(state, id);
+    for _ in 0..100 {
+        match fs::remove_file(&path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(Duration::from_millis(100))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err("Update worker still running".into())
+}
+
+fn sweep_stale_workers(state: &Path, current_exe: &Path) {
+    let Ok(entries) = fs::read_dir(state) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if worker_id_for_exe(&path, state).is_some()
+            && !desktop::same_image_path(&path, current_exe)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 pub async fn run(args: &[String]) -> Result<()> {
     let state = eaw_win::local_data_dir()?;
     if let [flag, id] = args
         && flag == "--cleanup-worker"
     {
-        let path = worker(&state, id.parse()?);
-        for _ in 0..100 {
-            match fs::remove_file(&path) {
-                Ok(()) => return Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    std::thread::sleep(Duration::from_millis(100))
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        return Err("Update worker still running".into());
+        return cleanup_worker_file(&state, id.parse()?);
     }
     let mut flags = Vec::new();
     let mut mode = None;
@@ -525,6 +564,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         let copy = worker(&state, Uuid::new_v4());
         fs::copy(&exe, &copy)?;
         if let Err(e) = std::process::Command::new(&copy)
+            .creation_flags(CREATE_NO_WINDOW)
             .arg("update")
             .args(args)
             .spawn()
@@ -542,6 +582,10 @@ pub async fn run(args: &[String]) -> Result<()> {
     let result = async {
         let _mutex =
             MutexGuard::acquire(r"Local\EaWHubClientUpdater")?.ok_or("Updater already running")?;
+        if install {
+            fs::create_dir_all(&state)?;
+            sweep_stale_workers(&state, &exe);
+        }
         let owner = if !install {
             None
         } else {
@@ -560,21 +604,12 @@ pub async fn run(args: &[String]) -> Result<()> {
                 _ => return Err("Specify both owner PID and start ticks".into()),
             }
         };
-        if install {
-            fs::create_dir_all(&state)?;
-        }
         update(&root, &v, &status, owner.as_ref(), releases()).await
     }
     .await;
-    if install
-        && let Some(id) = exe
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_prefix("update-"))
-            .and_then(|s| s.parse::<Uuid>().ok())
-        && exe == worker(&state, id)
-    {
+    if install && let Some(id) = worker_id_for_exe(&exe, &state) {
         let _ = std::process::Command::new(installed_exe)
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["update", "--cleanup-worker", &id.to_string()])
             .spawn();
     }
@@ -654,15 +689,85 @@ mod tests {
             "1970-01-01T03:00:00.1234567+03:00",
             "1970-01-01T00:00:10.1234567Z",
         ] {
-            assert!(matches_start(at, ticks), "{at}");
+            assert!(desktop_commands::matches_start(at, ticks), "{at}");
         }
         for at in [
             "1970-01-01T00:00:10.1234568Z",
             "1969-12-31T23:59:50.1234566Z",
             "bad",
         ] {
-            assert!(!matches_start(at, ticks), "{at}");
+            assert!(!desktop_commands::matches_start(at, ticks), "{at}");
         }
+    }
+
+    #[tokio::test]
+    async fn stop_ignores_stale_corrupt_and_recycled_instance_records() {
+        let dir = temp();
+        let root = dir.0.join("install");
+        let state = dir.0.join("state");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        // Corrupt JSON must not block updates.
+        fs::write(state.join("agent-instance.json"), "{truncated").unwrap();
+        let mut stopped = false;
+        stop(&root, &state, None, &mut stopped).await.unwrap();
+        assert!(stopped);
+
+        // Recycled PID (current test process with old timestamp) must not block updates.
+        let recycled = serde_json::json!({
+            "schema": 1,
+            "pid": std::process::id(),
+            "startedAt": "2000-01-01T00:00:00.000Z"
+        });
+        fs::write(state.join("agent-instance.json"), recycled.to_string()).unwrap();
+        stopped = false;
+        stop(&root, &state, None, &mut stopped).await.unwrap();
+        assert!(stopped);
+
+        // Elevated/SYSTEM PID (PID 4 = Windows System process -> ERROR_ACCESS_DENIED)
+        // with no matching live_session must be treated as stale, not fatal.
+        let system = serde_json::json!({
+            "schema": 1,
+            "pid": 4,
+            "startedAt": "2000-01-01T00:00:00.000Z"
+        });
+        fs::write(state.join("agent-instance.json"), system.to_string()).unwrap();
+        stopped = false;
+        stop(&root, &state, None, &mut stopped).await.unwrap();
+        assert!(stopped);
+    }
+
+    #[test]
+    fn worker_cleanup_handles_case_mixed_paths_missing_files_and_stale_sweeps() {
+        let dir = temp();
+        let id = Uuid::new_v4();
+        let mixed = PathBuf::from(format!(
+            "{}/UPDATE-{}.EXE",
+            dir.0.to_string_lossy().to_uppercase(),
+            id
+        ));
+        assert_eq!(worker_id_for_exe(&mixed, &dir.0), Some(id));
+        assert_eq!(
+            worker_id_for_exe(&dir.0.join("other/update-not-here.exe"), &dir.0),
+            None
+        );
+
+        // Already-deleted worker file is idempotent.
+        cleanup_worker_file(&dir.0, id).unwrap();
+
+        // Sweep deletes stale update-<uuid>.exe files while keeping current exe and unrelated files.
+        let stale = worker(&dir.0, Uuid::new_v4());
+        let active = worker(&dir.0, Uuid::new_v4());
+        let unrelated = dir.0.join("update-status.json");
+        fs::write(&stale, b"old").unwrap();
+        fs::write(&active, b"active").unwrap();
+        fs::write(&unrelated, b"{}").unwrap();
+
+        sweep_stale_workers(&dir.0, &active);
+        assert!(!stale.exists());
+        assert!(active.exists());
+        assert!(unrelated.exists());
     }
 
     #[test]

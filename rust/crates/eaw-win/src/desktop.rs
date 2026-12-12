@@ -51,27 +51,39 @@ pub struct Process {
     pid: u32,
 }
 impl Process {
-    pub fn open(pid: u32) -> Result<Self> {
+    fn open_with(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Result<Self> {
         // SAFETY: request a non-inheritable process handle, closed by Owned.
-        let handle = unsafe {
-            OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
-                false,
-                pid,
-            )?
-        };
+        let handle = unsafe { OpenProcess(access, false, pid)? };
         Ok(Self {
             handle: Owned(handle),
             pid,
         })
     }
-    pub fn if_running(pid: u32) -> Result<Option<Self>> {
-        match Self::open(pid) {
+    pub fn open(pid: u32) -> Result<Self> {
+        Self::open_with(
+            pid,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+        )
+    }
+    pub fn open_query_sync(pid: u32) -> Result<Self> {
+        Self::open_with(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)
+    }
+    fn if_running_with(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Result<Option<Self>> {
+        match Self::open_with(pid, access) {
             Ok(p) if p.wait(0)? => Ok(None),
             Ok(p) => Ok(Some(p)),
             Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() && pid != 0 => Ok(None),
             Err(e) => Err(e),
         }
+    }
+    pub fn if_running(pid: u32) -> Result<Option<Self>> {
+        Self::if_running_with(
+            pid,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+        )
+    }
+    pub fn if_running_query_sync(pid: u32) -> Result<Option<Self>> {
+        Self::if_running_with(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)
     }
 
     pub fn image(&self) -> Result<PathBuf> {
@@ -137,14 +149,48 @@ impl Process {
     }
 }
 
-/// Compare native path components, not raw strings containing mixed separators.
+pub fn is_access_denied(error: &windows::core::Error) -> bool {
+    error.code() == ERROR_ACCESS_DENIED.to_hresult()
+}
+
+fn equal_ordinal_ignore_case(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+    let a: Vec<u16> = left.encode_wide().collect();
+    let b: Vec<u16> = right.encode_wide().collect();
+    if a.is_empty() && b.is_empty() {
+        return true;
+    }
+    if i32::try_from(a.len()).is_err() || i32::try_from(b.len()).is_err() {
+        return false;
+    }
+    // SAFETY: Both slices are valid UTF-16 buffers whose lengths fit in i32.
+    unsafe { CompareStringOrdinal(&a, &b, true) == CSTR_EQUAL }
+}
+
+/// Compare native path components using Windows ordinal Unicode case folding,
+/// not raw strings containing mixed separators or ASCII-only folding.
 pub fn same_image_path(image: &Path, expected: &Path) -> bool {
     let mut parts = expected.components();
     image.components().all(|part| {
         parts
             .next()
-            .is_some_and(|other| part.as_os_str().eq_ignore_ascii_case(other.as_os_str()))
+            .is_some_and(|other| equal_ordinal_ignore_case(part.as_os_str(), other.as_os_str()))
     }) && parts.next().is_none()
+}
+
+/// A shortcut or scheduled task starts a console-subsystem program in its own
+/// console. Do not detach when launched from the user's existing terminal.
+pub fn detach_private_console() {
+    use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut pids = [0; 2];
+    // SAFETY: the slice size is supplied by the binding. FreeConsole affects
+    // only this process, and is used only when no other process shares it.
+    unsafe {
+        if GetConsoleProcessList(&mut pids) == 1 && pids[0] == std::process::id() {
+            let _ = FreeConsole();
+        }
+    }
 }
 
 pub fn processes_at(path: &Path) -> Result<Vec<Process>> {
@@ -287,15 +333,15 @@ fn task_definition(name: Option<&str>, xml: &str) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn image_paths_accept_mixed_separators_but_not_sibling_installs() {
-        let image = Path::new(r"C:\Программы\Hub\review\EaWReview.exe");
+    fn image_paths_accept_mixed_separators_and_unicode_case_but_not_sibling_installs() {
+        let image = Path::new(r"C:\Программы\Иван\Hub\review\EaWReview.exe");
         assert!(same_image_path(
             image,
-            Path::new(r"c:\Программы\Hub\Review/EaWReview.exe")
+            Path::new(r"c:\программы\ИВАН\Hub\Review/EaWReview.exe")
         ));
         assert!(!same_image_path(
             image,
-            Path::new(r"C:\Программы\Hub2\review\EaWReview.exe")
+            Path::new(r"C:\Программы\Иван\Hub2\review\EaWReview.exe")
         ));
         assert!(!same_image_path(image, image.parent().unwrap()));
         assert!(!same_image_path(image.parent().unwrap(), image));
