@@ -165,11 +165,37 @@ function Build-Request([bool]$acceptNewHostKey) {
     }
 }
 
+function Handle-DeployerLine([string]$line) {
+    if ([string]::IsNullOrWhiteSpace($line)) { return }
+    try {
+        $event = $line | ConvertFrom-Json
+        if ($event.event -eq 'progress') { Append-Log $event.message }
+        elseif ($event.event -eq 'remote') { Append-Log "VPS: $($event.line)" }
+        elseif ($event.event -eq 'inspection') {
+            $message = (Get-EawUiText -Text 'VPS сообщает версию {0}.
+SSH-отпечаток: {1}
+
+Доверять этому серверу?' -Values @($($event.remoteVersion), $($event.fingerprint)))
+            if ([Windows.Forms.MessageBox]::Show($message, (Get-EawUiText -Text 'Проверка VPS'), 'YesNo', 'Question') -eq 'Yes') {
+                $script:trustedFingerprint = $event.fingerprint
+                $fingerprintLabel.Text = (Get-EawUiText -Text 'Проверен: {0} | сервер: {1}' -Values @($($event.fingerprint), $($event.remoteVersion)))
+                Save-Configuration $script:trustedFingerprint
+                Append-Log (Get-EawUiText -Text 'VPS подтверждён. Сервер: {0}; локально: {1}.' -Values @($($event.remoteVersion), $($event.localVersion)))
+            }
+        } elseif ($event.event -eq 'deployed') {
+            Append-Log (Get-EawUiText -Text 'Развёрнута версия {0}. Проверка здоровья пройдена.' -Values @($($event.version)))
+            $statusLabel.Text = (Get-EawUiText -Text 'Сервер обновлён до {0}.' -Values @($($event.version)))
+        } elseif ($event.event -eq 'error') { Append-Log (Get-EawUiText -Text 'ОШИБКА: {0}' -Values @($($event.message))) }
+        else { Append-Log $line }
+    } catch { Append-Log $line }
+}
+
 function Invoke-Deployer([string]$action, [bool]$acceptNewHostKey) {
     if ($script:running) { return }
     Set-Running $true
     $statusLabel.Text = if ($action -eq 'inspect') { (Get-EawUiText -Text 'Проверка VPS…') } else { (Get-EawUiText -Text 'Развёртывание…') }
     Append-Log "[$([DateTime]::Now.ToString('HH:mm:ss'))] $($statusLabel.Text)"
+    $process = $null
     try {
         $start = [Diagnostics.ProcessStartInfo]::new()
         if ($nativeDeployer) {
@@ -191,39 +217,39 @@ function Invoke-Deployer([string]$action, [bool]$acceptNewHostKey) {
         $process.StartInfo = $start
         [void]$process.Start()
         $json = (Build-Request $acceptNewHostKey) | ConvertTo-Json -Compress
-        $process.StandardInput.WriteLine($json)
-        $process.StandardInput.Close()
-        while (-not $process.HasExited) {
-            while (-not $process.StandardOutput.EndOfStream) {
-                $line = $process.StandardOutput.ReadLine()
-                try {
-                    $event = $line | ConvertFrom-Json
-                    if ($event.event -eq 'progress') { Append-Log $event.message }
-                    elseif ($event.event -eq 'remote') { Append-Log "VPS: $($event.line)" }
-                    elseif ($event.event -eq 'inspection') {
-                        $message = (Get-EawUiText -Text 'VPS сообщает версию {0}.
-SSH-отпечаток: {1}
-
-Доверять этому серверу?' -Values @($($event.remoteVersion), $($event.fingerprint)))
-                        if ([Windows.Forms.MessageBox]::Show($message, (Get-EawUiText -Text 'Проверка VPS'), 'YesNo', 'Question') -eq 'Yes') {
-                            $script:trustedFingerprint = $event.fingerprint
-                            $fingerprintLabel.Text = (Get-EawUiText -Text 'Проверен: {0} | сервер: {1}' -Values @($($event.fingerprint), $($event.remoteVersion)))
-                            Save-Configuration $script:trustedFingerprint
-                            Append-Log (Get-EawUiText -Text 'VPS подтверждён. Сервер: {0}; локально: {1}.' -Values @($($event.remoteVersion), $($event.localVersion)))
-                        }
-                    } elseif ($event.event -eq 'deployed') {
-                        Append-Log (Get-EawUiText -Text 'Развёрнута версия {0}. Проверка здоровья пройдена.' -Values @($($event.version)))
-                        $statusLabel.Text = (Get-EawUiText -Text 'Сервер обновлён до {0}.' -Values @($($event.version)))
-                    } elseif ($event.event -eq 'error') { Append-Log (Get-EawUiText -Text 'ОШИБКА: {0}' -Values @($($event.message))) }
-                } catch { Append-Log $line }
-                [Windows.Forms.Application]::DoEvents()
-            }
-            Start-Sleep -Milliseconds 50
-            [Windows.Forms.Application]::DoEvents()
+        $utf8NoBom = [Text.UTF8Encoding]::new($false)
+        $stdinWriter = [IO.StreamWriter]::new($process.StandardInput.BaseStream, $utf8NoBom, 4096, $false)
+        try {
+            $stdinWriter.WriteLine($json)
+            $stdinWriter.Flush()
+        } finally {
+            $stdinWriter.Dispose()
         }
-        while (-not $process.StandardOutput.EndOfStream) { Append-Log $process.StandardOutput.ReadLine() }
-        $stderr = $process.StandardError.ReadToEnd()
-        if ($stderr) { Append-Log $stderr.Trim() }
+        $stdoutTask = $process.StandardOutput.ReadLineAsync()
+        $stderrTask = $process.StandardError.ReadLineAsync()
+        while ($null -ne $stdoutTask -or $null -ne $stderrTask -or -not $process.HasExited) {
+            while ($null -ne $stdoutTask -and $stdoutTask.IsCompleted) {
+                $line = $stdoutTask.GetAwaiter().GetResult()
+                if ($null -eq $line) { $stdoutTask = $null }
+                else {
+                    Handle-DeployerLine $line
+                    $stdoutTask = $process.StandardOutput.ReadLineAsync()
+                }
+            }
+            while ($null -ne $stderrTask -and $stderrTask.IsCompleted) {
+                $errLine = $stderrTask.GetAwaiter().GetResult()
+                if ($null -eq $errLine) { $stderrTask = $null }
+                else {
+                    Append-Log $errLine
+                    $stderrTask = $process.StandardError.ReadLineAsync()
+                }
+            }
+            [Windows.Forms.Application]::DoEvents()
+            if ($null -ne $stdoutTask -or $null -ne $stderrTask -or -not $process.HasExited) {
+                Start-Sleep -Milliseconds 25
+            }
+        }
+        $process.WaitForExit()
         if ($process.ExitCode -ne 0) {
             $statusLabel.Text = (Get-EawUiText -Text 'Операция завершилась с ошибкой.')
         } elseif ($action -eq 'inspect') {
@@ -233,6 +259,7 @@ SSH-отпечаток: {1}
         Append-Log (Get-EawUiText -Text 'ОШИБКА: {0}' -Values @($($_.Exception.Message)))
         $statusLabel.Text = (Get-EawUiText -Text 'Операция завершилась с ошибкой.')
     } finally {
+        if ($process) { $process.Dispose() }
         Set-Running $false
     }
 }
@@ -242,7 +269,7 @@ $deployButton.Add_Click({
     $answer = [Windows.Forms.MessageBox]::Show(
         (Get-EawUiText -Text 'Обновить сервер до {0}
 
-Deployer создаст резервную копию кода, проверит SHA-256 и откатится при неудачной проверке /health.' -Values @($version?)),
+Deployer создаст резервную копию кода, проверит SHA-256 и откатится при неудачной проверке /health.' -Values @($version)),
         (Get-EawUiText -Text 'Подтверждение развёртывания'), 'YesNo', 'Warning')
     if ($answer -eq 'Yes') { Invoke-Deployer 'deploy' $false }
 })

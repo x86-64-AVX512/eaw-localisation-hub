@@ -1,11 +1,15 @@
 //! Native encrypted server backup client (`scripts/manage-server.mjs backup`).
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use eaw_core::backup_crypto::encrypt_backup;
+use flate2::read::MultiGzDecoder;
 use futures_util::StreamExt;
+use reqwest::StatusCode;
+use reqwest::header::CONTENT_TYPE;
 use reqwest::redirect::Policy;
 use serde_json::json;
 use url::Url;
@@ -14,6 +18,7 @@ use zeroize::Zeroizing;
 use crate::format_utc_iso;
 
 const MAX_BACKUP_BYTES: usize = 512 * 1024 * 1024;
+const MAX_UNCOMPRESSED_BACKUP_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const BACKUP_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -159,6 +164,62 @@ async fn read_bounded(response: reqwest::Response, limit: usize) -> Result<Vec<u
     Ok(out)
 }
 
+fn validate_backup_content_type(content_type: Option<&str>) -> Result<(), String> {
+    let Some(raw) = content_type else {
+        return Ok(());
+    };
+    let mime = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        mime.as_str(),
+        "" | "application/gzip" | "application/x-gzip" | "application/octet-stream"
+    ) {
+        return Ok(());
+    }
+    Err(format!(
+        "Unexpected backup Content-Type '{mime}'; expected application/gzip"
+    ))
+}
+
+pub fn validate_gzip_backup_payload(compressed: &[u8]) -> Result<(), String> {
+    if compressed.len() < 18 || compressed[0] != 0x1f || compressed[1] != 0x8b {
+        return Err("Downloaded backup is not a valid gzip archive".into());
+    }
+    let mut decoder = MultiGzDecoder::new(compressed);
+    let mut buf = [0u8; 64 * 1024];
+    let mut prefix = Vec::with_capacity(128);
+    let mut total_uncompressed: usize = 0;
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|err| format!("Downloaded backup gzip integrity check failed: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        total_uncompressed = total_uncompressed.saturating_add(n);
+        if total_uncompressed > MAX_UNCOMPRESSED_BACKUP_BYTES {
+            return Err("Downloaded backup exceeds uncompressed size limit".into());
+        }
+        if prefix.len() < 128 {
+            let take = (128 - prefix.len()).min(n);
+            prefix.extend_from_slice(&buf[..take]);
+        }
+    }
+    if total_uncompressed == 0 {
+        return Err("Downloaded backup archive is empty".into());
+    }
+    let header_text = String::from_utf8_lossy(&prefix);
+    let trimmed = header_text.trim_start();
+    if !trimmed.starts_with('{') || !trimmed.contains("\"schema\"") {
+        return Err("Downloaded backup archive does not contain an EaW Hub backup manifest".into());
+    }
+    Ok(())
+}
+
 fn write_backup_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -220,22 +281,33 @@ pub async fn run_backup_command(argv: &[String]) -> Result<(), String> {
         .map_err(|err| format!("Backup download failed: {err}"))?;
 
     let status = response.status();
-    if !status.is_success() {
+    if status != StatusCode::OK {
         let err_body = read_bounded(response, MAX_ERROR_BODY_BYTES)
             .await
             .unwrap_or_default();
         return Err(format_http_error(status, &err_body));
     }
 
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    validate_backup_content_type(content_type.as_deref())?;
+
     let downloaded = read_bounded(response, MAX_BACKUP_BYTES).await?;
-    let bundle = if options.unencrypted {
-        downloaded
-    } else {
-        let passphrase = options.passphrase.clone();
-        tokio::task::spawn_blocking(move || encrypt_backup(&downloaded, passphrase.as_str()))
-            .await
-            .map_err(|err| format!("Backup encryption task failed: {err}"))??
-    };
+    let passphrase = options.passphrase.clone();
+    let unencrypted = options.unencrypted;
+    let bundle = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        validate_gzip_backup_payload(&downloaded)?;
+        if unencrypted {
+            Ok(downloaded)
+        } else {
+            encrypt_backup(&downloaded, passphrase.as_str())
+        }
+    })
+    .await
+    .map_err(|err| format!("Backup processing task failed: {err}"))??;
 
     let output = match options.output {
         Some(path) => path,
@@ -297,5 +369,36 @@ mod tests {
             ),
             "503 Service Unavailable: Backup upstream unavailable"
         );
+    }
+
+    #[test]
+    fn validates_backup_content_type_and_gzip_integrity() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        assert!(validate_backup_content_type(Some("application/gzip")).is_ok());
+        assert!(validate_backup_content_type(Some("application/octet-stream")).is_ok());
+        assert!(validate_backup_content_type(None).is_ok());
+        assert!(validate_backup_content_type(Some("text/html; charset=utf-8")).is_err());
+        assert!(validate_backup_content_type(Some("application/json")).is_err());
+
+        // Plain HTML with HTTP 200 must be rejected before encryption.
+        assert!(validate_gzip_backup_payload(b"<html><body>Proxy error</body></html>").is_err());
+
+        // Valid gzip with non-backup content must be rejected.
+        let mut enc_html = GzEncoder::new(Vec::new(), Compression::default());
+        enc_html.write_all(b"<html>not a backup</html>").unwrap();
+        let gz_html = enc_html.finish().unwrap();
+        assert!(validate_gzip_backup_payload(&gz_html).is_err());
+
+        // Valid gzip EaW Hub backup manifest passes, truncated stream fails.
+        let mut enc_ok = GzEncoder::new(Vec::new(), Compression::default());
+        enc_ok
+            .write_all(br#"{"schema":1,"version":"0.8.9-beta.6","files":[]}"#)
+            .unwrap();
+        let gz_ok = enc_ok.finish().unwrap();
+        assert!(validate_gzip_backup_payload(&gz_ok).is_ok());
+        assert!(validate_gzip_backup_payload(&gz_ok[..gz_ok.len() - 4]).is_err());
     }
 }

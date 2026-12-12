@@ -261,7 +261,7 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
     let rollback_root = format!("{}.rollbacks", params.remote_root);
     let rollback = shell_quote(&format!("{rollback_root}/{}.tar.gz", params.release_id));
     let rollback_dir = shell_quote(&rollback_root);
-    let health_url = "http://127.0.0.1:${HUB_PORT:-3210}/health";
+    let rollback_image = shell_quote(&format!("eaw-hub-rollback:{}", params.release_id));
     let preserve_files = LOCAL_DEPLOY_FILES
         .iter()
         .map(|name| format!("! -name {}", shell_quote(name)))
@@ -283,26 +283,13 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
         format!("UPLOAD={upload}"),
         format!("ROLLBACK={rollback}"),
         format!("ROLLBACK_DIR={rollback_dir}"),
-        r#"cleanup() { rm -rf -- "$STAGE"; rm -f -- "$UPLOAD"; }"#.to_owned(),
-        "trap cleanup EXIT INT TERM".to_owned(),
-        r#"command -v docker >/dev/null 2>&1 || { echo "Docker is not installed" >&2; exit 20; }"#.to_owned(),
-        r#"docker compose version >/dev/null 2>&1 || { echo "Docker Compose v2 is not installed" >&2; exit 21; }"#.to_owned(),
-        format!(
-            r#"printf '%s  %s\n' {} "$UPLOAD" | sha256sum -c -"#,
-            shell_quote(params.expected_digest)
-        ),
-        r#"rm -rf -- "$STAGE""#.to_owned(),
-        r#"mkdir -p -- "$STAGE" "$ROLLBACK_DIR""#.to_owned(),
-        r#"tar -xzf "$UPLOAD" -C "$STAGE""#.to_owned(),
-        r#"test -f "$STAGE/Dockerfile" && test -f "$STAGE/deploy/docker-compose.yml" && test -f "$STAGE/VERSION""#.to_owned(),
-        r#"if [ -d "$ROOT" ]; then"#.to_owned(),
-        r#"  PREVIOUS_IMAGE=$(cd "$ROOT/deploy" && docker compose images -q server 2>/dev/null | head -n 1 || true)"#.to_owned(),
-        r#"  tar -czf "$ROLLBACK" --exclude=deploy/backups --exclude=deploy/rollbacks -C "$ROOT" ."#.to_owned(),
-        format!("  for config in {quoted_local_files}; do"),
-        r#"    if [ -f "$ROOT/deploy/$config" ]; then cp -p "$ROOT/deploy/$config" "$STAGE/deploy/$config"; fi"#.to_owned(),
-        "  done".to_owned(),
-        "fi".to_owned(),
-        r#"mkdir -p "$STAGE/deploy/backups""#.to_owned(),
+        format!("ROLLBACK_IMAGE={rollback_image}"),
+        "PREVIOUS_IMAGE=''".to_owned(),
+        "TARGET_IMAGE=''".to_owned(),
+        "ROLLBACK_IMAGE_TAGGED=0".to_owned(),
+        "DEPLOY_STARTED=0".to_owned(),
+        "DEPLOY_SUCCEEDED=0".to_owned(),
+        r#"cleanup() { rm -rf -- "$STAGE" "${STAGE}.rollback"; rm -f -- "$UPLOAD"; if [ "$ROLLBACK_IMAGE_TAGGED" = 1 ]; then docker image rm "$ROLLBACK_IMAGE" >/dev/null 2>&1 || true; fi; }"#.to_owned(),
         "rollback() {".to_owned(),
         r#"  echo "Deployment failed; restoring previous release." >&2"#.to_owned(),
         r#"  if [ -f "$ROLLBACK" ]; then"#.to_owned(),
@@ -316,10 +303,37 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
         r#"    if [ -d "$ROLLBACK_STAGE/scripts" ]; then mkdir -p "$ROOT/scripts"; cp -a "$ROLLBACK_STAGE/scripts/." "$ROOT/scripts/"; fi"#.to_owned(),
         format!("    {clean_deploy}"),
         r#"    cp -a "$ROLLBACK_STAGE/deploy/." "$ROOT/deploy/""#.to_owned(),
+        r#"    if [ "$ROLLBACK_IMAGE_TAGGED" = 1 ] && [ -n "$TARGET_IMAGE" ]; then docker tag "$ROLLBACK_IMAGE" "$TARGET_IMAGE" >/dev/null 2>&1 || true; fi"#.to_owned(),
         r#"    (cd "$ROOT/deploy" && docker compose up -d --no-build server) || true"#.to_owned(),
         "  fi".to_owned(),
         "}".to_owned(),
-        "trap rollback HUP".to_owned(),
+        r#"on_exit() { EXIT_CODE=$?; trap - EXIT INT TERM; if [ "$DEPLOY_STARTED" = 1 ] && [ "$DEPLOY_SUCCEEDED" != 1 ]; then rollback || true; fi; cleanup; exit "$EXIT_CODE"; }"#.to_owned(),
+        "trap on_exit EXIT".to_owned(),
+        "trap 'exit 130' INT".to_owned(),
+        "trap 'exit 143' TERM".to_owned(),
+        r#"command -v docker >/dev/null 2>&1 || { echo "Docker is not installed" >&2; exit 20; }"#.to_owned(),
+        r#"docker compose version >/dev/null 2>&1 || { echo "Docker Compose v2 is not installed" >&2; exit 21; }"#.to_owned(),
+        format!(
+            r#"printf '%s  %s\n' {} "$UPLOAD" | sha256sum -c -"#,
+            shell_quote(params.expected_digest)
+        ),
+        r#"rm -rf -- "$STAGE""#.to_owned(),
+        r#"mkdir -p -- "$STAGE" "$ROLLBACK_DIR""#.to_owned(),
+        r#"tar -xzf "$UPLOAD" -C "$STAGE""#.to_owned(),
+        r#"test -f "$STAGE/Dockerfile" && test -f "$STAGE/deploy/docker-compose.yml" && test -f "$STAGE/VERSION""#.to_owned(),
+        r#"if [ -d "$ROOT" ]; then"#.to_owned(),
+        r#"  PREVIOUS_IMAGE=$(cd "$ROOT/deploy" && docker compose images -q server 2>/dev/null | head -n 1 || true)"#.to_owned(),
+        r#"  TARGET_IMAGE=$(cd "$ROOT/deploy" && docker compose config --images 2>/dev/null | head -n 1 || true)"#.to_owned(),
+        r#"  if [ -n "$PREVIOUS_IMAGE" ]; then"#.to_owned(),
+        r#"    if docker tag "$PREVIOUS_IMAGE" "$ROLLBACK_IMAGE" >/dev/null 2>&1; then ROLLBACK_IMAGE_TAGGED=1; fi"#.to_owned(),
+        "  fi".to_owned(),
+        r#"  tar -czf "$ROLLBACK" --exclude=deploy/backups --exclude=deploy/rollbacks -C "$ROOT" ."#.to_owned(),
+        format!("  for config in {quoted_local_files}; do"),
+        r#"    if [ -f "$ROOT/deploy/$config" ]; then cp -p "$ROOT/deploy/$config" "$STAGE/deploy/$config"; fi"#.to_owned(),
+        "  done".to_owned(),
+        "fi".to_owned(),
+        r#"mkdir -p "$STAGE/deploy/backups""#.to_owned(),
+        "DEPLOY_STARTED=1".to_owned(),
         r#"mkdir -p -- "$ROOT""#.to_owned(),
         r#"rm -rf -- "$ROOT/apps" "$ROOT/packages""#.to_owned(),
         r#"rm -f -- "$ROOT/Dockerfile" "$ROOT/package.json" "$ROOT/package-lock.json" "$ROOT/VERSION""#.to_owned(),
@@ -331,6 +345,7 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
         clean_deploy,
         r#"cp -a "$STAGE/deploy/." "$ROOT/deploy/""#.to_owned(),
         r#"cd "$ROOT/deploy""#.to_owned(),
+        r#"if [ -z "$TARGET_IMAGE" ]; then TARGET_IMAGE=$(docker compose config --images 2>/dev/null | head -n 1 || true); fi"#.to_owned(),
         format!(
             "ONLINE_BUILD_OK={}",
             if params.prefer_offline { "0" } else { "pending" }
@@ -338,32 +353,33 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
         r#"if [ "$ONLINE_BUILD_OK" = pending ] && timeout 300 docker compose build --pull server; then ONLINE_BUILD_OK=1; fi"#.to_owned(),
         r#"if [ "$ONLINE_BUILD_OK" != 1 ]; then"#.to_owned(),
         r#"  echo "Online build failed; trying the existing server image as an offline base." >&2"#.to_owned(),
-        r#"  test -n "${PREVIOUS_IMAGE:-}" || { kill -HUP $$; exit 30; }"#.to_owned(),
+        r#"  test -n "${PREVIOUS_IMAGE:-}" || exit 30"#.to_owned(),
         r#"  BASELINE=$(docker image inspect --format '{{ index .Config.Labels "org.eawhub.runtime-security" }}' "$PREVIOUS_IMAGE" 2>/dev/null || true)"#.to_owned(),
         format!(
-            r#"  if [ "$BASELINE" != {} ]; then echo "Offline base lacks the required Node.js and CA security baseline; perform an online rebuild." >&2; kill -HUP $$; exit 30; fi"#,
+            r#"  if [ "$BASELINE" != {} ]; then echo "Offline base lacks the required Node.js and CA security baseline; perform an online rebuild." >&2; exit 30; fi"#,
             shell_quote(RUNTIME_SECURITY_BASELINE)
         ),
         r#"  TARGET_IMAGE=$(docker compose config --images | head -n 1)"#.to_owned(),
-        r#"  docker build --build-arg "PREVIOUS_IMAGE=$PREVIOUS_IMAGE" -f Dockerfile.incremental -t "$TARGET_IMAGE" .. || { kill -HUP $$; exit 30; }"#.to_owned(),
+        r#"  docker build --build-arg "PREVIOUS_IMAGE=$PREVIOUS_IMAGE" -f Dockerfile.incremental -t "$TARGET_IMAGE" .. || exit 30"#.to_owned(),
         "fi".to_owned(),
-        r#"docker compose up -d --no-build server || { kill -HUP $$; exit 30; }"#.to_owned(),
+        r#"docker compose up -d --no-build server || exit 30"#.to_owned(),
+        r#"PUBLISHED_ADDR=$(docker compose port server 3210 2>/dev/null | head -n 1 || true)"#.to_owned(),
+        r#"PUBLISHED_PORT=${PUBLISHED_ADDR##*:}"#.to_owned(),
+        r#"if [ -z "$PUBLISHED_PORT" ] && [ -f "$ROOT/deploy/.env" ]; then PUBLISHED_PORT=$(sed -n 's/^[[:space:]]*HUB_PORT[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$ROOT/deploy/.env" | head -n 1 || true); fi"#.to_owned(),
+        r#"HEALTH_PORT=${PUBLISHED_PORT:-${HUB_PORT:-3210}}"#.to_owned(),
+        r#"HEALTH_URL="http://127.0.0.1:${HEALTH_PORT}/health""#.to_owned(),
         "healthy=0".to_owned(),
         "attempt=0".to_owned(),
         r#"while [ "$attempt" -lt 30 ]; do"#.to_owned(),
-        format!(
-            r#"  if command -v curl >/dev/null 2>&1 && curl -fsS {health_url} >/tmp/eaw-hub-health.json 2>/dev/null; then healthy=1; break; fi"#
-        ),
-        format!(
-            r#"  if command -v wget >/dev/null 2>&1 && wget -qO /tmp/eaw-hub-health.json "{health_url}" 2>/dev/null; then healthy=1; break; fi"#
-        ),
+        r#"  if command -v curl >/dev/null 2>&1 && curl -fsS "$HEALTH_URL" >/tmp/eaw-hub-health.json 2>/dev/null; then healthy=1; break; fi"#.to_owned(),
+        r#"  if command -v wget >/dev/null 2>&1 && wget -qO /tmp/eaw-hub-health.json "$HEALTH_URL" 2>/dev/null; then healthy=1; break; fi"#.to_owned(),
         r#"  attempt=$((attempt + 1))"#.to_owned(),
         "  sleep 2".to_owned(),
         "done".to_owned(),
-        r#"if [ "$healthy" -ne 1 ]; then docker compose logs --tail=80 server >&2 || true; kill -HUP $$; exit 31; fi"#.to_owned(),
+        r#"if [ "$healthy" -ne 1 ]; then docker compose logs --tail=80 server >&2 || true; exit 31; fi"#.to_owned(),
+        "DEPLOY_SUCCEEDED=1".to_owned(),
         "cat /tmp/eaw-hub-health.json".to_owned(),
         r#"printf "\nDEPLOYED_VERSION="; cat "$ROOT/VERSION""#.to_owned(),
-        "trap - HUP".to_owned(),
     ];
     Ok(lines.join("\n"))
 }

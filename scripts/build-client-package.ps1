@@ -41,6 +41,14 @@ Copy-Item -LiteralPath $reviewWebSource -Destination (Join-Path $packageRoot 're
 $localesRoot = Join-Path $packageRoot 'locales'
 New-Item -ItemType Directory -Path $localesRoot -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $projectRoot 'packages\shared\locales\en.json') -Destination (Join-Path $localesRoot 'en.json')
+# Transitional 1-release stub so an already-running v0.8.9-beta.6 updater can
+# still read PROTOCOL_VERSION after Inno Setup replaces the installation.
+$legacyConstantsDir = Join-Path $packageRoot 'packages\shared\src'
+New-Item -ItemType Directory -Path $legacyConstantsDir -Force | Out-Null
+[System.IO.File]::WriteAllText(
+    (Join-Path $legacyConstantsDir 'constants.mts'),
+    "export const PROTOCOL_VERSION = $([int]$clientMetadata.protocol);`n",
+    [System.Text.UTF8Encoding]::new($false))
 New-Item -ItemType Directory -Path (Join-Path $packageRoot 'scripts') -Force | Out-Null
 foreach ($scriptName in @(
     'start-agent-ui.ps1',

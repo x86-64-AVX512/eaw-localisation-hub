@@ -22,6 +22,7 @@ $required = @(
     'Launch EaW Hub Admin.cmd',
     'Launch EaW Hub Team Management.cmd',
     'locales\en.json',
+    'packages\shared\src\constants.mts',
     'scripts\ui-language.ps1',
     'scripts\start-agent-ui.ps1',
     'scripts\start-hub.ps1',
@@ -61,7 +62,9 @@ $forbidden = @(
     'node_modules',
     'THIRD-PARTY-NODE-LICENSE.txt',
     'apps',
-    'packages',
+    'packages\shared\src\ui-language.mts',
+    'packages\shared\src\merge.mts',
+    'packages\shared\locales',
     'scripts\check-node-runtime.mjs',
     'scripts\manage-server.mjs',
     'plugin',
@@ -82,6 +85,10 @@ if ($version -ne $expectedVersion) { throw "Unexpected client package version: $
 $metadata = Get-EawHubClientStatusMetadata -ProjectRoot $packageRoot
 if ($metadata.Version -cne $expectedVersion -or $metadata.Protocol -ne 21) {
     throw "Unexpected packaged client metadata: $($metadata.Version) / protocol $($metadata.Protocol)"
+}
+$legacyConstants = Get-Content -LiteralPath (Join-Path $packageRoot 'packages\shared\src\constants.mts') -Raw -Encoding utf8
+if ($legacyConstants -notmatch 'PROTOCOL_VERSION\s*=\s*21') {
+    throw 'Transitional packages\shared\src\constants.mts stub is missing PROTOCOL_VERSION = 21.'
 }
 if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf)) { throw "Client archive is missing: $archivePath" }
 if ((Get-Item -LiteralPath $archivePath).Length -lt 1MB) { throw 'Client archive is unexpectedly small.' }

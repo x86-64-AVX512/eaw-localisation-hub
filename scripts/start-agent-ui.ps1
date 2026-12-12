@@ -765,18 +765,44 @@ function Update-AgentStateView {
     }catch{Complete-AgentStateCheck;$status.Text=$_.Exception.Message}
 }
 
+function Request-AgentGracefulShutdown {
+    param([System.Diagnostics.Process]$Process, [int]$TimeoutMilliseconds = 10000)
+    $sessionPath = Join-Path $stateDirectory 'review-session.json'
+    if (Test-Path -LiteralPath $sessionPath -PathType Leaf) {
+        try {
+            $session = Get-Content -LiteralPath $sessionPath -Raw -Encoding utf8 | ConvertFrom-Json
+            if ($session.schema -eq 1 -and [int]$session.pid -eq $Process.Id -and
+                $session.origin -cmatch '^http://127\.0\.0\.1:\d+$' -and
+                -not [string]::IsNullOrWhiteSpace([string]$session.token)) {
+                [void](Invoke-RestMethod -Method Post -Uri ($session.origin + '/api/shutdown') -Headers @{
+                    Authorization = 'Bearer ' + [string]$session.token
+                } -TimeoutSec 3)
+                if ($Process.WaitForExit($TimeoutMilliseconds)) { return $true }
+            }
+        } catch {}
+    }
+    return $Process.HasExited
+}
+
 function Stop-AgentProcess {
     Cancel-AgentStart
     if ($agentStartCheckTimer) { $agentStartCheckTimer.Stop() }
     $script:startedAgentProcess=$null
     [void](Sync-AgentProcessReference)
+    $forced = $false
     if ($script:agentProcess -and -not $script:agentProcess.HasExited) {
-        Stop-Process -Id $script:agentProcess.Id -ErrorAction Stop
-        # Termination is immediate; the short bounded wait only keeps the state view accurate.
-        [void]$script:agentProcess.WaitForExit(500)
+        if (-not (Request-AgentGracefulShutdown -Process $script:agentProcess -TimeoutMilliseconds 10000)) {
+            $forced = $true
+            Stop-Process -Id $script:agentProcess.Id -ErrorAction Stop
+            [void]$script:agentProcess.WaitForExit(2000)
+        }
     }
     $script:agentProcess = $null
-    $status.Text = (Get-EawUiText -Text 'Desktop Agent остановлен.')
+    $status.Text = if ($forced) {
+        (Get-EawUiText -Text 'Desktop Agent остановлен принудительно (аварийное завершение).')
+    } else {
+        (Get-EawUiText -Text 'Desktop Agent остановлен.')
+    }
     Update-AgentStateView -LocalOnly
 }
 

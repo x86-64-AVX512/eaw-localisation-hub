@@ -127,8 +127,26 @@ function Stop-CurrentClient {
             }).Count -gt 0
             if ([Math]::Abs(($agent.StartTime.ToUniversalTime() - [DateTime]::Parse([string]$instance.startedAt).ToUniversalTime()).TotalSeconds) -le 10 -and
                 $matchesAgent) {
-                Stop-Process -Id $agent.Id -ErrorAction Stop
-                [void]$agent.WaitForExit(5000)
+                $stoppedGracefully = $false
+                $sessionPath = Join-Path $stateRoot 'review-session.json'
+                if (Test-Path -LiteralPath $sessionPath -PathType Leaf) {
+                    try {
+                        $session = Get-Content -LiteralPath $sessionPath -Raw -Encoding utf8 | ConvertFrom-Json
+                        if ($session.schema -eq 1 -and [int]$session.pid -eq $agent.Id -and
+                            $session.origin -cmatch '^http://127\.0\.0\.1:\d+$' -and
+                            -not [string]::IsNullOrWhiteSpace([string]$session.token)) {
+                            [void](Invoke-RestMethod -Method Post -Uri ($session.origin + '/api/shutdown') -Headers @{
+                                Authorization = 'Bearer ' + [string]$session.token
+                            } -TimeoutSec 3)
+                            $stoppedGracefully = $agent.WaitForExit(10000)
+                        }
+                    } catch {}
+                }
+                if (-not $stoppedGracefully -and -not $agent.HasExited) {
+                    Write-UpdateStatus -Stage 'switching' -Message (Get-EawUiText -Text 'Agent не завершился штатно; выполняется аварийная остановка процесса…')
+                    Stop-Process -Id $agent.Id -ErrorAction Stop
+                    [void]$agent.WaitForExit(5000)
+                }
             }
         } catch { Write-UpdateStatus -Stage 'switching' -Message (Get-EawUiText -Text 'Не удалось остановить старый Agent: {0}' -Values @($($_.Exception.Message))) }
     }

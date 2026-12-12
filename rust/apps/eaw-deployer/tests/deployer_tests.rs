@@ -136,6 +136,11 @@ fn remote_deployment_script_preserves_state_and_enforces_security_baseline() {
         "Deployment failed; restoring previous release.",
         "trying the existing server image as an offline base.",
         "Dockerfile.incremental",
+        "docker tag \"$PREVIOUS_IMAGE\" \"$ROLLBACK_IMAGE\"",
+        "docker tag \"$ROLLBACK_IMAGE\" \"$TARGET_IMAGE\"",
+        "docker compose port server 3210",
+        "rm -rf -- \"$STAGE\" \"${STAGE}.rollback\"",
+        "trap on_exit EXIT",
         "docker compose up -d --no-build server",
         "/health",
         "docker compose build --pull server",
@@ -335,6 +340,16 @@ impl russh::server::Handler for MockSshSession {
         } else if cmd == "fail-me" {
             session.extended_data(channel_id, 1, "boom stderr\n")?;
             session.exit_status_request(channel_id, 42)?;
+        } else if cmd == "split-utf8" {
+            // Split both a 2-byte Cyrillic char and a 4-byte emoji across SSH packets.
+            let line = "Привет 😀\n".as_bytes();
+            session.data(channel_id, &line[..1])?;
+            session.data(channel_id, &line[1..15])?;
+            session.data(channel_id, &line[15..])?;
+            session.exit_status_request(channel_id, 0)?;
+        } else if cmd == "hang-forever" {
+            // Leave the channel open to verify execute_with_timeout enforces its deadline.
+            return Ok(());
         } else {
             session.data(channel_id, "line-1\nline-2\n")?;
             session.extended_data(channel_id, 1, "warn-1\n")?;
@@ -548,6 +563,24 @@ async fn ssh_pinning_encrypted_key_auth_exec_and_sftp_upload_work_end_to_end() {
     assert!(exec_err.contains("кодом 42"), "{exec_err}");
     assert!(exec_err.contains("boom stderr"), "{exec_err}");
 
+    let mut utf8_lines: Vec<String> = Vec::new();
+    let utf8_out = conn
+        .execute("split-utf8", |kind, line| {
+            if kind == "stdout" {
+                utf8_lines.push(line.to_owned());
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(utf8_out.stdout, "Привет 😀\n");
+    assert_eq!(utf8_lines, vec!["Привет 😀".to_owned()]);
+
+    let timeout_err = conn
+        .execute_with_timeout("hang-forever", Duration::from_millis(250), |_, _| {})
+        .await
+        .unwrap_err();
+    assert!(timeout_err.contains("таймаут"), "{timeout_err}");
+
     let payload_file = temp_dir.join("upload.bin");
     let expected_bytes: Vec<u8> = (0..150_000usize).map(|i| (i % 251) as u8).collect();
     fs::write(&payload_file, &expected_bytes).unwrap();
@@ -567,4 +600,183 @@ async fn ssh_pinning_encrypted_key_auth_exec_and_sftp_upload_work_end_to_end() {
 
     server_task.abort();
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+fn find_bash() -> Option<std::path::PathBuf> {
+    if cfg!(windows) {
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".to_owned());
+        [
+            std::path::PathBuf::from(pf).join("Git/bin/bash.exe"),
+            std::path::PathBuf::from("C:/Program Files/Git/bin/bash.exe"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+    } else {
+        Some(std::path::PathBuf::from("/bin/bash"))
+    }
+}
+
+#[test]
+fn remote_deployment_script_executes_custom_port_image_rollback_and_exit_trap_cleanup() {
+    let Some(bash) = find_bash() else {
+        return;
+    };
+
+    for scenario in ["custom-port-ok", "health-fail-rollback", "cp-fail-rollback"] {
+        let temp = std::env::temp_dir().join(format!(
+            "eaw-rust-deploy-{scenario}-{}",
+            Uuid::new_v4().simple()
+        ));
+        let root = temp.join("installed");
+        let payload_src = temp.join("payload_src");
+        let bin = temp.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+
+        for base in [&root, &payload_src] {
+            for dir in [
+                "apps/server",
+                "packages/shared",
+                "scripts",
+                "deploy/backups",
+            ] {
+                fs::create_dir_all(base.join(dir)).unwrap();
+            }
+            let content = if base == &root { "old" } else { "new" };
+            for rel in [
+                "Dockerfile",
+                "package.json",
+                "package-lock.json",
+                "VERSION",
+                "apps/server/main.mjs",
+                "packages/shared/constants.mts",
+                "scripts/manage-server.mjs",
+                "scripts/check-node-runtime.mjs",
+                "deploy/docker-compose.yml",
+                "deploy/Dockerfile.incremental",
+            ] {
+                fs::write(base.join(rel), content).unwrap();
+            }
+        }
+        fs::write(root.join("deploy/.env"), "HUB_PORT=4321\n").unwrap();
+
+        let payload = create_server_payload(&payload_src, "0.8.9-beta.6").unwrap();
+        let upload = temp.join("release.tar.gz");
+        fs::copy(&payload.archive_path, &upload).unwrap();
+
+        let fake_docker = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_AUDIT"
+if [ "$1" = compose ]; then
+  case "$2" in
+    version) exit 0 ;;
+    images) echo previous-img-sha; exit 0 ;;
+    config) echo eaw-hub:latest; exit 0 ;;
+    build) exit 0 ;;
+    up|logs) exit 0 ;;
+    port) echo "127.0.0.1:4321"; exit 0 ;;
+  esac
+fi
+if [ "$1" = tag ]; then exit 0; fi
+if [ "$1" = image ] && [ "$2" = rm ]; then exit 0; fi
+echo "Unexpected docker invocation: $*" >&2
+exit 90
+"#;
+        fs::write(bin.join("docker"), fake_docker).unwrap();
+
+        let posix_pwd = std::process::Command::new(&bash)
+            .args(["--noprofile", "--norc", "-c", "pwd -P"])
+            .current_dir(&temp)
+            .output()
+            .unwrap();
+        assert!(posix_pwd.status.success());
+        let dir = String::from_utf8(posix_pwd.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let mut command = remote_deployment_command(&RemoteDeploymentParams {
+            remote_root: &format!("{dir}/installed"),
+            upload_path: &format!("{dir}/release.tar.gz"),
+            release_id: "rel-1",
+            expected_digest: &payload.digest,
+            prefer_offline: false,
+        })
+        .unwrap();
+
+        if scenario == "cp-fail-rollback" {
+            // Simulate ENOSPC during cp after apps/packages were deleted.
+            command = command.replacen(
+                r#"cp -a "$STAGE/apps" "$STAGE/packages" "$ROOT/""#,
+                r#"echo "No space left on device" >&2; false"#,
+                1,
+            );
+        }
+
+        let curl_stub = if scenario == "health-fail-rollback" {
+            "curl() { printf '%s\\n' \"$*\" >> \"$FAKE_CURL\"; return 1; }\nsleep() { :; }\n"
+        } else {
+            "curl() { printf '%s\\n' \"$*\" >> \"$FAKE_CURL\"; printf '%s\\n' '{\"ok\":true}'; }\nsleep() { :; }\n"
+        };
+        let prelude =
+            format!("export PATH=\"$FAKE_BIN:$PATH\"\nchmod +x \"$FAKE_BIN/docker\"\n{curl_stub}");
+
+        let out = std::process::Command::new(&bash)
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                &format!("{prelude}{command}"),
+            ])
+            .current_dir(&temp)
+            .env("FAKE_BIN", format!("{dir}/bin"))
+            .env("FAKE_AUDIT", format!("{dir}/docker.log"))
+            .env("FAKE_CURL", format!("{dir}/curl.log"))
+            .output()
+            .unwrap();
+
+        let audit = fs::read_to_string(temp.join("docker.log")).unwrap_or_default();
+        let curl_log = fs::read_to_string(temp.join("curl.log")).unwrap_or_default();
+        let version_after = fs::read_to_string(root.join("VERSION")).unwrap();
+        let rollback_stage = temp.join("installed.stage-rel-1.rollback");
+        assert!(
+            !rollback_stage.exists(),
+            "scenario={scenario}: rollback staging directory must be cleaned up"
+        );
+
+        match scenario {
+            "custom-port-ok" => {
+                assert!(
+                    out.status.success(),
+                    "stderr: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(version_after, "new");
+                assert!(
+                    curl_log.contains("http://127.0.0.1:4321/health"),
+                    "expected custom port health check, got: {curl_log}"
+                );
+                assert!(audit.contains("tag previous-img-sha eaw-hub-rollback:rel-1"));
+                assert!(audit.contains("image rm eaw-hub-rollback:rel-1"));
+            }
+            "health-fail-rollback" => {
+                assert_eq!(out.status.code(), Some(31));
+                assert_eq!(version_after, "old");
+                assert!(
+                    audit.contains("tag eaw-hub-rollback:rel-1 eaw-hub:latest"),
+                    "rollback must restore previous docker image tag; audit:\n{audit}"
+                );
+            }
+            "cp-fail-rollback" => {
+                assert!(!out.status.success());
+                assert_eq!(version_after, "old");
+                assert!(
+                    String::from_utf8_lossy(&out.stderr)
+                        .contains("Deployment failed; restoring previous release."),
+                    "EXIT trap must trigger rollback on cp failure"
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        let _ = fs::remove_dir_all(&temp);
+    }
 }

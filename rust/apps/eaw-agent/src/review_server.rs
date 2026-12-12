@@ -282,6 +282,7 @@ struct ReviewServerState {
     host_launcher: ReviewHostLauncher,
     key_index: Arc<Mutex<CachedKeyIndex>>,
     access_epoch_tx: watch::Sender<u64>,
+    graceful_shutdown_tx: watch::Sender<bool>,
     closing: AtomicBool,
     active_ws: AtomicUsize,
     ws_drained: Notify,
@@ -345,6 +346,7 @@ impl ReviewServerHandle {
         .map_err(|e| e.to_string())?;
 
         let (access_epoch_tx, _) = watch::channel(0u64);
+        let (graceful_shutdown_tx, _) = watch::channel(false);
         let checkout_gate = repo_sync
             .as_ref()
             .map(|sync| sync.checkout_gate().clone())
@@ -366,6 +368,7 @@ impl ReviewServerHandle {
                 etag: String::new(),
             })),
             access_epoch_tx,
+            graceful_shutdown_tx,
             closing: AtomicBool::new(false),
             active_ws: AtomicUsize::new(0),
             ws_drained: Notify::new(),
@@ -405,6 +408,10 @@ impl ReviewServerHandle {
         self.state
             .access_epoch_tx
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
+    pub fn shutdown_requested(&self) -> watch::Receiver<bool> {
+        self.state.graceful_shutdown_tx.subscribe()
     }
 
     pub fn launcher(&self) -> &ReviewHostLauncher {
@@ -701,8 +708,21 @@ async fn handle_request(
         return handle_cli_route(&state, method, pathname, &params, &headers, body).await;
     }
 
-    // 4. Review access gate.
+    // 4. Local graceful shutdown endpoint (non-browser local callers only).
     let bearer = extract_bearer(&headers);
+    if pathname == "/api/shutdown" && method == Method::POST {
+        if headers.contains_key(header::ORIGIN) || !token_matches(bearer, &state.token) {
+            return status_only(StatusCode::FORBIDDEN);
+        }
+        let _ = state.graceful_shutdown_tx.send(true);
+        return json_response(
+            StatusCode::OK,
+            port,
+            &json!({ "ok": true, "stopping": true }),
+        );
+    }
+
+    // 5. Review access gate.
     if pathname == "/api/review-access" && matches!(method, Method::GET | Method::POST) {
         if !origin_matches_optional(&headers, port) || !token_matches(bearer, &state.token) {
             return status_only(StatusCode::FORBIDDEN);

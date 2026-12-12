@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { gzipSync } from 'node:zlib';
 
 const execFileAsync = promisify(execFile);
 import { WebSocket } from 'ws';
@@ -216,6 +217,7 @@ async function startFixture(t, label, initialText) {
     serverPort: port,
     hubToken: redeemed.body.token,
     discovery,
+    agent,
     agentPort,
     extraChildren,
   };
@@ -357,6 +359,42 @@ test(
       assert.equal(submitted.status, 200, submitted.raw);
       assert.equal(submitted.body.data.status, 'saved');
     }
+
+    // Verify graceful local shutdown endpoint rejects browser Origin and shuts down cleanly without Origin.
+    const rejectedShutdown = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: fixture.agentPort,
+          method: 'POST',
+          path: '/api/shutdown',
+          headers: {
+            Authorization: `Bearer ${fixture.discovery.token}`,
+            Origin: `http://127.0.0.1:${fixture.agentPort}`,
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(rejectedShutdown, 403);
+
+    const agentExited = once(fixture.agent, 'exit').then(([code]) => code);
+    const shutdown = await requestJson(fixture.agentPort, 'POST', '/api/shutdown', {
+      token: fixture.discovery.token,
+    });
+    assert.equal(shutdown.status, 200, shutdown.raw);
+    const exitCode = await Promise.race([
+      agentExited,
+      delay(10_000).then(() => {
+        throw new Error('Timed out waiting for eaw-agent graceful shutdown');
+      }),
+    ]);
+    assert.equal(exitCode, 0);
   },
 );
 
@@ -432,11 +470,31 @@ test(
     assert.equal(metadata.version, DISPLAY_VERSION);
     assert.equal(metadata.protocol, PROTOCOL_VERSION);
 
-    const payload = Buffer.from('native-backup-fixture-\u043f\u0440\u0438\u0432\u0435\u0442-\ud83d\ude00', 'utf8');
+    const payload = gzipSync(
+      Buffer.from(
+        JSON.stringify({
+          schema: 1,
+          version: DISPLAY_VERSION,
+          createdAt: '2026-09-01T00:00:00.000Z',
+          files: [
+            {
+              path: 'events.json',
+              dataBase64: Buffer.from('\u043f\u0440\u0438\u0432\u0435\u0442-\ud83d\ude00').toString('base64'),
+            },
+          ],
+        }),
+        'utf8',
+      ),
+    );
     const server = http.createServer((req, res) => {
       if (req.url === '/api/admin/backup' && req.headers.authorization === 'Bearer eaw_backup_native_test') {
-        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        res.writeHead(200, { 'content-type': 'application/gzip' });
         res.end(payload);
+        return;
+      }
+      if (req.url === '/api/admin/backup' && req.headers.authorization === 'Bearer eaw_backup_html_200') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end('<html><body>Proxy error</body></html>');
         return;
       }
       res.writeHead(401, { 'content-type': 'application/json' });
@@ -470,5 +528,19 @@ test(
     assert.equal(isEncryptedBackup(encrypted), true);
     const decrypted = await decryptBackup(encrypted, passphrase);
     assert.deepEqual(decrypted, payload);
+
+    const htmlOutput = path.join(tempDir, 'html-200.eawhub.enc');
+    await assert.rejects(
+      execFileAsync(agentExe, ['backup', '--server', `http://127.0.0.1:${port}`, '--output', htmlOutput], {
+        encoding: 'utf8',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          EAW_HUB_ADMIN_TOKEN: 'eaw_backup_html_200',
+          EAW_HUB_BACKUP_PASSPHRASE: passphrase,
+        },
+      }),
+    );
+    assert.equal(existsSync(htmlOutput), false);
   },
 );

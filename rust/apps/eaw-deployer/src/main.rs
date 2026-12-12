@@ -13,7 +13,7 @@ use eaw_deployer::deployment_core::{
     deployment_id, remote_deployment_command, remote_inspection_command,
     validate_deployment_request,
 };
-use eaw_deployer::ssh_client::SshConnection;
+use eaw_deployer::ssh_client::{DEPLOY_EXEC_TIMEOUT, SshConnection};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -37,7 +37,7 @@ fn read_request() -> Result<DeploymentRequest, String> {
     stdin
         .read_line(&mut line)
         .map_err(|err| format!("Не удалось прочитать запрос Deployer из stdin: {err}"))?;
-    let trimmed = line.trim();
+    let trimmed = line.trim_start_matches('\u{FEFF}').trim();
     if trimmed.is_empty() {
         return Err("Deployer did not receive a request.".into());
     }
@@ -125,7 +125,7 @@ async fn run_deploy(request: &DeploymentRequest, project_root: &Path) -> Result<
         prefer_offline: request.prefer_offline,
     })?;
     let exec_result = conn
-        .execute(&command, |kind, line| {
+        .execute_with_timeout(&command, DEPLOY_EXEC_TIMEOUT, |kind, line| {
             emit("remote", json!({ "kind": kind, "line": line }));
         })
         .await;

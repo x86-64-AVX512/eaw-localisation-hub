@@ -55,7 +55,19 @@ try {
         $plainErrorReported = $_.Exception.Message -match '503 Service Unavailable: Backup upstream unavailable'
     }
     if (-not $plainErrorReported) { throw 'Backup script did not report the plain-text HTTP error.' }
-    Write-Output '[backup-client-integration] encrypted local backup and 401/503 diagnostics passed'
+
+    $html200Rejected = $false
+    try {
+        [void](& (Join-Path $PSScriptRoot 'backup-server.ps1') -Server $server `
+            -Destination $destination -Keep 1 -AdminToken 'eaw_backup_html_200' -PassphraseCredentialTarget $credentialTarget)
+    } catch {
+        $html200Rejected = $_.Exception.Message -match 'Content-Type|gzip'
+    }
+    if (-not $html200Rejected) { throw 'Backup script accepted an HTTP 200 HTML proxy page as a valid backup.' }
+    if (-not (Test-Path -LiteralPath $result.Backup -PathType Leaf)) {
+        throw 'A failed HTTP 200 HTML backup rotated away the previously valid backup.'
+    }
+    Write-Output '[backup-client-integration] encrypted local backup, HTML-200 rejection and 401/503 diagnostics passed'
 } finally {
     if ($credentialCreated) { Remove-EawHubCredential -Target $credentialTarget }
     if ($serverProcess) {

@@ -165,6 +165,7 @@ async fn run(mut options: AgentOptions) -> Result<(), String> {
     .await?;
     println!("[agent] review application: ready");
     let mut access_changes = hub.access_changes();
+    let mut shutdown_requested = server.shutdown_requested();
     let account_hub = Arc::clone(&hub);
     let account_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
@@ -203,8 +204,16 @@ async fn run(mut options: AgentOptions) -> Result<(), String> {
     let signal = tokio::signal::ctrl_c();
     tokio::pin!(signal);
     let stopped = loop {
+        if *shutdown_requested.borrow() {
+            break Ok(());
+        }
         tokio::select! {
             result = &mut signal => break result,
+            changed = shutdown_requested.changed() => {
+                if changed.is_err() || *shutdown_requested.borrow() {
+                    break Ok(());
+                }
+            }
             change = access_changes.changed() => {
                 if change.is_err() { break Ok(()); }
                 server.notify_access_lost();

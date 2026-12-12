@@ -15,7 +15,7 @@ $agentSource = Join-Path $sourceRoot 'eaw-agent.exe'
 if (-not (Test-Path -LiteralPath $agentSource -PathType Leaf)) { throw "Native Agent executable is missing: $agentSource" }
 
 New-Item -ItemType Directory -Path $InstallDirectory -Force | Out-Null
-foreach ($name in @('locales', 'review', 'review-web', 'scripts')) {
+foreach ($name in @('locales', 'packages', 'review', 'review-web', 'scripts')) {
     $source = Join-Path $sourceRoot $name
     if (-not (Test-Path -LiteralPath $source)) { throw "Client package is missing: $source" }
     Copy-Item -LiteralPath $source -Destination $InstallDirectory -Recurse -Force
