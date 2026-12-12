@@ -118,9 +118,15 @@ function Stop-CurrentClient {
         try {
             $instance = Get-Content -LiteralPath $instancePath -Raw -Encoding utf8 | ConvertFrom-Json
             $agent = Get-Process -Id ([int]$instance.pid) -ErrorAction Stop
-            $expectedNode = Join-Path $projectRoot 'node.exe'
+            $expectedAgents = @(
+                (Join-Path $projectRoot 'eaw-agent.exe'),
+                (Join-Path $projectRoot 'node.exe')
+            )
+            $matchesAgent = @($expectedAgents | Where-Object {
+                [string]::Equals($agent.Path, $_, [System.StringComparison]::OrdinalIgnoreCase)
+            }).Count -gt 0
             if ([Math]::Abs(($agent.StartTime.ToUniversalTime() - [DateTime]::Parse([string]$instance.startedAt).ToUniversalTime()).TotalSeconds) -le 10 -and
-                [string]::Equals($agent.Path, $expectedNode, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $matchesAgent) {
                 Stop-Process -Id $agent.Id -ErrorAction Stop
                 [void]$agent.WaitForExit(5000)
             }
@@ -193,7 +199,7 @@ try {
     if (-not $hasMutex) { return }
     if (-not (Get-OwnerProcess)) { return }
     # A source checkout must never replace its own launchers or shortcuts.
-    if (-not (Test-Path -LiteralPath (Join-Path $projectRoot 'node.exe') -PathType Leaf) -or
+    if (-not (Test-Path -LiteralPath (Join-Path $projectRoot 'eaw-agent.exe') -PathType Leaf) -or
         -not (Test-Path -LiteralPath (Join-Path $projectRoot 'review\EaWReview.exe') -PathType Leaf)) { return }
     $installed = Get-EawHubClientStatusMetadata -ProjectRoot $projectRoot
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12

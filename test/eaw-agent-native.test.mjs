@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -10,7 +10,12 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 import { WebSocket } from 'ws';
+import { decryptBackup, isEncryptedBackup } from '../packages/shared/src/backup-crypto.mts';
+import { DISPLAY_VERSION, PROTOCOL_VERSION } from '../packages/shared/src/constants.mts';
 import { createReviewDocument } from '../apps/review/src/review-document.ts';
 import { variantTexts } from '../apps/review/src/document-variants.ts';
 
@@ -415,5 +420,55 @@ test(
       }),
     ]);
     assert.equal(exitCode, 0);
+  },
+);
+
+test(
+  'native eaw-agent exposes client metadata and creates Node-compatible encrypted backups',
+  { skip: !agentExe ? 'Build eaw-agent first' : false, timeout: 25_000 },
+  async (t) => {
+    const metadataRaw = execFileSync(agentExe, ['--client-metadata'], { encoding: 'utf8', windowsHide: true });
+    const metadata = JSON.parse(metadataRaw);
+    assert.equal(metadata.version, DISPLAY_VERSION);
+    assert.equal(metadata.protocol, PROTOCOL_VERSION);
+
+    const payload = Buffer.from('native-backup-fixture-\u043f\u0440\u0438\u0432\u0435\u0442-\ud83d\ude00', 'utf8');
+    const server = http.createServer((req, res) => {
+      if (req.url === '/api/admin/backup' && req.headers.authorization === 'Bearer eaw_backup_native_test') {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        res.end(payload);
+        return;
+      }
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Backup token required' }));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    const { port } = server.address();
+
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'eaw-native-backup-'));
+    t.after(() => fs.rm(tempDir, { recursive: true, force: true }));
+    const outputFile = path.join(tempDir, 'backup.eawhub.enc');
+    const passphrase = 'correct horse battery staple';
+    const { stdout } = await execFileAsync(
+      agentExe,
+      ['backup', '--server', `http://127.0.0.1:${port}`, '--output', outputFile],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          EAW_HUB_ADMIN_TOKEN: 'eaw_backup_native_test',
+          EAW_HUB_BACKUP_PASSPHRASE: passphrase,
+        },
+      },
+    );
+    const summary = JSON.parse(stdout);
+    assert.equal(path.resolve(summary.backup), path.resolve(outputFile));
+    const encrypted = await fs.readFile(outputFile);
+    assert.equal(summary.bytes, encrypted.length);
+    assert.equal(isEncryptedBackup(encrypted), true);
+    const decrypted = await decryptBackup(encrypted, passphrase);
+    assert.deepEqual(decrypted, payload);
   },
 );

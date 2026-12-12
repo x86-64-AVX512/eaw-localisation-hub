@@ -6,20 +6,58 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eaw_agent::agent_hub::AgentHub;
+use eaw_agent::backup_client::run_backup_command;
 use eaw_agent::cli_api::CliApi;
 use eaw_agent::codex::assistant::CodexLocalisationAssistant;
+use eaw_agent::codex::executable::codex_executable;
 use eaw_agent::config::{AgentOptions, ParseOutcome, USAGE, parse_arguments};
 use eaw_agent::diff_cache::DiffCache;
 use eaw_agent::instance_registry::{acquire_instance_lock, register_instance, unregister_instance};
 use eaw_agent::repo_sync::RepositorySyncService;
 use eaw_agent::review_server::{ReviewServerHandle, ReviewServerOptions};
 use eaw_agent::session::SessionWatchEvent;
-use eaw_core::constants::DISPLAY_VERSION;
+use eaw_core::constants::{DISPLAY_VERSION, PROTOCOL_VERSION};
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let env_token = std::env::var("EAW_HUB_TOKEN").ok();
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = argv.first().map(String::as_str) {
+        match first {
+            "--client-metadata" if argv.len() == 1 => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "version": DISPLAY_VERSION,
+                        "protocol": PROTOCOL_VERSION,
+                    })
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--check-codex" if argv.len() == 1 => {
+                return match codex_executable() {
+                    Ok(path) => {
+                        println!("{}", path.display());
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            "backup" => {
+                return match run_backup_command(&argv[1..]).await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
     let options = match parse_arguments(&argv, env_token) {
         Ok(ParseOutcome::Help) => {
             print!("{USAGE}");
@@ -76,6 +114,7 @@ async fn run(mut options: AgentOptions) -> Result<(), String> {
     let bin = executable.parent().ok_or("Не найден каталог агента.")?;
     let web_root = [
         bin.join("review-web"),
+        bin.join("apps/agent/review-web"),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../apps/agent/review-web"),
     ]
     .into_iter()
@@ -95,8 +134,10 @@ async fn run(mut options: AgentOptions) -> Result<(), String> {
         web_root,
         review_host_dir: options.review_host_dir.clone(),
         review_host_exe: [
+            bin.join("review/EaWReview.exe"),
             bin.join("EaWReview.exe"),
             bin.join("EawReview/EaWReview.exe"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dist/EawReview/EaWReview.exe"),
         ]
         .into_iter()
         .find(|path| path.is_file()),

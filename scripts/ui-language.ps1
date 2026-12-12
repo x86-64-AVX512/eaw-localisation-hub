@@ -1,6 +1,12 @@
 ﻿# UI language follows Windows UI culture, never region or keyboard layout.
 $script:EawUiCatalog = $null
-$script:EawUiCatalogPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'packages\shared\locales\en.json'
+$script:EawUiCatalogPath = @(
+    (Join-Path (Split-Path -Parent $PSScriptRoot) 'locales\en.json'),
+    (Join-Path (Split-Path -Parent $PSScriptRoot) 'packages\shared\locales\en.json')
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $script:EawUiCatalogPath) {
+    $script:EawUiCatalogPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'packages\shared\locales\en.json'
+}
 $script:EawUiSettingsCache = $null
 $script:EawUiSettingsCheckedAt = [DateTime]::MinValue
 

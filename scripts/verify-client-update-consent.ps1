@@ -12,7 +12,7 @@ if (-not [IO.Path]::GetFullPath($testRoot).StartsWith($tempPrefix, [StringCompar
 New-Item -ItemType Directory -Path (Join-Path $testRoot 'client\review') -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $testRoot 'client\scripts') -Force | Out-Null
 $projectRoot = Join-Path $testRoot 'client'
-[IO.File]::WriteAllText((Join-Path $projectRoot 'node.exe'), 'not executable')
+[IO.File]::WriteAllText((Join-Path $projectRoot 'eaw-agent.exe'), 'not executable')
 [IO.File]::WriteAllText((Join-Path $projectRoot 'review\EaWReview.exe'), 'not executable')
 [IO.File]::WriteAllText((Join-Path $projectRoot 'scripts\update-client.ps1'), 'fixture')
 $stateRoot = Join-Path $testRoot 'state'

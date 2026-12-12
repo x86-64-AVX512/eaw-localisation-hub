@@ -5,16 +5,20 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
 base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+getrandom = "0.4"
 hex = "0.4"
 indexmap = { version = "2", features = ["serde"] }
+scrypt = { version = "0.11", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 unicode-general-category = "1"
 unicode-script = "0.5"
 unicode-segmentation = "1"
+zeroize = "1"
 
 [lints]
 workspace = true

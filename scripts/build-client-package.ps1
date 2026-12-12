@@ -3,23 +3,30 @@
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'hash-utils.ps1')
-$node = (Get-Command node.exe -ErrorAction Stop).Source
-$runtimeCheck = Join-Path $PSScriptRoot 'check-node-runtime.mjs'
-& $node $runtimeCheck
-if ($LASTEXITCODE -ne 0) { throw 'Refusing to package an unsafe Node.js runtime.' }
 $version = (Get-Content -LiteralPath (Join-Path $projectRoot 'VERSION') -Raw -Encoding utf8).Trim()
 if ($version -cnotmatch '^\d+\.\d+\.\d+-beta\.\d+$') { throw "Invalid client version: $version" }
-$nodeLicense = Join-Path (Split-Path -Parent $node) 'LICENSE'
-if (-not (Test-Path -LiteralPath $nodeLicense -PathType Leaf)) { throw "Bundled Node.js license is missing: $nodeLicense" }
 $rustRoot = Join-Path $projectRoot 'rust'
 $targetRoot = Join-Path $rustRoot 'target'
 Push-Location -LiteralPath $rustRoot
 try {
-    & cargo build --release --locked --target-dir $targetRoot --package eaw-cli
-    if ($LASTEXITCODE -ne 0) { throw 'Could not build eaw-hub.exe.' }
+    & cargo build --release --locked --target-dir $targetRoot --package eaw-cli --package eaw-agent
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build eaw-hub.exe and eaw-agent.exe.' }
 } finally { Pop-Location }
 $reviewHost = Join-Path $projectRoot 'dist\EawReview\EaWReview.exe'
 if (-not (Test-Path -LiteralPath $reviewHost -PathType Leaf)) { throw 'Build EaWReview.exe with npm run build:review first.' }
+$reviewWebSource = Join-Path $projectRoot 'apps\agent\review-web'
+if (-not (Test-Path -LiteralPath (Join-Path $reviewWebSource 'index.html') -PathType Leaf)) {
+    throw 'Build review-web with npm run build:review first.'
+}
+$agentExecutable = Join-Path $targetRoot 'release\eaw-agent.exe'
+$cliExecutable = Join-Path $targetRoot 'release\eaw-hub.exe'
+$clientMetadataJson = (& $agentExecutable --client-metadata | Out-String).Trim()
+if ($LASTEXITCODE -ne 0) { throw 'eaw-agent.exe failed --client-metadata.' }
+$clientMetadata = $clientMetadataJson | ConvertFrom-Json
+if ([string]$clientMetadata.version -cne $version -or [int]$clientMetadata.protocol -le 0) {
+    throw "eaw-agent.exe metadata ($($clientMetadata.version), protocol $($clientMetadata.protocol)) does not match VERSION ($version)."
+}
+
 $distRoot = [System.IO.Path]::GetFullPath((Join-Path $projectRoot 'dist'))
 $packageRoot = [System.IO.Path]::GetFullPath((Join-Path $distRoot "EaW-Hub-Client-$version"))
 if (-not $packageRoot.StartsWith($distRoot + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -27,26 +34,13 @@ if (-not $packageRoot.StartsWith($distRoot + '\', [System.StringComparison]::Ord
 }
 if (Test-Path -LiteralPath $packageRoot) { Remove-Item -LiteralPath $packageRoot -Recurse -Force }
 New-Item -ItemType Directory -Path $packageRoot -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $packageRoot 'apps'), (Join-Path $packageRoot 'packages') -Force | Out-Null
 
-Copy-Item -LiteralPath $node -Destination (Join-Path $packageRoot 'node.exe')
-& (Join-Path $packageRoot 'node.exe') $runtimeCheck
-if ($LASTEXITCODE -ne 0) { throw 'Packaged Node.js failed the security baseline.' }
-Copy-Item -LiteralPath $nodeLicense -Destination (Join-Path $packageRoot 'THIRD-PARTY-NODE-LICENSE.txt')
 Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE') -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $projectRoot 'THIRD_PARTY_NOTICES.md') -Destination $packageRoot
-Copy-Item -LiteralPath (Join-Path $projectRoot 'apps\agent') -Destination (Join-Path $packageRoot 'apps\agent') -Recurse
-Copy-Item -LiteralPath (Join-Path $projectRoot 'packages\shared') -Destination (Join-Path $packageRoot 'packages\shared') -Recurse
-New-Item -ItemType Directory -Path (Join-Path $packageRoot 'node_modules') -Force | Out-Null
-# Agent executes only these production packages. Monaco and build tooling are already
-# bundled into review-web and must not inflate the redistributable client.
-foreach ($moduleName in @('isomorphic.js', 'lib0', 'ws', 'yjs')) {
-    $moduleSource = Join-Path (Join-Path $projectRoot 'node_modules') $moduleName
-    if (-not (Test-Path -LiteralPath $moduleSource -PathType Container)) {
-        throw "Runtime dependency is missing: $moduleSource"
-    }
-    Copy-Item -LiteralPath $moduleSource -Destination (Join-Path $packageRoot 'node_modules') -Recurse
-}
+Copy-Item -LiteralPath $reviewWebSource -Destination (Join-Path $packageRoot 'review-web') -Recurse
+$localesRoot = Join-Path $packageRoot 'locales'
+New-Item -ItemType Directory -Path $localesRoot -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $projectRoot 'packages\shared\locales\en.json') -Destination (Join-Path $localesRoot 'en.json')
 New-Item -ItemType Directory -Path (Join-Path $packageRoot 'scripts') -Force | Out-Null
 foreach ($scriptName in @(
     'start-agent-ui.ps1',
@@ -55,7 +49,6 @@ foreach ($scriptName in @(
     'agent-network.ps1',
     'cli-access-ui.ps1',
     'hash-utils.ps1',
-    'check-node-runtime.mjs',
     'update-client.ps1',
     'client-update-ui.ps1',
     'client-update-transfer.ps1',
@@ -70,8 +63,7 @@ foreach ($scriptName in @(
     'backup-server.ps1',
     'install-backup-task.ps1',
     'backup-schedule.ps1',
-    'set-backup-passphrase.ps1',
-    'manage-server.mjs'
+    'set-backup-passphrase.ps1'
 )) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $scriptName) `
         -Destination (Join-Path (Join-Path $packageRoot 'scripts') $scriptName)
@@ -79,7 +71,12 @@ foreach ($scriptName in @(
 $reviewRoot = Join-Path $packageRoot 'review'
 New-Item -ItemType Directory -Path $reviewRoot -Force | Out-Null
 Copy-Item -LiteralPath $reviewHost -Destination $reviewRoot
-Copy-Item -LiteralPath (Join-Path $targetRoot 'release\eaw-hub.exe') -Destination $packageRoot
+Copy-Item -LiteralPath $agentExecutable -Destination $packageRoot
+Copy-Item -LiteralPath $cliExecutable -Destination $packageRoot
+[System.IO.File]::WriteAllText(
+    (Join-Path $packageRoot 'client-metadata.json'),
+    ($clientMetadataJson + "`n"),
+    [System.Text.UTF8Encoding]::new($false))
 Copy-Item -LiteralPath (Join-Path $projectRoot 'VERSION') -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $projectRoot 'Launch EaW Hub Agent.cmd') -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $projectRoot 'Launch EaW Hub Review.cmd') -Destination $packageRoot

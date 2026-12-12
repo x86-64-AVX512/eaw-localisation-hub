@@ -33,7 +33,7 @@ function Start-ClientUpdateCheck {
     if (-not $Install -and ([DateTime]::UtcNow - $script:lastUpdateCheckAt).TotalMinutes -lt 5) { return }
     $updater = Join-Path $PSScriptRoot 'update-client.ps1'
     if (-not (Test-Path -LiteralPath $updater -PathType Leaf) -or
-        -not (Test-Path -LiteralPath (Join-Path $projectRoot 'node.exe') -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $projectRoot 'eaw-agent.exe') -PathType Leaf) -or
         -not (Test-Path -LiteralPath (Join-Path $projectRoot 'review\EaWReview.exe') -PathType Leaf)) {
         if ($Install) { throw (Get-EawUiText -Text 'Обновление доступно только для установленного клиента, не для исходников.') }
         return
@@ -309,10 +309,22 @@ function Quote-AgentArgument {
     '"' + $Value + '"'
 }
 
-function Get-NodeExecutable {
-    $bundled = Join-Path $projectRoot 'node.exe'
-    if (Test-Path -LiteralPath $bundled) { return $bundled }
-    (Get-Command node.exe -ErrorAction Stop).Source
+function Get-AgentLaunchSpec {
+    foreach ($candidate in @(
+        (Join-Path $projectRoot 'eaw-agent.exe'),
+        (Join-Path $projectRoot 'rust\target\release\eaw-agent.exe'),
+        (Join-Path $projectRoot 'rust\target\debug\eaw-agent.exe')
+    )) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return [pscustomobject]@{ Executable = $candidate; PrefixArguments = @(); Native = $true }
+        }
+    }
+    $legacyEntry = Join-Path $projectRoot 'apps\agent\src\main.mjs'
+    if (Test-Path -LiteralPath $legacyEntry -PathType Leaf) {
+        $node = (Get-Command node.exe -ErrorAction Stop).Source
+        return [pscustomobject]@{ Executable = $node; PrefixArguments = @($legacyEntry); Native = $false }
+    }
+    throw (Get-EawUiText -Text 'Не найден исполняемый файл eaw-agent.exe. Переустановите клиент или соберите Rust-агент.')
 }
 
 function Set-StartupShortcut {
@@ -329,7 +341,11 @@ function Set-StartupShortcut {
     $shortcut.Arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ' +
         (Quote-AgentArgument $PSCommandPath) + ' -StartMinimized'
     $shortcut.WorkingDirectory = $projectRoot
-    $shortcut.IconLocation = (Join-Path $projectRoot 'node.exe')
+    $iconPath = @(
+        (Join-Path $projectRoot 'review\EaWReview.exe'),
+        (Join-Path $projectRoot 'eaw-agent.exe')
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ($iconPath) { $shortcut.IconLocation = $iconPath }
     $shortcut.Save()
 }
 
@@ -821,8 +837,8 @@ function Start-AgentProcess {
     Save-AgentConfig $config
     Set-StartupShortcut -Enabled $startupCheck.Checked
     New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
-    $arguments = @(
-        (Join-Path $projectRoot 'apps\agent\src\main.mjs'),
+    $launch = Get-AgentLaunchSpec
+    $arguments = @($launch.PrefixArguments) + @(
         '--repo', $config.Repo,
         '--server', $config.Server,
         '--user', $config.User,
@@ -833,8 +849,12 @@ function Start-AgentProcess {
     $argumentLine = ($arguments | ForEach-Object { Quote-AgentArgument ([string]$_) }) -join ' '
     $previousToken = $env:EAW_HUB_TOKEN
     try {
-        $env:EAW_HUB_TOKEN = $credential.Secret
-        $script:agentProcess = Start-Process -FilePath (Get-NodeExecutable) `
+        if ($launch.Native) {
+            Remove-Item Env:EAW_HUB_TOKEN -ErrorAction SilentlyContinue
+        } else {
+            $env:EAW_HUB_TOKEN = $credential.Secret
+        }
+        $script:agentProcess = Start-Process -FilePath $launch.Executable `
             -ArgumentList $argumentLine `
             -WorkingDirectory $projectRoot `
             -WindowStyle Hidden `

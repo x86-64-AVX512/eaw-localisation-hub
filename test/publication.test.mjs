@@ -56,7 +56,7 @@ test('public repository metadata declares GPL-2.0-only and publication safeguard
   assert.match(workflow, /cargo fmt --check/);
   assert.match(workflow, /cargo clippy --locked --all-targets -- -D warnings/);
   assert.match(workflow, /cargo test --locked/);
-  assert.match(workflow, /cargo build --release --locked --package eaw-cli/);
+  assert.match(workflow, /cargo build --release --locked --package eaw-cli --package eaw-agent/);
   assert.doesNotMatch(workflow, /zig/i);
   await assert.rejects(access(new URL('../scripts/bootstrap-zig.ps1', import.meta.url)), { code: 'ENOENT' });
   await assert.rejects(access(new URL('../apps/review-host/src/main.cpp', import.meta.url)), { code: 'ENOENT' });
@@ -81,9 +81,12 @@ test('Windows and source packages carry the Rust client artifacts', async () => 
   ]);
   assert.match(host, /cargo build --release --locked[\s\S]+--package eaw-review/u);
   assert.match(host, /Copy-Item.+eaw-review\.exe/u);
-  assert.match(client, /cargo build --release --locked[\s\S]+--package eaw-cli/u);
-  assert.match(client, /Copy-Item.+eaw-hub\.exe/u);
-  assert.match(check, /'eaw-hub\.exe', 'review\/EaWReview\.exe'/u);
+  assert.match(client, /cargo build --release --locked[\s\S]+--package eaw-cli --package eaw-agent/u);
+  assert.match(client, /Copy-Item.+agentExecutable/u);
+  assert.match(client, /Copy-Item.+cliExecutable/u);
+  assert.doesNotMatch(client, /node\.exe|node_modules/u);
+  assert.match(check, /'eaw-agent\.exe', 'eaw-hub\.exe', 'review\/EaWReview\.exe'/u);
+  assert.match(check, /'node\.exe'/u);
   assert.match(source, /\$sourceDirectories = .+'rust'/u);
   assert.match(source, /\$excludedDirectoryNames = .+'target'/u);
 });

@@ -6,6 +6,7 @@
 //! shared across Agent and (future) Server.
 
 pub mod ai_localisation;
+pub mod backup_crypto;
 pub mod constants;
 pub mod localisation;
 pub mod merge;

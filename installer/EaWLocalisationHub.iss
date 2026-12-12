@@ -31,7 +31,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
-CloseApplicationsFilter=EaWReview.exe
+CloseApplicationsFilter=EaWReview.exe,eaw-agent.exe,eaw-hub.exe
 RestartApplications=no
 UninstallDisplayName=EaW Localisation Hub {#AppVersion}
 UninstallDisplayIcon={app}\review\EaWReview.exe
@@ -65,6 +65,15 @@ russian.DeleteSettings=Удалить локальные настройки EaW 
 [Tasks]
 Name: "autostart"; Description: "{cm:Autostart}"; GroupDescription: "{cm:Extras}"; Flags: unchecked
 Name: "desktopicon"; Description: "{cm:DesktopIcon}"; GroupDescription: "{cm:Extras}"; Flags: unchecked
+
+[InstallDelete]
+Type: files; Name: "{app}\node.exe"
+Type: files; Name: "{app}\THIRD-PARTY-NODE-LICENSE.txt"
+Type: files; Name: "{app}\scripts\check-node-runtime.mjs"
+Type: files; Name: "{app}\scripts\manage-server.mjs"
+Type: filesandordirs; Name: "{app}\node_modules"
+Type: filesandordirs; Name: "{app}\apps"
+Type: filesandordirs; Name: "{app}\packages"
 
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

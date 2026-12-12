@@ -12,8 +12,13 @@
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+$agentExecutable = @(
+    (Join-Path $projectRoot 'eaw-agent.exe'),
+    (Join-Path $projectRoot 'rust\target\release\eaw-agent.exe'),
+    (Join-Path $projectRoot 'rust\target\debug\eaw-agent.exe')
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+
 $arguments = @(
-    '.\apps\agent\src\main.mjs',
     '--repo', $Repo,
     '--user', $User,
     '--server', $Server,
@@ -31,7 +36,11 @@ if ($TokenFile) {
 
 Push-Location $projectRoot
 try {
-    & node @arguments
+    if ($agentExecutable) {
+        & $agentExecutable @arguments
+    } else {
+        & node '.\apps\agent\src\main.mjs' @arguments
+    }
     exit $LASTEXITCODE
 }
 finally {

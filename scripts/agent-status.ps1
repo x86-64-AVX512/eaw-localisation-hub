@@ -3,16 +3,27 @@
 function Get-EawHubClientStatusMetadata {
     param([Parameter(Mandatory = $true)][string]$ProjectRoot)
     $versionPath = Join-Path $ProjectRoot 'VERSION'
-    $constantsPath = Join-Path $ProjectRoot 'packages\shared\src\constants.mts'
     $version = (Get-Content -LiteralPath $versionPath -Raw -Encoding utf8).Trim()
-    $constants = Get-Content -LiteralPath $constantsPath -Raw -Encoding utf8
-    $protocolMatch = [regex]::Match($constants, 'PROTOCOL_VERSION\s*=\s*(\d+)')
-    if ($null -eq (ConvertTo-EawHubVersionParts -Version $version) -or -not $protocolMatch.Success) {
+    $protocol = $null
+    $metadataPath = Join-Path $ProjectRoot 'client-metadata.json'
+    if (Test-Path -LiteralPath $metadataPath -PathType Leaf) {
+        $metadata = Get-Content -LiteralPath $metadataPath -Raw -Encoding utf8 | ConvertFrom-Json
+        if ([string]$metadata.version -cne $version) {
+            throw (Get-EawUiText -Text 'Не удалось определить локальную версию клиента или протокола.')
+        }
+        $protocol = [int]$metadata.protocol
+    } else {
+        $constantsPath = Join-Path $ProjectRoot 'packages\shared\src\constants.mts'
+        $constants = Get-Content -LiteralPath $constantsPath -Raw -Encoding utf8
+        $protocolMatch = [regex]::Match($constants, 'PROTOCOL_VERSION\s*=\s*(\d+)')
+        if ($protocolMatch.Success) { $protocol = [int]$protocolMatch.Groups[1].Value }
+    }
+    if ($null -eq (ConvertTo-EawHubVersionParts -Version $version) -or $null -eq $protocol -or $protocol -le 0) {
         throw (Get-EawUiText -Text 'Не удалось определить локальную версию клиента или протокола.')
     }
     [pscustomobject]@{
         Version = $version
-        Protocol = [int]$protocolMatch.Groups[1].Value
+        Protocol = $protocol
     }
 }
 

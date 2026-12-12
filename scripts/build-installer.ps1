@@ -18,12 +18,16 @@ $checksumOutput = "$output.sha256"
 if (-not (Test-Path -LiteralPath $definition -PathType Leaf)) {
     throw "Inno Setup definition is missing: $definition"
 }
-if (-not (Test-Path -LiteralPath (Join-Path $payloadDirectory 'review\EaWReview.exe') -PathType Leaf)) {
+if (-not (Test-Path -LiteralPath (Join-Path $payloadDirectory 'review\EaWReview.exe') -PathType Leaf) -or
+    -not (Test-Path -LiteralPath (Join-Path $payloadDirectory 'eaw-agent.exe') -PathType Leaf) -or
+    -not (Test-Path -LiteralPath (Join-Path $payloadDirectory 'eaw-hub.exe') -PathType Leaf) -or
+    -not (Test-Path -LiteralPath (Join-Path $payloadDirectory 'review-web\index.html') -PathType Leaf)) {
     throw "Build the client package first; installer payload is missing: $payloadDirectory"
 }
-
-& (Join-Path $payloadDirectory 'node.exe') (Join-Path $PSScriptRoot 'check-node-runtime.mjs')
-if ($LASTEXITCODE -ne 0) { throw 'Refusing to build an installer with an unsafe Node.js runtime.' }
+if ((Test-Path -LiteralPath (Join-Path $payloadDirectory 'node.exe')) -or
+    (Test-Path -LiteralPath (Join-Path $payloadDirectory 'node_modules'))) {
+    throw 'Refusing to build a native client installer containing obsolete Node.js runtime files.'
+}
 
 $compilerCandidates = @(
     (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),

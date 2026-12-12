@@ -4,7 +4,7 @@ EaW Localisation Hub is licensed under GPL-2.0-only. It uses or redistributes th
 
 | Component | Purpose | License | Source |
 | --- | --- | --- | --- |
-| Node.js | Bundled JavaScript runtime | MIT and bundled third-party notices | <https://nodejs.org/> |
+| Node.js | Server runtime and bundled Deployer runtime | MIT and bundled third-party notices | <https://nodejs.org/> |
 | Monaco Editor | Review editor | MIT | <https://github.com/microsoft/monaco-editor> |
 | DOMPurify | HTML sanitization within Monaco | Apache-2.0 or MPL-2.0 | <https://github.com/cure53/DOMPurify> |
 | nspell | Local Hunspell-compatible spelling engine | MIT | <https://github.com/wooorm/nspell> |
@@ -19,6 +19,6 @@ EaW Localisation Hub is licensed under GPL-2.0-only. It uses or redistributes th
 | Microsoft WebView2 Loader | Statically linked Review Host bootstrapper | Microsoft WebView2 SDK license | <https://www.nuget.org/packages/Microsoft.Web.WebView2/License> |
 | Caddy | Optional TLS reverse proxy Docker image | Apache-2.0 | <https://github.com/caddyserver/caddy> |
 
-The distributable packages retain dependency license files. The bundled Node.js runtime is accompanied by the complete `LICENSE` file from the exact Node.js distribution used for the build. `package-lock.json` and `rust/Cargo.lock` record exact JavaScript and Rust dependency versions.
+The distributable packages retain dependency license files. Packages that bundle a Node.js runtime (such as Deployer) include the complete `LICENSE` file from the exact Node.js distribution used for the build; the native Windows client (`eaw-agent.exe`, `eaw-hub.exe`, `EaWReview.exe`) does not bundle Node.js. `package-lock.json` and `rust/Cargo.lock` record exact JavaScript and Rust dependency versions.
 
 Microsoft WebView2 Runtime, GitHub Desktop, Git for Windows, Docker and Inno Setup are external prerequisites or build tools and are not relicensed by this project.

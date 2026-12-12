@@ -24,8 +24,11 @@ if (-not $passphrase) {
 New-Item -ItemType Directory -Path $Destination -Force | Out-Null
 $target = Join-Path $Destination ("eaw-hub-" + [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss') + '.eawhub.enc')
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$node = Join-Path $projectRoot 'node.exe'
-if (-not (Test-Path -LiteralPath $node)) { $node = (Get-Command node.exe -ErrorAction Stop).Source }
+$agent = @(
+    (Join-Path $projectRoot 'eaw-agent.exe'),
+    (Join-Path $projectRoot 'rust\target\release\eaw-agent.exe'),
+    (Join-Path $projectRoot 'rust\target\debug\eaw-agent.exe')
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 $oldAdmin = $env:EAW_HUB_ADMIN_TOKEN
 $oldPassphrase = $env:EAW_HUB_BACKUP_PASSPHRASE
 try {
@@ -34,8 +37,14 @@ try {
     $previousErrorAction = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $commandOutput = @(& $node (Join-Path $PSScriptRoot 'manage-server.mjs') `
-            backup --server $Server --output $target 2>&1)
+        if ($agent) {
+            $commandOutput = @(& $agent backup --server $Server --output $target 2>&1)
+        } else {
+            $node = Join-Path $projectRoot 'node.exe'
+            if (-not (Test-Path -LiteralPath $node)) { $node = (Get-Command node.exe -ErrorAction Stop).Source }
+            $commandOutput = @(& $node (Join-Path $PSScriptRoot 'manage-server.mjs') `
+                backup --server $Server --output $target 2>&1)
+        }
         $exitCode = $LASTEXITCODE
     } finally { $ErrorActionPreference = $previousErrorAction }
     if ($exitCode -ne 0) {

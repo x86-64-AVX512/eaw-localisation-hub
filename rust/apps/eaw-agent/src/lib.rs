@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent_hub;
+pub mod backup_client;
 pub mod checkout_gate;
 pub mod cli_api;
 mod cli_commands;

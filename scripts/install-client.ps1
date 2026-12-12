@@ -11,21 +11,32 @@ if ($version -cnotmatch '^\d+\.\d+\.\d+(?:F|-beta\.)\d+$') { throw "Invalid clie
 if (-not $InstallDirectory) {
     $InstallDirectory = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "Programs\EaW Localisation Hub\Client-$version"
 }
-$nodeSource = Join-Path $sourceRoot 'node.exe'
-if (-not (Test-Path -LiteralPath $nodeSource)) { throw "Bundled Node.js is missing: $nodeSource" }
+$agentSource = Join-Path $sourceRoot 'eaw-agent.exe'
+if (-not (Test-Path -LiteralPath $agentSource -PathType Leaf)) { throw "Native Agent executable is missing: $agentSource" }
 
 New-Item -ItemType Directory -Path $InstallDirectory -Force | Out-Null
-foreach ($name in @('apps', 'packages', 'scripts', 'node_modules', 'review')) {
+foreach ($name in @('locales', 'review', 'review-web', 'scripts')) {
     $source = Join-Path $sourceRoot $name
     if (-not (Test-Path -LiteralPath $source)) { throw "Client package is missing: $source" }
     Copy-Item -LiteralPath $source -Destination $InstallDirectory -Recurse -Force
 }
-Copy-Item -LiteralPath $nodeSource -Destination (Join-Path $InstallDirectory 'node.exe') -Force
-Copy-Item -LiteralPath (Join-Path $sourceRoot 'Launch EaW Hub Agent.cmd') -Destination $InstallDirectory -Force
-Copy-Item -LiteralPath (Join-Path $sourceRoot 'Launch EaW Hub Review.cmd') -Destination $InstallDirectory -Force
-Copy-Item -LiteralPath (Join-Path $sourceRoot 'Launch EaW Hub Admin.cmd') -Destination $InstallDirectory -Force
-Copy-Item -LiteralPath (Join-Path $sourceRoot 'Launch EaW Hub Team Management.cmd') -Destination $InstallDirectory -Force
-Copy-Item -LiteralPath (Join-Path $sourceRoot 'VERSION') -Destination $InstallDirectory -Force
+foreach ($fileName in @(
+    'eaw-agent.exe',
+    'eaw-hub.exe',
+    'eaw-hub.cmd',
+    'client-metadata.json',
+    'LICENSE',
+    'THIRD_PARTY_NOTICES.md',
+    'Launch EaW Hub Agent.cmd',
+    'Launch EaW Hub Review.cmd',
+    'Launch EaW Hub Admin.cmd',
+    'Launch EaW Hub Team Management.cmd',
+    'VERSION'
+)) {
+    $fileSource = Join-Path $sourceRoot $fileName
+    if (-not (Test-Path -LiteralPath $fileSource -PathType Leaf)) { throw "Client package is missing: $fileSource" }
+    Copy-Item -LiteralPath $fileSource -Destination $InstallDirectory -Force
+}
 
 if (-not $SkipShortcuts) {
     $shell = New-Object -ComObject WScript.Shell

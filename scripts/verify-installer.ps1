@@ -10,7 +10,10 @@ $definition = Get-Content -LiteralPath $definitionPath -Raw -Encoding utf8
 $requiredPatterns = @(
     'PrivilegesRequired=admin',
     'ArchitecturesAllowed=x64compatible',
-    'CloseApplicationsFilter=EaWReview.exe',
+    'CloseApplicationsFilter=EaWReview.exe,eaw-agent.exe,eaw-hub.exe',
+    '[InstallDelete]',
+    'Name: "{app}\node.exe"',
+    'Name: "{app}\node_modules"',
     "OutputBaseFilename=EaW-Localisation-Hub-Setup-{#AppVersion}",
     'IsWebView2Installed',
     "WebView2ClientId = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'",

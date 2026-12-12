@@ -101,7 +101,7 @@ if (-not $resolvedTest.StartsWith($resolvedTemp, [System.StringComparison]::Ordi
     throw 'Refusing to create updater test files outside the temporary directory.'
 }
 $oldProcess = $null
-$oldNode = ''
+$oldAgent = ''
 try {
     New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
     $stateRoot = $testRoot
@@ -197,21 +197,36 @@ try {
         }
         Assert-ClientReleaseInstaller -Release $builtRelease -InstallerPath $builtInstaller -ChecksumPath $builtChecksum
         $packageRoot = Join-Path $projectRoot "dist\EaW-Hub-Client-$builtVersion"
-        $oldNode = Join-Path $packageRoot 'node.exe'
-        if (-not (Test-Path -LiteralPath $oldNode -PathType Leaf)) {
+        $oldAgent = Join-Path $packageRoot 'eaw-agent.exe'
+        if (-not (Test-Path -LiteralPath $oldAgent -PathType Leaf)) {
             throw 'Build the client package before the process-switch integration test.'
         }
-        $oldProcess = Start-Process -FilePath $oldNode -ArgumentList '-e "setInterval(()=>{},1000)"' `
-            -WindowStyle Hidden -PassThru
-        Start-Sleep -Milliseconds 200
-        if ($oldProcess.HasExited) { throw 'The simulated old Agent did not start.' }
-        $instance = [pscustomobject]@{
-            schema = 1
-            pid = $oldProcess.Id
-            startedAt = $oldProcess.StartTime.ToUniversalTime().ToString('o')
+        $fakeRepo = Join-Path $testRoot 'repo'
+        New-Item -ItemType Directory -Path $fakeRepo -Force | Out-Null
+        & git -C $fakeRepo init -q
+        if ($LASTEXITCODE -ne 0) { throw 'Could not initialize temporary Git repository for updater test.' }
+        & git -C $fakeRepo -c user.name=Test -c user.email=test@example.invalid commit --allow-empty -q -m init
+        if ($LASTEXITCODE -ne 0) { throw 'Could not create initial commit for updater test.' }
+        $agentArgs = @(
+            '--repo', $fakeRepo,
+            '--workspace', 'main',
+            '--server', 'ws://127.0.0.1:1',
+            '--state', $stateRoot
+        ) | ForEach-Object { '"' + $_ + '"' }
+        $oldProcess = Start-Process -FilePath $oldAgent -ArgumentList ($agentArgs -join ' ') `
+            -WorkingDirectory $packageRoot -WindowStyle Hidden -PassThru
+        $instanceFile = Join-Path $stateRoot 'agent-instance.json'
+        $sessionFile = Join-Path $stateRoot 'review-session.json'
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        while ((-not (Test-Path -LiteralPath $instanceFile -PathType Leaf) -or
+                -not (Test-Path -LiteralPath $sessionFile -PathType Leaf)) -and [DateTime]::UtcNow -lt $deadline) {
+            if ($oldProcess.HasExited) { throw 'The simulated old Agent exited before registering.' }
+            Start-Sleep -Milliseconds 100
         }
-        [System.IO.File]::WriteAllText((Join-Path $stateRoot 'agent-instance.json'),
-            ($instance | ConvertTo-Json -Compress), [System.Text.UTF8Encoding]::new($false))
+        if ($oldProcess.HasExited -or -not (Test-Path -LiteralPath $instanceFile -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $sessionFile -PathType Leaf)) {
+            throw 'The simulated old Agent did not start.'
+        }
         $originalRoot = $projectRoot
         try {
             $projectRoot = $packageRoot
@@ -286,7 +301,7 @@ try {
         try {
             $oldProcess.Refresh()
             if (-not $oldProcess.HasExited -and
-                [string]::Equals($oldProcess.Path, $oldNode, [System.StringComparison]::OrdinalIgnoreCase)) {
+                [string]::Equals($oldProcess.Path, $oldAgent, [System.StringComparison]::OrdinalIgnoreCase)) {
                 Stop-Process -Id $oldProcess.Id -Force -ErrorAction SilentlyContinue
             }
         } catch {}
