@@ -441,8 +441,8 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let result = tray::run(&labels(lang), |event| match event {
         Event::Exit => {
-            window_close_pending.store(true, Ordering::Release);
             exit_tx.send_modify(|s| {
+                window_close_pending.store(true, Ordering::Release);
                 s.seq += 1;
                 if s.mode != ExitMode::WindowClose {
                     s.requested_at = Some(Instant::now());

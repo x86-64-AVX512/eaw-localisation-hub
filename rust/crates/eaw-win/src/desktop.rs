@@ -83,6 +83,23 @@ impl NamedEvent {
         unsafe { WaitForSingleObject(self.handle.0, 0) == WAIT_OBJECT_0 }
     }
 
+    pub fn set(&self) -> Result<()> {
+        // SAFETY: handle was created with full event rights and is still open.
+        unsafe { SetEvent(self.handle.0) }
+    }
+
+    pub fn open_wait(name: &str) -> Result<Option<Self>> {
+        // SAFETY: opens an existing named event with SYNCHRONIZE only; closed by Owned.
+        match unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(name)) } {
+            Ok(h) => Ok(Some(Self {
+                handle: Owned(h),
+                reset_on_drop: false,
+            })),
+            Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn wait_ms(&self, ms: u32) -> Result<bool> {
         // SAFETY: handle is valid for the lifetime of Self.
         match unsafe { WaitForSingleObject(self.handle.0, ms) } {
@@ -464,5 +481,14 @@ mod tests {
         assert!(NamedEvent::is_open_and_signaled(&gate_name));
         drop(gate);
         assert!(!NamedEvent::is_open_and_signaled(&gate_name));
+
+        let go_name = format!(r"Local\EaWHubTestGo-{}", std::process::id());
+        assert!(NamedEvent::open_wait(&go_name).unwrap().is_none());
+        let parent_go = NamedEvent::create(&go_name, false, false).unwrap();
+        let worker_go = NamedEvent::open_wait(&go_name).unwrap().unwrap();
+        assert!(!worker_go.wait_ms(1).unwrap());
+        parent_go.set().unwrap();
+        drop(parent_go);
+        assert!(worker_go.wait_ms(10).unwrap());
     }
 }

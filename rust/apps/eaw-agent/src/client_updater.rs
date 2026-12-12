@@ -477,7 +477,9 @@ async fn perform_update(
 ) -> Result<()> {
     let cancelled = || status.report("cancelled", "Update cancelled", "", 0, 0);
     let cancel_ref = cancel_event.as_ref();
-    let (s, path, _image, _work) = {
+    // Bind `_work` BEFORE `_image`: Rust drops local bindings in reverse order, so
+    // `_image` closes its FILE_SHARE_READ handle before `Work::drop` removes the directory.
+    let (s, path, _work, _image) = {
         let signal = async {
             let ctrl_c = async {
                 if tokio::signal::ctrl_c().await.is_err() {
@@ -529,24 +531,31 @@ async fn perform_update(
         else {
             return cancelled();
         };
-        (s.version, path, image, work)
+        (s.version, path, work, image)
     };
     if let Some(p) = owner
         && p.wait(0)?
     {
         return cancelled();
     }
-    // Re-check cancellation right before crossing the point-of-no-return into
-    // `installing` (covers late --cancel signals during final SHA-256 verification).
-    if cancel_event.as_ref().is_some_and(NamedEvent::is_signaled) {
-        return cancelled();
-    }
     if installed(root)? != installed_version {
         return Err("Installation changed while downloading".into());
     }
-    // Close the cancel event once installation begins so subsequent `--cancel`
-    // requests clearly report that cancellation is no longer possible.
-    drop(cancel_event);
+    // Atomically check final cancellation and close the cancel event under the
+    // operation's cancel lock so `--cancel` either wins cleanly before `installing`
+    // or sees the closed event and reports an error.
+    let cancelled_late = {
+        let _cancel_lock = match status.operation_id {
+            Some(op_id) => MutexGuard::acquire_timeout(&cancel_lock_name(op_id), 5000)?,
+            None => None,
+        };
+        let was_signaled = cancel_event.as_ref().is_some_and(NamedEvent::is_signaled);
+        drop(cancel_event);
+        was_signaled
+    };
+    if cancelled_late {
+        return cancelled();
+    }
     status.report("installing", "Starting Setup", &s, 0, 0)?;
     let _stopping_gate = {
         let _start_gate = MutexGuard::acquire_timeout(AGENT_START_GATE_MUTEX, 5000)?
@@ -577,8 +586,16 @@ fn cancel_event_name(id: Uuid) -> String {
     format!(r"Local\EaWHubClientUpdateCancel-{id}")
 }
 
+fn cancel_lock_name(id: Uuid) -> String {
+    format!(r"Local\EaWHubClientUpdateCancelLock-{id}")
+}
+
 fn ready_event_name(id: Uuid) -> String {
     format!(r"Local\EaWHubClientUpdateReady-{id}")
+}
+
+fn go_event_name(id: Uuid) -> String {
+    format!(r"Local\EaWHubClientUpdateGo-{id}")
 }
 
 struct WorkerCleanupGuard {
@@ -670,6 +687,8 @@ pub async fn run(args: &[String]) -> Result<()> {
         if !flags.is_empty() {
             return Err("Unexpected arguments with --cancel".into());
         }
+        let _cancel_lock = MutexGuard::acquire_timeout(&cancel_lock_name(id), 5000)?
+            .ok_or("Update operation is busy; retry cancel")?;
         let signaled = NamedEvent::signal_existing(&cancel_event_name(id))?;
         if json {
             let _ = writeln!(
@@ -698,13 +717,14 @@ pub async fn run(args: &[String]) -> Result<()> {
     let installed_exe = root.join("eaw-agent.exe");
     // Register RAII worker cleanup immediately so early validation failures still remove
     // the temporary update-<uuid>.exe copy.
+    let worker_id = if install {
+        worker_id_for_exe(&exe, &state)
+    } else {
+        None
+    };
     let _worker_cleanup = WorkerCleanupGuard {
         installed_exe: installed_exe.clone(),
-        worker_id: if install {
-            worker_id_for_exe(&exe, &state)
-        } else {
-            None
-        },
+        worker_id,
     };
     let operation_id = if install {
         Some(match opts.get("--operation-id") {
@@ -723,10 +743,13 @@ pub async fn run(args: &[String]) -> Result<()> {
     {
         let _ = installed(&root)?;
         let op_id = operation_id.ok_or("Missing operation ID")?;
-        // Hold the cancel event continuously from before worker spawn until the
-        // worker confirms it has opened its own handle (zero window for missed --cancel).
+        // Two-way handshake: parent holds the cancel event continuously and creates
+        // `go_ev` unsignaled. Only if the worker signals `ready_ev` within the
+        // deadline does the parent signal `go_ev` and publish `starting`; otherwise
+        // the delayed worker aborts cleanly without touching client state.
         let _cancel_hold = NamedEvent::create(&cancel_event_name(op_id), false, false)?;
         let ready_ev = NamedEvent::create(&ready_event_name(op_id), false, false)?;
+        let go_ev = NamedEvent::create(&go_event_name(op_id), false, false)?;
         fs::create_dir_all(&state)?;
         let copy = worker(&state, Uuid::new_v4());
         if let Err(e) = fs::copy(&exe, &copy) {
@@ -747,7 +770,7 @@ pub async fn run(args: &[String]) -> Result<()> {
                 return Err(e.into());
             }
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while !ready_ev.wait_ms(50)? {
             if child.try_wait()?.is_some() {
                 let _ = fs::remove_file(&copy);
@@ -757,6 +780,7 @@ pub async fn run(args: &[String]) -> Result<()> {
                 return Err("Update worker did not initialize in time".into());
             }
         }
+        go_ev.set()?;
         if json {
             let status = Status {
                 state: &state,
@@ -768,11 +792,18 @@ pub async fn run(args: &[String]) -> Result<()> {
         }
         return Ok(());
     }
-    // Open the worker's own handle to the cancel event BEFORE signalling ready to the
-    // parent so ownership is continuous even if the mutex is busy or initialization fails.
+    // Open the worker's own handle to the cancel event BEFORE completing the two-way
+    // handshake with the parent so ownership is continuous and timed-out workers abort.
     let cancel_event = if let Some(op_id) = operation_id {
         let ev = NamedEvent::create(&cancel_event_name(op_id), false, false)?;
-        let _ = NamedEvent::signal_existing(&ready_event_name(op_id));
+        if worker_id.is_some() {
+            let Some(go_ev) = NamedEvent::open_wait(&go_event_name(op_id))? else {
+                return Err("Update parent timed out before handshake".into());
+            };
+            if !NamedEvent::signal_existing(&ready_event_name(op_id))? || !go_ev.wait_ms(5000)? {
+                return Err("Update parent did not confirm start".into());
+            }
+        }
         Some(ev)
     } else {
         None
@@ -1107,6 +1138,27 @@ mod tests {
         // Missing cancel event returns an error from `--cancel <uuid>` instead of silent success.
         let absent = Uuid::new_v4();
         assert!(run(&["--cancel".into(), absent.to_string()]).await.is_err());
+    }
+
+    #[test]
+    fn work_dir_drop_succeeds_when_share_mode_image_handle_drops_first() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("setup.exe");
+        fs::write(&file, b"installer").unwrap();
+        {
+            let (_work, _image) = {
+                let work = Work(dir.clone());
+                let image = fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(&file)
+                    .unwrap();
+                (work, image)
+            };
+        }
+        assert!(!dir.exists());
     }
 
     #[tokio::test]

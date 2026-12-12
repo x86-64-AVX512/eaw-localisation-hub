@@ -30,6 +30,7 @@ struct BackupOptions {
     passphrase: Zeroizing<String>,
     passphrase_file: Option<PathBuf>,
     output: Option<PathBuf>,
+    empty_output: Option<PathBuf>,
     unencrypted: bool,
 }
 
@@ -57,6 +58,7 @@ fn parse_backup_args(argv: &[String]) -> Result<BackupOptions, String> {
         passphrase: Zeroizing::new(env_passphrase),
         passphrase_file: None,
         output: None,
+        empty_output: None,
         unencrypted: false,
     };
 
@@ -379,16 +381,22 @@ async fn execute(options: BackupOptions) -> Result<(serde_json::Value, usize), S
         .await
         .map_err(|err| format!("Backup processing task failed: {err}"))??;
 
-    let output = match options.output {
-        Some(path) => path,
-        None => {
-            let ext = if options.unencrypted {
-                ".eawhub.gz"
-            } else {
-                ".eawhub.enc"
-            };
-            let stamp = format_utc_iso(SystemTime::now()).replace(':', "-");
-            resolve_path(&format!("eaw-hub-{stamp}{ext}"))
+    let output = if file_count == 0
+        && let Some(empty_path) = options.empty_output
+    {
+        empty_path
+    } else {
+        match options.output {
+            Some(path) => path,
+            None => {
+                let ext = if options.unencrypted {
+                    ".eawhub.gz"
+                } else {
+                    ".eawhub.enc"
+                };
+                let stamp = format_utc_iso(SystemTime::now()).replace(':', "-");
+                resolve_path(&format!("eaw-hub-{stamp}{ext}"))
+            }
         }
     };
 
@@ -633,14 +641,17 @@ pub async fn managed(args: &[String], schedule: bool) -> crate::desktop_commands
     }
     eaw_win::desktop::detach_private_console();
     let prefix = server_backup_prefix(&normalized_base);
+    let empty_prefix = empty_server_backup_prefix(&normalized_base);
     let stamp = format_utc_iso(SystemTime::now()).replace(':', "-");
     let unique = uuid::Uuid::new_v4().simple().to_string();
     let output = dest.join(format!("{prefix}{stamp}-{unique}.eawhub.enc"));
+    let empty_output = dest.join(format!("{empty_prefix}{stamp}-{unique}.eawhub.enc"));
     let options = BackupOptions {
         server: server.into(),
         token,
         passphrase,
         output: Some(output.clone()),
+        empty_output: Some(empty_output),
         unencrypted: false,
         token_file: None,
         passphrase_file: None,
@@ -649,12 +660,6 @@ pub async fn managed(args: &[String], schedule: bool) -> crate::desktop_commands
         .ok_or("Backup is already running")?;
     let (mut result, file_count) = execute(options).await?;
     if file_count == 0 {
-        // Store empty manifests under a separate prefix so they never displace
-        // meaningful backups during subsequent rotations.
-        let empty_prefix = empty_server_backup_prefix(&normalized_base);
-        let empty_output = dest.join(format!("{empty_prefix}{stamp}-{unique}.eawhub.enc"));
-        fs::rename(&output, &empty_output)?;
-        result["backup"] = empty_output.to_string_lossy().into();
         result["rotationSkippedEmpty"] = true.into();
     } else {
         result["retained"] = rotate(&dest, &output, &prefix, keep as usize)?.into();
