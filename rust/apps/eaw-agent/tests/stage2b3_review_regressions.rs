@@ -711,6 +711,21 @@ async fn flush_confirmation_handles_unrelated_error_rejected_write_stale_ack_and
                                                             ))
                                                             .await
                                                             .unwrap();
+                                                        // Send an ordered fence frame right after the stale ACK
+                                                        // on the same WS so the client knows Room processed it.
+                                                        socket
+                                                            .send(ServerWsMsg::Text(
+                                                                json!({
+                                                                    "type":"history",
+                                                                    "documentId":ID,
+                                                                    "entries":[],
+                                                                    "headId":"after-stale-ack",
+                                                                })
+                                                                .to_string()
+                                                                .into(),
+                                                            ))
+                                                            .await
+                                                            .unwrap();
                                                         stale_ack_sent.notify_one();
                                                         release_matching_ack.notified().await;
                                                         socket
@@ -793,8 +808,11 @@ async fn flush_confirmation_handles_unrelated_error_rejected_write_stale_ack_and
             tokio::time::timeout(Duration::from_secs(5), stale_ack_sent.notified())
                 .await
                 .expect("stale ack sent");
-            // Give the room loop a yield to process the stale ack, then verify still blocked/dirty!
-            tokio::task::yield_now().await;
+            // Wait for the ordered fence frame sent after the stale ACK on the same WS.
+            recv_json_until(&mut client, Duration::from_secs(5), |m| {
+                m["type"] == "history" && m["headId"] == "after-stale-ack"
+            })
+            .await;
             assert!(
                 SyncHubBridge::review_blocker_reason(hub.as_ref()).is_some(),
                 "stale sync-flushed must NOT clear shared_pending"
@@ -1960,7 +1978,8 @@ async fn ticket_apply_refreshes_open_regular_rooms_with_coalescing_and_skips_on_
         .expect("coalesced fresh personal-projection-get sent after ticket apply");
     assert_eq!(proj_count.load(Ordering::Acquire), 3);
 
-    // Failed apply must NOT trigger an extra personal-projection-get.
+    // Failed apply must NOT increment projection_refresh_generation or trigger a new projection.
+    let gen_before_fail = hub.projection_refresh_generation(REL).unwrap();
     fail_apply.store(true, Ordering::Release);
     let fail_resp = http
         .post(format!(
@@ -1973,7 +1992,24 @@ async fn ticket_apply_refreshes_open_regular_rooms_with_coalescing_and_skips_on_
         .await
         .unwrap();
     assert!(!fail_resp.status().is_success());
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        hub.projection_refresh_generation(REL),
+        Some(gen_before_fail),
+        "failed ticket apply must NOT signal projection refresh"
+    );
+    // Synchronise with the room event loop via an ordered documentVariantsRequest round-trip.
+    client
+        .send(ClientWsMsg::Text(
+            json!({"type":"documentVariantsRequest","path":file})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    recv_json_until(&mut client, Duration::from_secs(5), |m| {
+        m["type"] == "documentVariants"
+    })
+    .await;
     assert_eq!(
         proj_count.load(Ordering::Acquire),
         3,
@@ -2091,6 +2127,1164 @@ async fn ticket_rebase_allows_mod_contributor_on_english_and_crlf_merges_cleanly
         .await
         .unwrap();
     assert_eq!(rebase_resp.status(), StatusCode::OK);
+
+    server.close().await;
+    hub.close().await;
+    upstream_task.abort();
+}
+
+/// 10. HIGH #1: fastOpen=1 sends `synced` with `git.status = "checking"`, then `git-status = "current"`.
+/// Pending CRDT recovery (shared_pending) MUST resume when git-status becomes writable.
+#[tokio::test]
+async fn fast_open_checking_to_current_resumes_pending_recovery() {
+    const REL: &str = "localisation/russian/fast_open_l_russian.yml";
+    const ID: &str = "main:localisation/russian/fast_open_l_russian.yml";
+    const INITIAL: &str = "l_russian:\n KEY:0 \"v1\"\n";
+    const UPDATED: &str = "l_russian:\n KEY:0 \"v2\"\n";
+
+    let tmp = TempDir::new("fast-open-resume");
+    let (repo, state, web, file) = init_repo(&tmp, REL, INITIAL);
+    let head_sha = git_ok(&repo, &["rev-parse", "HEAD"]);
+    let head_sha_srv = head_sha.clone();
+
+    let connections = Arc::new(AtomicUsize::new(0));
+    let connections_srv = Arc::clone(&connections);
+    let server_doc = Arc::new(Mutex::new({
+        let (doc, text) = eaw_agent::crdt::text_document();
+        {
+            let mut txn = doc.transact_mut();
+            text.insert(&mut txn, 0, INITIAL);
+        }
+        (doc, text)
+    }));
+    let server_doc_srv = Arc::clone(&server_doc);
+    let checking_sent = Arc::new(Notify::new());
+    let checking_sent_srv = Arc::clone(&checking_sent);
+    let release_current = Arc::new(Notify::new());
+    let release_current_srv = Arc::clone(&release_current);
+    let resumed_and_flushed = Arc::new(Notify::new());
+    let resumed_and_flushed_srv = Arc::clone(&resumed_and_flushed);
+
+    let router = Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(json!({"version":"test", "cliAutomation":true})) }),
+        )
+        .route(
+            "/api/auth/me",
+            get(|| async {
+                Json(json!({"user":{"id":"tester","displayName":"Tester","roles":["translator"]}}))
+            }),
+        )
+        .route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let connections = Arc::clone(&connections_srv);
+                let server_doc = Arc::clone(&server_doc_srv);
+                let checking_sent = Arc::clone(&checking_sent_srv);
+                let release_current = Arc::clone(&release_current_srv);
+                let resumed_and_flushed = Arc::clone(&resumed_and_flushed_srv);
+                let head_sha = head_sha_srv.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let conn_no = connections.fetch_add(1, Ordering::AcqRel) + 1;
+                        let init_bytes = {
+                            let (doc, _) = &*server_doc.lock().unwrap();
+                            doc.transact()
+                                .encode_state_as_update_v1(&yrs::StateVector::default())
+                        };
+                        socket
+                            .send(ServerWsMsg::Binary(init_bytes.into()))
+                            .await
+                            .unwrap();
+                        let git_status = if conn_no == 2 { "checking" } else { "current" };
+                        socket
+                            .send(ServerWsMsg::Text(
+                                json!({
+                                    "type":"synced","protocol":21,"version":"test","documentId":ID,
+                                    "canSeed":false,"reservations":[],"commentThreads":[],"suggestions":[],
+                                    "presences":[],"directory":[],
+                                    "git":{"status":git_status,"branch":"main","remoteHead":head_sha,"checkedAt":1},
+                                    "identity":{"id":"tester","displayName":"Tester","roles":["translator"]},
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        if conn_no == 2 {
+                            checking_sent.notify_one();
+                            release_current.notified().await;
+                            socket
+                                .send(ServerWsMsg::Text(
+                                    json!({
+                                        "type":"git-status","status":"current","branch":"main","remoteHead":head_sha,
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await
+                                .unwrap();
+                        }
+                        while let Some(Ok(frame)) = socket.recv().await {
+                            match frame {
+                                ServerWsMsg::Binary(bytes) => {
+                                    if conn_no == 1 {
+                                        // Drop connection before applying edit so room reconnects with shared_pending=true.
+                                        break;
+                                    }
+                                    let upd = eaw_agent::crdt::decode_text_update(&bytes).unwrap();
+                                    let (doc, _) = &*server_doc.lock().unwrap();
+                                    doc.transact_mut().apply_update(upd).unwrap();
+                                }
+                                ServerWsMsg::Text(raw) => {
+                                    let msg: Value = serde_json::from_str(&raw).unwrap();
+                                    match msg["type"].as_str() {
+                                        Some("personal-projection-get") => {
+                                            let content = {
+                                                let (doc, text) = &*server_doc.lock().unwrap();
+                                                text.get_string(&doc.transact())
+                                            };
+                                            socket
+                                                .send(ServerWsMsg::Text(
+                                                    json!({
+                                                        "type":"personal-projection","documentId":ID,
+                                                        "requestId":msg["requestId"],"subjectAuthorId":"tester",
+                                                        "revision":sha256_hex(&content),
+                                                        "textBase64":BASE64.encode(&content),
+                                                    })
+                                                    .to_string()
+                                                    .into(),
+                                                ))
+                                                .await
+                                                .unwrap();
+                                        }
+                                        Some("sync-flush") => {
+                                            socket
+                                                .send(ServerWsMsg::Text(
+                                                    json!({
+                                                        "type":"sync-flushed","requestId":msg["requestId"],
+                                                    })
+                                                    .to_string()
+                                                    .into(),
+                                                ))
+                                                .await
+                                                .unwrap();
+                                            if conn_no == 2 {
+                                                resumed_and_flushed.notify_one();
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                ServerWsMsg::Close(_) => break,
+                                _ => {}
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("ws://{}", listener.local_addr().unwrap());
+    let upstream_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (hub, server, _cli) = start_agent(upstream, repo.clone(), state, web).await;
+    let mut client = connect_review_ws(&server).await;
+
+    client
+        .send(ClientWsMsg::Text(
+            json!({
+                "type":"open","path":file,"textBase64":BASE64.encode(INITIAL),"crdt":"yjs-v1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    recv_json_until(&mut client, Duration::from_secs(5), |m| {
+        m["type"] == "documentReady"
+    })
+    .await;
+
+    // Trigger edit on connection #1; server drops socket before applying it.
+    client
+        .send(ClientWsMsg::Text(
+            json!({
+                "type":"snapshot","path":file,"textBase64":BASE64.encode(UPDATED),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    // Connection #2 starts in git.status = "checking", then transitions to "current".
+    tokio::time::timeout(Duration::from_secs(5), checking_sent.notified())
+        .await
+        .expect("reconnected with checking status");
+    release_current.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(5), resumed_and_flushed.notified())
+        .await
+        .expect("pending recovery resumed after git-status: current");
+
+    recv_json_until(&mut client, Duration::from_secs(5), |m| {
+        m["type"] == "documentReady"
+    })
+    .await;
+    let server_text = {
+        let (doc, text) = &*server_doc.lock().unwrap();
+        text.get_string(&doc.transact())
+    };
+    assert_eq!(server_text, UPDATED);
+    assert!(fs::read_to_string(&file).unwrap().contains("\"v2\""));
+
+    server.close().await;
+    hub.close().await;
+    upstream_task.abort();
+}
+
+/// 11. HIGH #2: Unconfirmed `personal-projection-set` survives disconnect and is re-sent
+/// after reconnect when context is still current (and never overwrites accepted external text).
+#[tokio::test]
+async fn pending_personal_projection_set_reapplies_after_reconnect() {
+    const REL: &str = "localisation/russian/pending_proj_l_russian.yml";
+    const ID: &str = "main:localisation/russian/pending_proj_l_russian.yml";
+    const GIT: &str = "l_russian:\n K1:0 \"git1\"\n K2:0 \"git2\"\n";
+    const SHARED: &str = "l_russian:\n K1:0 \"shared1\"\n K2:0 \"shared2\"\n";
+
+    let tmp = TempDir::new("pending-proj-reconnect");
+    let (repo, state, web, file) = init_repo(&tmp, REL, GIT);
+    save_merge_base(&state, &repo, "main", REL, GIT);
+
+    let connections = Arc::new(AtomicUsize::new(0));
+    let connections_srv = Arc::clone(&connections);
+    let shared_upd = Arc::new({
+        let (doc, text) = eaw_agent::crdt::text_document();
+        let mut txn = doc.transact_mut();
+        text.insert(&mut txn, 0, SHARED);
+        txn.encode_update_v1()
+    });
+    let shared_upd_srv = Arc::clone(&shared_upd);
+    let personal_state = Arc::new(Mutex::new(GIT.to_owned()));
+    let personal_state_srv = Arc::clone(&personal_state);
+    let set_attempts = Arc::new(AtomicUsize::new(0));
+    let set_attempts_srv = Arc::clone(&set_attempts);
+
+    let router = Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(json!({"version":"test", "cliAutomation":true})) }),
+        )
+        .route(
+            "/api/auth/me",
+            get(|| async {
+                Json(json!({"user":{"id":"tester","displayName":"Tester","roles":["translator"]}}))
+            }),
+        )
+        .route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let connections = Arc::clone(&connections_srv);
+                let shared_upd = Arc::clone(&shared_upd_srv);
+                let personal_state = Arc::clone(&personal_state_srv);
+                let set_attempts = Arc::clone(&set_attempts_srv);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let conn_no = connections.fetch_add(1, Ordering::AcqRel) + 1;
+                        socket
+                            .send(ServerWsMsg::Binary((*shared_upd).clone().into()))
+                            .await
+                            .unwrap();
+                        socket
+                            .send(ServerWsMsg::Text(
+                                json!({
+                                    "type":"synced","protocol":21,"version":"test","documentId":ID,
+                                    "canSeed":false,"reservations":[],"commentThreads":[],"suggestions":[],
+                                    "presences":[],"directory":[],
+                                    "identity":{"id":"tester","displayName":"Tester","roles":["translator"]},
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+
+                        while let Some(Ok(frame)) = socket.recv().await {
+                            if let ServerWsMsg::Text(raw) = frame {
+                                let msg: Value = serde_json::from_str(&raw).unwrap();
+                                match msg["type"].as_str() {
+                                    Some("personal-projection-get") => {
+                                        let content = personal_state.lock().unwrap().clone();
+                                        socket
+                                            .send(ServerWsMsg::Text(
+                                                json!({
+                                                    "type":"personal-projection","documentId":ID,
+                                                    "requestId":msg["requestId"],"subjectAuthorId":"tester",
+                                                    "revision":sha256_hex(&content),
+                                                    "textBase64":BASE64.encode(&content),
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ))
+                                            .await
+                                            .unwrap();
+                                    }
+                                    Some("personal-projection-set") => {
+                                        let attempt = set_attempts.fetch_add(1, Ordering::AcqRel) + 1;
+                                        if conn_no == 1 && attempt == 1 {
+                                            // Drop socket BEFORE persisting personal-projection-set!
+                                            break;
+                                        }
+                                        *personal_state.lock().unwrap() =
+                                            msg["text"].as_str().unwrap().to_owned();
+                                    }
+                                    Some("sync-flush") => {
+                                        socket
+                                            .send(ServerWsMsg::Text(
+                                                json!({
+                                                    "type":"sync-flushed","requestId":msg["requestId"],
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ))
+                                            .await
+                                            .unwrap();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("ws://{}", listener.local_addr().unwrap());
+    let upstream_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (hub, server, _cli) = start_agent(upstream, repo.clone(), state, web).await;
+    let mut client = connect_review_ws(&server).await;
+
+    client
+        .send(ClientWsMsg::Text(
+            json!({
+                "type":"open","path":file,"textBase64":BASE64.encode(GIT),"crdt":"yjs-v1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut selection_rev = String::new();
+    let mut change_id = String::new();
+    recv_json_until(&mut client, Duration::from_secs(5), |m| {
+        if m["type"] == "documentVariants" {
+            selection_rev = m["localSelectionRevision"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            if let Some(first) = m["localSelections"].as_array().and_then(|arr| arr.first()) {
+                change_id = first["id"].as_str().unwrap_or("").to_owned();
+            }
+        }
+        m["type"] == "documentReady"
+    })
+    .await;
+    assert!(!selection_rev.is_empty());
+    assert!(!change_id.is_empty());
+
+    // Include K1 via personalFileSelectionSet; server drops connection #1 before applying it.
+    client
+        .send(ClientWsMsg::Text(
+            json!({
+                "type":"personalFileSelectionSet","path":file,
+                "revision":selection_rev,"changeId":change_id,"include":1,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    // Room must reconnect, see server still has GIT, re-send personal-projection-set,
+    // materialise the updated selection onto disk, and become ready again!
+    recv_json_until(&mut client, Duration::from_secs(8), |m| {
+        m["type"] == "documentReady"
+    })
+    .await;
+
+    assert!(
+        set_attempts.load(Ordering::Acquire) >= 2,
+        "expected personal-projection-set to be re-sent after reconnect"
+    );
+    assert!(
+        fs::read_to_string(&file).unwrap().contains("shared1"),
+        "expected re-applied personal projection to be materialised onto disk"
+    );
+
+    server.close().await;
+    hub.close().await;
+    upstream_task.abort();
+}
+
+/// 12. MEDIUM #4: Missing response to personal-projection-get hits deadline, retries,
+/// and reaches documentReady.
+#[tokio::test]
+async fn projection_request_timeout_retries_and_reaches_document_ready() {
+    const REL: &str = "localisation/russian/proj_timeout_l_russian.yml";
+    const ID: &str = "main:localisation/russian/proj_timeout_l_russian.yml";
+    const INITIAL: &str = "l_russian:\n KEY:0 \"ok\"\n";
+
+    let tmp = TempDir::new("proj-timeout");
+    let (repo, state, web, file) = init_repo(&tmp, REL, INITIAL);
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+
+    let router = Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(json!({"version":"test", "cliAutomation":true})) }),
+        )
+        .route(
+            "/api/auth/me",
+            get(|| async {
+                Json(json!({"user":{"id":"tester","displayName":"Tester","roles":["translator"]}}))
+            }),
+        )
+        .route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let attempts = Arc::clone(&attempts_srv);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let (doc, text) = eaw_agent::crdt::text_document();
+                        let upd = {
+                            let mut txn = doc.transact_mut();
+                            text.insert(&mut txn, 0, INITIAL);
+                            txn.encode_update_v1()
+                        };
+                        socket.send(ServerWsMsg::Binary(upd.into())).await.unwrap();
+                        socket
+                            .send(ServerWsMsg::Text(
+                                json!({
+                                    "type":"synced","protocol":21,"version":"test","documentId":ID,
+                                    "canSeed":false,"reservations":[],"commentThreads":[],"suggestions":[],
+                                    "presences":[],"directory":[],
+                                    "identity":{"id":"tester","displayName":"Tester","roles":["translator"]},
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        while let Some(Ok(frame)) = socket.recv().await {
+                            if let ServerWsMsg::Text(raw) = frame {
+                                let msg: Value = serde_json::from_str(&raw).unwrap();
+                                if msg["type"] == "personal-projection-get" {
+                                    let n = attempts.fetch_add(1, Ordering::AcqRel) + 1;
+                                    if n == 1 {
+                                        // Drop 1st projection response and send generic error instead.
+                                        socket
+                                            .send(ServerWsMsg::Text(
+                                                json!({"type":"error","message":"transient"})
+                                                    .to_string()
+                                                    .into(),
+                                            ))
+                                            .await
+                                            .unwrap();
+                                        continue;
+                                    }
+                                    socket
+                                        .send(ServerWsMsg::Text(
+                                            json!({
+                                                "type":"personal-projection","documentId":ID,
+                                                "requestId":msg["requestId"],"subjectAuthorId":"tester",
+                                                "revision":sha256_hex(INITIAL),
+                                                "textBase64":BASE64.encode(INITIAL),
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ))
+                                        .await
+                                        .unwrap();
+                                }
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("ws://{}", listener.local_addr().unwrap());
+    let upstream_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (hub, server, _cli) = start_agent(upstream, repo.clone(), state, web).await;
+    hub.set_projection_timeout(Duration::from_millis(80));
+    let mut client = connect_review_ws(&server).await;
+
+    client
+        .send(ClientWsMsg::Text(
+            json!({
+                "type":"open","path":file,"textBase64":BASE64.encode(INITIAL),"crdt":"yjs-v1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    recv_json_until(&mut client, Duration::from_secs(5), |m| {
+        m["type"] == "documentReady"
+    })
+    .await;
+    assert_eq!(attempts.load(Ordering::Acquire), 2);
+
+    server.close().await;
+    hub.close().await;
+    upstream_task.abort();
+}
+
+/// 13. MEDIUM #5: Timed-out disk-merge-check after user resolved k1 automatically retries
+/// with a fresh requestId while preserving accumulated choices.
+#[tokio::test]
+async fn disk_merge_timeout_retries_with_preserved_choices() {
+    const REL: &str = "localisation/russian/merge_timeout_l_russian.yml";
+    const ID: &str = "main:localisation/russian/merge_timeout_l_russian.yml";
+    const BASE: &str = "l_russian:\n k1:0 \"b1\"\n k2:0 \"b2\"\n";
+    const SHARED: &str = "l_russian:\n k1:0 \"s1\"\n k2:0 \"s2\"\n";
+    const EXT: &str = "l_russian:\n k1:0 \"e1\"\n k2:0 \"e2\"\n";
+
+    let tmp = TempDir::new("merge-timeout");
+    let (repo, state, web, file) = init_repo(&tmp, REL, BASE);
+    save_merge_base(&state, &repo, "main", REL, BASE);
+    write_bom_file(&file, EXT);
+
+    let post_choice_req_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let post_choice_req_ids_srv = Arc::clone(&post_choice_req_ids);
+
+    let router = Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(json!({"version":"test", "cliAutomation":true})) }),
+        )
+        .route(
+            "/api/auth/me",
+            get(|| async {
+                Json(json!({"user":{"id":"tester","displayName":"Tester","roles":["translator"]}}))
+            }),
+        )
+        .route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let post_choice_req_ids = Arc::clone(&post_choice_req_ids_srv);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let (doc, text) = eaw_agent::crdt::text_document();
+                        let upd = {
+                            let mut txn = doc.transact_mut();
+                            text.insert(&mut txn, 0, SHARED);
+                            txn.encode_update_v1()
+                        };
+                        socket.send(ServerWsMsg::Binary(upd.into())).await.unwrap();
+                        socket
+                            .send(ServerWsMsg::Text(
+                                json!({
+                                    "type":"synced","protocol":21,"version":"test","documentId":ID,
+                                    "canSeed":false,"reservations":[],"commentThreads":[],"suggestions":[],
+                                    "presences":[],"directory":[],
+                                    "identity":{"id":"tester","displayName":"Tester","roles":["translator"]},
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        while let Some(Ok(frame)) = socket.recv().await {
+                            if let ServerWsMsg::Text(raw) = frame {
+                                let msg: Value = serde_json::from_str(&raw).unwrap();
+                                match msg["type"].as_str() {
+                                    Some("personal-projection-get") => {
+                                        socket
+                                            .send(ServerWsMsg::Text(
+                                                json!({
+                                                    "type":"personal-projection","documentId":ID,
+                                                    "requestId":msg["requestId"],"subjectAuthorId":"tester",
+                                                    "revision":sha256_hex(SHARED),
+                                                    "textBase64":BASE64.encode(SHARED),
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ))
+                                            .await
+                                            .unwrap();
+                                    }
+                                    Some("disk-merge-check") => {
+                                        let res = msg["resolutions"]
+                                            .as_object()
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        let req_id =
+                                            msg["requestId"].as_str().unwrap().to_owned();
+                                        if !res.contains_key("k1") {
+                                            socket
+                                                .send(ServerWsMsg::Text(
+                                                    json!({
+                                                        "type":"disk-merge-result",
+                                                        "requestId":req_id,
+                                                        "sharedHash":sha256_hex(SHARED),
+                                                        "stale":false,
+                                                        "mergeRevision":"rev-t",
+                                                        "conflicts":[
+                                                            {"key":"k1","label":"k1","conflictId":"cid-1"},
+                                                            {"key":"k2","label":"k2","conflictId":"cid-2"},
+                                                        ],
+                                                    })
+                                                    .to_string()
+                                                    .into(),
+                                                ))
+                                                .await
+                                                .unwrap();
+                                        } else {
+                                            assert_eq!(res.get("k1"), Some(&json!("external")));
+                                            let count = {
+                                                let mut ids = post_choice_req_ids.lock().unwrap();
+                                                ids.push(req_id.clone());
+                                                ids.len()
+                                            };
+                                            if count == 1 {
+                                                // Drop 1st response so disk_merge deadline triggers retry!
+                                                continue;
+                                            }
+                                            socket
+                                                .send(ServerWsMsg::Text(
+                                                    json!({
+                                                        "type":"disk-merge-result",
+                                                        "requestId":req_id,
+                                                        "sharedHash":sha256_hex(SHARED),
+                                                        "stale":false,
+                                                        "mergeRevision":"rev-t",
+                                                        "conflicts":[
+                                                            {"key":"k2","label":"k2","conflictId":"cid-2"},
+                                                        ],
+                                                    })
+                                                    .to_string()
+                                                    .into(),
+                                                ))
+                                                .await
+                                                .unwrap();
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("ws://{}", listener.local_addr().unwrap());
+    let upstream_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (hub, server, _cli) = start_agent(upstream, repo.clone(), state, web).await;
+    hub.set_disk_merge_timeout(Duration::from_millis(80));
+    let mut client = connect_review_ws(&server).await;
+
+    client
+        .send(ClientWsMsg::Text(
+            json!({
+                "type":"open","path":file,"textBase64":BASE64.encode(EXT),"crdt":"yjs-v1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    recv_json_until(&mut client, Duration::from_secs(5), |m| {
+        m["type"] == "externalConflict" && m["key"] == "k2"
+    })
+    .await;
+
+    client
+        .send(ClientWsMsg::Text(
+            json!({
+                "type":"externalConflictResolve","path":file,"source":"disk",
+                "key":"k1","conflictId":"cid-1","choice":"external",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    // Retry must succeed automatically after the 80ms timeout and deliver remaining k2.
+    recv_json_until(&mut client, Duration::from_secs(5), |m| {
+        m["type"] == "externalConflict" && m["key"] == "k2"
+    })
+    .await;
+    {
+        let ids = post_choice_req_ids.lock().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1], "retry must use a fresh requestId");
+    }
+
+    server.close().await;
+    hub.close().await;
+    upstream_task.abort();
+}
+
+/// 14. MEDIUM #6: CLI non-ticket write verifies live repository_snapshot under CheckoutGate
+/// and rejects if branch switched at the exact same SHA before refresh_checkout ran.
+#[tokio::test]
+async fn cli_non_ticket_write_rejects_same_sha_branch_switch_under_checkout_gate() {
+    const REL: &str = "localisation/russian/cli_same_sha_l_russian.yml";
+    const ID: &str = "main:localisation/russian/cli_same_sha_l_russian.yml";
+    const INITIAL: &str = "l_russian:\n KEY:0 \"value\"\n";
+
+    let tmp = TempDir::new("cli-same-sha");
+    let (repo, state, web, _file) = init_repo(&tmp, REL, INITIAL);
+    let head_sha = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    let ws_connected = Arc::new(Notify::new());
+    let ws_connected_srv = Arc::clone(&ws_connected);
+    let release_synced = Arc::new(Notify::new());
+    let release_synced_srv = Arc::clone(&release_synced);
+    let saw_comment_write = Arc::new(AtomicBool::new(false));
+    let saw_comment_write_srv = Arc::clone(&saw_comment_write);
+    let head_sha_cli = head_sha.clone();
+
+    let router = Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(json!({"version":"test", "cliAutomation":true})) }),
+        )
+        .route(
+            "/api/auth/me",
+            get(|| async {
+                Json(json!({"user":{"id":"tester","displayName":"Tester","roles":["translator"]}}))
+            }),
+        )
+        .route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let ws_connected = Arc::clone(&ws_connected_srv);
+                let release_synced = Arc::clone(&release_synced_srv);
+                let saw_comment_write = Arc::clone(&saw_comment_write_srv);
+                let head_sha = head_sha_cli.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let (doc, text) = eaw_agent::crdt::text_document();
+                        let upd = {
+                            let mut txn = doc.transact_mut();
+                            text.insert(&mut txn, 0, INITIAL);
+                            txn.encode_update_v1()
+                        };
+                        ws_connected.notify_one();
+                        release_synced.notified().await;
+                        socket.send(ServerWsMsg::Binary(upd.into())).await.unwrap();
+                        socket
+                            .send(ServerWsMsg::Text(
+                                json!({
+                                    "type":"synced","protocol":21,"version":"test","documentId":ID,
+                                    "canSeed":false,"automationWrites":true,"discussionUpdates":true,
+                                    "reservations":[],"commentThreads":[],"suggestions":[],
+                                    "presences":[],"directory":[],
+                                    "git":{"status":"current","branch":"main","remoteHead":head_sha,"checkedAt":1},
+                                    "identity":{"id":"tester","displayName":"Tester","roles":["translator"]},
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        while let Some(Ok(frame)) = socket.recv().await {
+                            if let ServerWsMsg::Text(raw) = frame {
+                                let msg: Value = serde_json::from_str(&raw).unwrap();
+                                if msg["type"] == "comment-create" {
+                                    saw_comment_write.store(true, Ordering::Release);
+                                }
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("ws://{}", listener.local_addr().unwrap());
+    let upstream_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (hub, server, cli) = start_agent(upstream, repo.clone(), state, web).await;
+    let _ = cli.change_settings(Some("write")).await.unwrap();
+    let grant = cli
+        .create_grant(
+            &json!({"scope":"propose","minutes":15,"label":"same-sha-cli"}),
+            server.port,
+        )
+        .await
+        .unwrap();
+    let bearer = grant["token"].as_str().unwrap().to_owned();
+    let port = server.port;
+    let req_id = uuid::Uuid::new_v4().to_string();
+    let rev = sha256_hex(INITIAL);
+
+    let req_task = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/api/cli/v1/command"))
+            .header("Authorization", format!("Bearer {bearer}"))
+            .json(&json!({
+                "command": "comment",
+                "file": REL,
+                "key": "KEY",
+                "revision": rev,
+                "text": "hello",
+                "requestId": req_id,
+            }))
+            .send()
+            .await
+            .unwrap()
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), ws_connected.notified())
+        .await
+        .expect("CLI WS connected");
+
+    // Switch Git branch at the EXACT SAME SHA while hub's cached workspace is still "main".
+    git_ok(&repo, &["switch", "-c", "other-same-sha-cli"]);
+    assert_eq!(git_ok(&repo, &["rev-parse", "HEAD"]), head_sha);
+    release_synced.notify_one();
+
+    let resp = req_task.await.unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "unexpected response: {body}");
+    assert_eq!(body["error"]["code"], "WORKSPACE_BUSY");
+    assert!(
+        !saw_comment_write.load(Ordering::Acquire),
+        "CLI must NOT send comment-create after same-SHA branch switch"
+    );
+
+    server.close().await;
+    hub.close().await;
+    upstream_task.abort();
+}
+
+/// 15. MEDIUM #7: Transient file-lock materialise error schedules a retry without falsely
+/// setting disk_changed, and reaches documentReady once the lock clears.
+#[cfg(windows)]
+#[tokio::test]
+async fn transient_materialise_lock_retries_and_reaches_document_ready() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const REL: &str = "localisation/russian/mat_retry_l_russian.yml";
+    const ID: &str = "main:localisation/russian/mat_retry_l_russian.yml";
+    const INITIAL: &str = "l_russian:\n KEY:0 \"before\"\n";
+    const PROJ: &str = "l_russian:\n KEY:0 \"after_retry\"\n";
+
+    let tmp = TempDir::new("mat-retry");
+    let (repo, state, web, file) = init_repo(&tmp, REL, INITIAL);
+    save_merge_base(&state, &repo, "main", REL, INITIAL);
+
+    let proj_requested = Arc::new(Notify::new());
+    let proj_requested_srv = Arc::clone(&proj_requested);
+    let release_proj = Arc::new(Notify::new());
+    let release_proj_srv = Arc::clone(&release_proj);
+
+    let router = Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(json!({"version":"test", "cliAutomation":true})) }),
+        )
+        .route(
+            "/api/auth/me",
+            get(|| async {
+                Json(json!({"user":{"id":"tester","displayName":"Tester","roles":["translator"]}}))
+            }),
+        )
+        .route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let proj_requested = Arc::clone(&proj_requested_srv);
+                let release_proj = Arc::clone(&release_proj_srv);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let (doc, text) = eaw_agent::crdt::text_document();
+                        let upd = {
+                            let mut txn = doc.transact_mut();
+                            text.insert(&mut txn, 0, PROJ);
+                            txn.encode_update_v1()
+                        };
+                        socket.send(ServerWsMsg::Binary(upd.into())).await.unwrap();
+                        socket
+                            .send(ServerWsMsg::Text(
+                                json!({
+                                    "type":"synced","protocol":21,"version":"test","documentId":ID,
+                                    "canSeed":false,"reservations":[],"commentThreads":[],"suggestions":[],
+                                    "presences":[],"directory":[],
+                                    "identity":{"id":"tester","displayName":"Tester","roles":["translator"]},
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        while let Some(Ok(frame)) = socket.recv().await {
+                            if let ServerWsMsg::Text(raw) = frame {
+                                let msg: Value = serde_json::from_str(&raw).unwrap();
+                                if msg["type"] == "personal-projection-get" {
+                                    proj_requested.notify_one();
+                                    release_proj.notified().await;
+                                    socket
+                                        .send(ServerWsMsg::Text(
+                                            json!({
+                                                "type":"personal-projection","documentId":ID,
+                                                "requestId":msg["requestId"],"subjectAuthorId":"tester",
+                                                "revision":sha256_hex(PROJ),
+                                                "textBase64":BASE64.encode(PROJ),
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ))
+                                        .await
+                                        .unwrap();
+                                }
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("ws://{}", listener.local_addr().unwrap());
+    let upstream_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (hub, server, _cli) = start_agent(upstream, repo.clone(), state, web).await;
+    hub.set_materialise_retry_delay(Duration::from_millis(60));
+    let mut client = connect_review_ws(&server).await;
+
+    client
+        .send(ClientWsMsg::Text(
+            json!({
+                "type":"open","path":file,"textBase64":BASE64.encode(INITIAL),"crdt":"yjs-v1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), proj_requested.notified())
+        .await
+        .expect("projection requested");
+
+    // Lock the file with share_mode(FILE_SHARE_READ = 1) so reading works, while
+    // open_verified_tracked_file(..., write=true) / rename fails transiently!
+    let lock_handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&file)
+        .unwrap();
+    release_proj.notify_one();
+
+    // First materialise attempt fails and sends an error notice.
+    recv_json_until(&mut client, Duration::from_secs(5), |m| {
+        m["type"] == "error"
+    })
+    .await;
+
+    // Release the lock -> scheduled retry succeeds and delivers documentReady!
+    drop(lock_handle);
+    recv_json_until(&mut client, Duration::from_secs(5), |m| {
+        m["type"] == "documentReady"
+    })
+    .await;
+    assert!(
+        fs::read_to_string(&file).unwrap().contains("after_retry"),
+        "retry materialise must write projection onto disk"
+    );
+
+    server.close().await;
+    hub.close().await;
+    upstream_task.abort();
+}
+
+/// 16. MEDIUM #8: When projection_rerun is set while a projection request is in flight,
+/// stale projection response is NOT materialised; fresh projection is requested and applied instead.
+#[tokio::test]
+async fn projection_rerun_defers_stale_projection_until_fresh_response() {
+    const REL: &str = "localisation/russian/defer_stale_l_russian.yml";
+    const ID: &str = "main:localisation/russian/defer_stale_l_russian.yml";
+    const INITIAL: &str = "l_russian:\n KEY:0 \"init\"\n";
+    const STALE_V1: &str = "l_russian:\n KEY:0 \"stale_v1\"\n";
+    const FRESH_V2: &str = "l_russian:\n KEY:0 \"fresh_v2\"\n";
+
+    let tmp = TempDir::new("defer-stale-proj");
+    let (repo, state, web, file) = init_repo(&tmp, REL, INITIAL);
+    save_merge_base(&state, &repo, "main", REL, INITIAL);
+
+    let proj1_in_flight = Arc::new(Notify::new());
+    let proj1_in_flight_srv = Arc::clone(&proj1_in_flight);
+    let release_proj1 = Arc::new(Notify::new());
+    let release_proj1_srv = Arc::clone(&release_proj1);
+    let proj2_seen = Arc::new(Notify::new());
+    let proj2_seen_srv = Arc::clone(&proj2_seen);
+    let release_proj2 = Arc::new(Notify::new());
+    let release_proj2_srv = Arc::clone(&release_proj2);
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_srv = Arc::clone(&count);
+
+    let router = Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(json!({"version":"test", "cliAutomation":true})) }),
+        )
+        .route(
+            "/api/auth/me",
+            get(|| async {
+                Json(json!({"user":{"id":"tester","displayName":"Tester","roles":["translator"]}}))
+            }),
+        )
+        .route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let proj1_in_flight = Arc::clone(&proj1_in_flight_srv);
+                let release_proj1 = Arc::clone(&release_proj1_srv);
+                let proj2_seen = Arc::clone(&proj2_seen_srv);
+                let release_proj2 = Arc::clone(&release_proj2_srv);
+                let count = Arc::clone(&count_srv);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let (doc, text) = eaw_agent::crdt::text_document();
+                        let upd = {
+                            let mut txn = doc.transact_mut();
+                            text.insert(&mut txn, 0, INITIAL);
+                            txn.encode_update_v1()
+                        };
+                        socket.send(ServerWsMsg::Binary(upd.into())).await.unwrap();
+                        socket
+                            .send(ServerWsMsg::Text(
+                                json!({
+                                    "type":"synced","protocol":21,"version":"test","documentId":ID,
+                                    "canSeed":false,"reservations":[],"commentThreads":[],"suggestions":[],
+                                    "presences":[],"directory":[],
+                                    "identity":{"id":"tester","displayName":"Tester","roles":["translator"]},
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+
+                        while let Some(Ok(frame)) = socket.recv().await {
+                            if let ServerWsMsg::Text(raw) = frame {
+                                let msg: Value = serde_json::from_str(&raw).unwrap();
+                                if msg["type"] == "personal-projection-get" {
+                                    let n = count.fetch_add(1, Ordering::AcqRel) + 1;
+                                    if n == 1 {
+                                        proj1_in_flight.notify_one();
+                                        release_proj1.notified().await;
+                                        // Send a binary update right BEFORE the stale projection response
+                                        // so the room sets projection_rerun = true before reading proj #1!
+                                        let delta = {
+                                            let mut txn = doc.transact_mut();
+                                            let before = txn.state_vector();
+                                            text.insert(&mut txn, 0, "");
+                                            txn.encode_diff_v1(&before)
+                                        };
+                                        socket
+                                            .send(ServerWsMsg::Binary(delta.into()))
+                                            .await
+                                            .unwrap();
+                                        socket
+                                            .send(ServerWsMsg::Text(
+                                                json!({
+                                                    "type":"personal-projection","documentId":ID,
+                                                    "requestId":msg["requestId"],"subjectAuthorId":"tester",
+                                                    "revision":sha256_hex(STALE_V1),
+                                                    "textBase64":BASE64.encode(STALE_V1),
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ))
+                                            .await
+                                            .unwrap();
+                                    } else {
+                                        proj2_seen.notify_one();
+                                        release_proj2.notified().await;
+                                        socket
+                                            .send(ServerWsMsg::Text(
+                                                json!({
+                                                    "type":"personal-projection","documentId":ID,
+                                                    "requestId":msg["requestId"],"subjectAuthorId":"tester",
+                                                    "revision":sha256_hex(FRESH_V2),
+                                                    "textBase64":BASE64.encode(FRESH_V2),
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ))
+                                            .await
+                                            .unwrap();
+                                    }
+                                }
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("ws://{}", listener.local_addr().unwrap());
+    let upstream_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (hub, server, _cli) = start_agent(upstream, repo.clone(), state, web).await;
+    let mut client = connect_review_ws(&server).await;
+
+    client
+        .send(ClientWsMsg::Text(
+            json!({
+                "type":"open","path":file,"textBase64":BASE64.encode(INITIAL),"crdt":"yjs-v1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), proj1_in_flight.notified())
+        .await
+        .expect("proj #1 in flight");
+    release_proj1.notify_one();
+
+    // Room must defer applying STALE_V1 and immediately request proj #2!
+    tokio::time::timeout(Duration::from_secs(5), proj2_seen.notified())
+        .await
+        .expect("proj #2 requested immediately on rerun");
+
+    // While proj #2 is held at the barrier, disk MUST still contain INITIAL (NOT STALE_V1)!
+    assert!(
+        fs::read_to_string(&file).unwrap().contains("\"init\""),
+        "stale projection must NOT be materialised before projection_rerun completes"
+    );
+
+    release_proj2.notify_one();
+    recv_json_until(&mut client, Duration::from_secs(5), |m| {
+        m["type"] == "documentReady"
+    })
+    .await;
+    assert!(
+        fs::read_to_string(&file).unwrap().contains("fresh_v2"),
+        "fresh projection must be materialised onto disk"
+    );
 
     server.close().await;
     hub.close().await;

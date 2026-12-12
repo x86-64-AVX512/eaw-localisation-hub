@@ -59,6 +59,9 @@ struct HubState {
     ticket_removals: HashMap<String, Vec<TicketRemoval>>,
     tasks: Vec<JoinHandle<()>>,
     flush_timeout: Duration,
+    projection_timeout: Duration,
+    disk_merge_timeout: Duration,
+    materialise_retry_delay: Duration,
 }
 
 struct ClientRooms {
@@ -102,6 +105,9 @@ impl AgentHub {
                 ticket_removals: HashMap::new(),
                 tasks: Vec::new(),
                 flush_timeout: Duration::from_secs(10),
+                projection_timeout: Duration::from_secs(10),
+                disk_merge_timeout: Duration::from_secs(10),
+                materialise_retry_delay: Duration::from_millis(500),
             }),
             lifecycle,
             access_lost,
@@ -177,6 +183,47 @@ impl AgentHub {
 
     pub(crate) fn flush_timeout(&self) -> Duration {
         self.0.state.lock().expect("hub state").flush_timeout
+    }
+
+    pub fn set_projection_timeout(&self, timeout: Duration) {
+        self.0.state.lock().expect("hub state").projection_timeout = timeout;
+    }
+
+    pub(crate) fn projection_timeout(&self) -> Duration {
+        self.0.state.lock().expect("hub state").projection_timeout
+    }
+
+    pub fn set_disk_merge_timeout(&self, timeout: Duration) {
+        self.0.state.lock().expect("hub state").disk_merge_timeout = timeout;
+    }
+
+    pub(crate) fn disk_merge_timeout(&self) -> Duration {
+        self.0.state.lock().expect("hub state").disk_merge_timeout
+    }
+
+    pub fn set_materialise_retry_delay(&self, delay: Duration) {
+        self.0
+            .state
+            .lock()
+            .expect("hub state")
+            .materialise_retry_delay = delay;
+    }
+
+    pub(crate) fn materialise_retry_delay(&self) -> Duration {
+        self.0
+            .state
+            .lock()
+            .expect("hub state")
+            .materialise_retry_delay
+    }
+
+    pub fn projection_refresh_generation(&self, relative: &str) -> Option<u64> {
+        let state = self.0.state.lock().expect("hub state");
+        state
+            .rooms
+            .values()
+            .find(|room| !room.ticket && room.relative == relative)
+            .map(|room| room.projection_refresh_generation())
     }
 
     pub(crate) fn refresh_open_projections(&self, files: &[String]) {

@@ -602,6 +602,22 @@ pub(crate) async fn read_document(
         {
             return Err(workspace_busy());
         }
+        if ticket.is_empty() {
+            let repo = hub.options().repo.clone();
+            let expected_workspace = workspace.clone();
+            let expected_head = verified_head.clone();
+            let checkout_matches = tokio::task::spawn_blocking(move || {
+                crate::repo_sync::repository_snapshot(&repo).is_ok_and(|snap| {
+                    snap.branch == expected_workspace
+                        && expected_head.as_deref() == Some(snap.head.as_str())
+                })
+            })
+            .await
+            .unwrap_or(false);
+            if !checkout_matches {
+                return Err(workspace_busy());
+            }
+        }
         guard.ensure_authorized()?;
         let confirmation = async {
             socket

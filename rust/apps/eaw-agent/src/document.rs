@@ -58,6 +58,10 @@ impl RoomEndpoint {
         self.projection_refresh
             .send_modify(|rev| *rev = rev.wrapping_add(1));
     }
+
+    pub(crate) fn projection_refresh_generation(&self) -> u64 {
+        *self.projection_refresh.borrow()
+    }
 }
 
 struct Client {
@@ -74,6 +78,34 @@ struct FlushPending {
     deadline: tokio::time::Instant,
     ambiguous_error: bool,
 }
+
+struct ProjectionPending {
+    id: String,
+    deadline: tokio::time::Instant,
+}
+
+#[derive(Clone)]
+struct PendingProjection {
+    target_text: String,
+    expected_shared: String,
+    expected_disk: Option<String>,
+    workspace: String,
+    head: String,
+    from_disk_merge: bool,
+    sent_on_current_socket: bool,
+    verified_needed_on_reconnect: bool,
+}
+
+struct PendingMaterialise {
+    text: String,
+    retry_at: tokio::time::Instant,
+    attempts: u8,
+}
+
+const MAX_PROJECTION_RETRIES: u8 = 2;
+const MAX_PROJECTION_DEFERRALS: u8 = 5;
+const MAX_DISK_MERGE_RETRIES: u8 = 3;
+const MAX_MATERIALISE_RETRIES: u8 = 5;
 
 #[derive(Clone, PartialEq, Eq)]
 struct DiskMergeSnapshot {
@@ -105,6 +137,7 @@ struct Room {
     ticket: bool,
     doc: Doc,
     text: TextRef,
+    doc_corrupted: bool,
     disk: DocumentDisk,
     recovery: PendingUpdate,
     baseline: Option<String>,
@@ -114,14 +147,20 @@ struct Room {
     clients: Vec<Client>,
     server_image: StateVector,
     shared_pending: bool,
+    can_seed: bool,
     flush: Option<FlushPending>,
-    projection: Option<String>,
+    projection: Option<ProjectionPending>,
+    projection_retries: u8,
     projection_rerun: bool,
+    projection_deferrals: u8,
     projection_refresh: tokio::sync::watch::Receiver<u64>,
+    pending_projection: Option<PendingProjection>,
+    pending_materialise: Option<PendingMaterialise>,
     personal: Option<String>,
     projection_meta: Value,
     variant_requests: HashMap<String, (mpsc::Sender<Value>, PathBuf, String)>,
     disk_merge: Option<DiskMerge>,
+    disk_merge_retries: u8,
     disk_resolution: Option<DiskResolution>,
     synced: bool,
     writable: bool,
@@ -197,6 +236,7 @@ pub(crate) fn start(
         ticket,
         doc,
         text,
+        doc_corrupted: false,
         disk,
         recovery,
         baseline: None,
@@ -206,14 +246,20 @@ pub(crate) fn start(
         clients: Vec::new(),
         server_image: StateVector::default(),
         shared_pending: false,
+        can_seed: false,
         flush: None,
         projection: None,
+        projection_retries: 0,
         projection_rerun: false,
+        projection_deferrals: 0,
         projection_refresh: projection_refresh_rx,
+        pending_projection: None,
+        pending_materialise: None,
         personal: None,
         projection_meta: Value::Null,
         variant_requests: HashMap::new(),
         disk_merge: None,
+        disk_merge_retries: 0,
         disk_resolution: None,
         synced: false,
         writable: false,
@@ -228,9 +274,43 @@ pub(crate) fn start(
 impl Room {
     fn update_blocker(&self) {
         self.dirty.store(
-            !self.synced || self.shared_pending || self.disk_changed || self.awaiting_projection,
+            !self.synced
+                || self.shared_pending
+                || self.pending_projection.is_some()
+                || self.disk_changed
+                || self.awaiting_projection
+                || self.pending_materialise.is_some(),
             Ordering::Release,
         );
+    }
+
+    async fn reset_corrupted_doc(&mut self) -> Result<(), String> {
+        let (doc, text) = text_document();
+        self.doc = doc;
+        self.text = text;
+        for client in &mut self.clients {
+            let mut undo = UndoManager::with_options(yrs::undo::Options {
+                capture_timeout_millis: 500,
+                tracked_origins: [client.origin.as_str().into()].into(),
+                ..Default::default()
+            });
+            undo.expand_scope(&self.doc, &self.text);
+            client.undo = undo;
+            client.view_initialized = false;
+            client.ready = false;
+        }
+        if self.shared_pending
+            && let Some(bytes) = self.recovery.read().await?
+        {
+            let update = decode_text_update(&bytes).map_err(|error| error.to_string())?;
+            self.doc
+                .transact_mut()
+                .apply_update(update)
+                .map_err(|error| error.to_string())?;
+        }
+        self.doc_corrupted = false;
+        self.server_image = StateVector::default();
+        Ok(())
     }
 
     fn send_all(&mut self, message: Value) {
@@ -279,6 +359,9 @@ impl Room {
                 && !client.ready
                 && self.synced
                 && self.writable
+                && !self.shared_pending
+                && self.pending_projection.is_none()
+                && self.pending_materialise.is_none()
                 && !self.disk_changed
                 && !self.awaiting_projection
             {
@@ -374,16 +457,37 @@ impl Room {
             {
                 break;
             }
+            if self.doc_corrupted
+                && let Err(error) = self.reset_corrupted_doc().await
+            {
+                self.send_all(json!({
+                    "type": "error",
+                    "message": format!("Не удалось восстановить состояние документа: {error}"),
+                }));
+                break;
+            }
             self.synced = false;
             self.writable = false;
+            self.can_seed = false;
+            if !self.ticket {
+                self.awaiting_projection = true;
+            }
             for client in &mut self.clients {
                 client.view_initialized = false;
                 client.ready = false;
             }
             self.projection = None;
+            self.projection_retries = 0;
             self.projection_rerun = false;
+            self.projection_deferrals = 0;
+            self.pending_materialise = None;
+            if let Some(pending) = self.pending_projection.as_mut() {
+                pending.sent_on_current_socket = false;
+                pending.verified_needed_on_reconnect = true;
+            }
             self.variant_requests.clear();
             self.disk_merge = None;
+            self.disk_merge_retries = 0;
             self.disk_resolution = None;
             self.flush = None;
             self.server_image = StateVector::default();
@@ -434,7 +538,11 @@ impl Room {
                 }
             }
             self.clients.retain(|client| !client.reply.is_closed());
-            if self.clients.is_empty() && rx.is_empty() && !self.shared_pending {
+            if self.clients.is_empty()
+                && rx.is_empty()
+                && !self.shared_pending
+                && self.pending_projection.is_none()
+            {
                 break;
             }
         }
@@ -521,7 +629,10 @@ impl Room {
                                 if !self.synced {
                                     self.server_image.merge(update.state_vector());
                                 }
-                                self.doc.transact_mut().apply_update(update).map_err(|error| error.to_string())?;
+                                if let Err(error) = self.doc.transact_mut().apply_update(update) {
+                                    self.doc_corrupted = true;
+                                    return Err(error.to_string());
+                                }
                             }
                             if self.synced {
                                 self.publish_update(&bytes, None);
@@ -596,19 +707,64 @@ impl Room {
                 } => {
                     return Err("Истекло время подтверждения сохранения документа.".into());
                 }
+                _ = async {
+                    if let Some(proj) = &self.projection {
+                        sleep_until(proj.deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    self.projection = None;
+                    if self.projection_retries < MAX_PROJECTION_RETRIES {
+                        self.projection_retries += 1;
+                        self.request_projection(socket).await?;
+                    } else {
+                        return Err("Истекло время ожидания персональной проекции документа.".into());
+                    }
+                }
+                _ = async {
+                    if let Some(merge) = &self.disk_merge {
+                        sleep_until(merge.deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    self.disk_merge = None;
+                    if self.disk_changed {
+                        if self.disk_merge_retries < MAX_DISK_MERGE_RETRIES {
+                            self.disk_merge_retries += 1;
+                            if let Ok(disk) = self.disk.read().await {
+                                self.request_disk_merge(socket, disk).await?;
+                            }
+                        } else {
+                            return Err("Истекло время ожидания сверки файла с Hub.".into());
+                        }
+                    }
+                }
+                _ = async {
+                    if let Some(pending) = &self.pending_materialise {
+                        sleep_until(pending.retry_at).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Some(pending) = self.pending_materialise.take() {
+                        self.retry_materialise(socket, pending).await?;
+                    }
+                }
                 Ok(()) = self.projection_refresh.changed() => {
                     self.trigger_projection_refresh(socket).await?;
                 }
                 _ = heartbeat.tick() => {
                     self.clients.retain(|client| !client.reply.is_closed());
-                    if self.clients.is_empty() && !self.shared_pending {
+                    if self.clients.is_empty()
+                        && !self.shared_pending
+                        && self.pending_projection.is_none()
+                    {
                         return Ok(());
                     }
                     if self.synced {
                         send(socket, Message::Ping(Vec::new().into())).await?;
-                    }
-                    if self.disk_merge.as_ref().is_some_and(|merge| Instant::now() >= merge.deadline) {
-                        self.disk_merge = None;
                     }
                     if disk_watch.is_none() || (self.disk_changed && self.disk_resolution.is_none()) {
                         self.check_disk(socket).await?;
@@ -631,24 +787,31 @@ impl Room {
         if external_changed {
             self.disk_resolution = None;
             self.disk_merge = None;
+            self.disk_merge_retries = 0;
             self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
         }
         if changed && !self.disk_changed {
             self.disk_resolution = None;
             self.disk_merge = None;
+            self.disk_merge_retries = 0;
+            self.pending_materialise = None;
             self.send_all(json!({
                 "type": "notice", "message": "Файл изменён вне Review. Автоматическая запись приостановлена.",
             }));
         } else if !changed && self.disk_changed {
             self.disk_resolution = None;
             self.disk_merge = None;
+            self.disk_merge_retries = 0;
             self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
         }
         self.disk_changed = changed;
         self.update_blocker();
         if !changed {
-            self.publish_document();
+            if self.pending_materialise.is_none() {
+                self.publish_document();
+            }
         } else if self.disk_resolution.is_none()
+            && self.pending_projection.is_none()
             && let Some(disk) = disk
         {
             self.request_disk_merge(socket, disk).await?;
@@ -781,6 +944,7 @@ impl Room {
                 let update = if let Some((bytes, decoded)) = prepared_review {
                     let mut txn = self.doc.transact_mut_with(client.origin.as_str());
                     if let Err(error) = txn.apply_update(decoded) {
+                        self.doc_corrupted = true;
                         return Err(format!("Не удалось применить CRDT-апдейт: {error}"));
                     }
                     let store = ReadTxn::store(&txn);
@@ -965,6 +1129,7 @@ impl Room {
                     && !self.disk_changed
                     && !self.awaiting_projection
                     && !self.shared_pending
+                    && self.pending_projection.is_none()
                     && self.hub.can_edit(&self.relative) =>
             {
                 let (Some(git), Some(local)) = (&self.git_base, &self.baseline) else {
@@ -985,11 +1150,22 @@ impl Room {
                     change,
                     request.message["include"] == 1,
                 )?;
+                let expected_disk = self.baseline.clone();
                 self.disk.save_mode(false).await?;
                 self.git_mode = false;
                 self.projection = None;
+                self.pending_materialise = None;
                 self.awaiting_projection = true;
-                self.shared_pending = true;
+                self.pending_projection = Some(PendingProjection {
+                    target_text: next.clone(),
+                    expected_shared: shared,
+                    expected_disk,
+                    workspace: self.workspace.clone(),
+                    head: self.head.clone(),
+                    from_disk_merge: false,
+                    sent_on_current_socket: true,
+                    verified_needed_on_reconnect: false,
+                });
                 self.update_blocker();
                 send_json(
                     socket,
@@ -1017,6 +1193,7 @@ impl Room {
                 if external_changed {
                     self.disk_resolution = None;
                     self.disk_merge = None;
+                    self.disk_merge_retries = 0;
                     self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
                     self.request_disk_merge(socket, disk).await?;
                     return Ok(());
@@ -1033,6 +1210,7 @@ impl Room {
                         .insert(key.to_owned(), request.message["choice"].clone());
                     // Supersede any in-flight merge check so stale responses are ignored.
                     self.disk_merge = None;
+                    self.disk_merge_retries = 0;
                     self.request_disk_merge(socket, disk).await?;
                 }
             }
@@ -1229,7 +1407,13 @@ impl Room {
         if self.ticket || !self.synced || !self.writable {
             return Ok(());
         }
-        if self.shared_pending || self.projection.is_some() {
+        if self.shared_pending
+            || self
+                .pending_projection
+                .as_ref()
+                .is_some_and(|pending| !pending.verified_needed_on_reconnect)
+            || self.projection.is_some()
+        {
             self.projection_rerun = true;
             return Ok(());
         }
@@ -1241,12 +1425,19 @@ impl Room {
             || !self.synced
             || !self.writable
             || self.shared_pending
+            || self
+                .pending_projection
+                .as_ref()
+                .is_some_and(|pending| !pending.verified_needed_on_reconnect)
             || self.projection.is_some()
         {
             return Ok(());
         }
         let id = Uuid::new_v4().to_string();
-        self.projection = Some(id.clone());
+        self.projection = Some(ProjectionPending {
+            id: id.clone(),
+            deadline: tokio::time::Instant::now() + self.hub.projection_timeout(),
+        });
         send_json(
             socket,
             json!({
@@ -1255,6 +1446,67 @@ impl Room {
             }),
         )
         .await
+    }
+
+    async fn resume_pending_if_writable(&mut self, socket: &mut RoomSocket) -> Result<(), String> {
+        if !self.synced || !self.writable || self.flush.is_some() {
+            return Ok(());
+        }
+        if self.shared_pending {
+            if !self.hub.can_edit(&self.relative) {
+                return Err("Нет разрешения на отправку сохранённых изменений.".into());
+            }
+            if let Some(permit) = self.hub.checkout_gate().document_write().await {
+                if !self.hub.can_edit(&self.relative) {
+                    return Err("Нет разрешения на отправку сохранённых изменений.".into());
+                }
+                if self.checkout_matches_room().await {
+                    self.hub.edit_started(&permit);
+                    self.persist_pending().await?;
+                    let diff = self
+                        .doc
+                        .transact()
+                        .encode_state_as_update_v1(&self.server_image);
+                    drop(permit);
+                    send(socket, Message::Binary(diff.into())).await?;
+                    self.request_flush(socket).await?;
+                }
+            }
+            return Ok(());
+        }
+        if self.can_seed
+            && !self.disk_changed
+            && self.hub.can_edit(&self.relative)
+            && self.text.get_string(&self.doc.transact()).is_empty()
+            && let Some(base) = self.baseline.clone()
+            && !base.is_empty()
+            && let Some(permit) = self.hub.checkout_gate().document_write().await
+            && self.hub.can_edit(&self.relative)
+            && self.checkout_matches_room().await
+        {
+            self.can_seed = false;
+            let actual = self.disk.read().await.ok();
+            if actual.as_deref() == Some(base.as_str()) {
+                self.hub.edit_started(&permit);
+                let update = {
+                    let mut txn = self.doc.transact_mut();
+                    self.text.insert(&mut txn, 0, &base);
+                    txn.encode_update_v1()
+                };
+                self.shared_pending = true;
+                self.update_blocker();
+                self.persist_pending().await?;
+                drop(permit);
+                self.publish_update(&update, None);
+                send(socket, Message::Binary(update.into())).await?;
+                self.request_flush(socket).await?;
+            } else if actual.is_some() {
+                // Disk changed externally before the watcher event fired;
+                // do not seed a stale saved baseline.
+                self.disk_changed = true;
+            }
+        }
+        Ok(())
     }
 
     async fn checkout_matches_room(&self) -> bool {
@@ -1308,58 +1560,8 @@ impl Room {
                         message["git"]["status"].as_str(),
                         None | Some("current" | "branch-outdated"),
                     );
-                if self.writable && self.shared_pending {
-                    if !self.hub.can_edit(&self.relative) {
-                        return Err("Нет разрешения на отправку сохранённых изменений.".into());
-                    }
-                    if let Some(permit) = self.hub.checkout_gate().document_write().await {
-                        if !self.hub.can_edit(&self.relative) {
-                            return Err("Нет разрешения на отправку сохранённых изменений.".into());
-                        }
-                        if self.checkout_matches_room().await {
-                            self.hub.edit_started(&permit);
-                            self.persist_pending().await?;
-                            let diff = self
-                                .doc
-                                .transact()
-                                .encode_state_as_update_v1(&self.server_image);
-                            drop(permit);
-                            send(socket, Message::Binary(diff.into())).await?;
-                            self.request_flush(socket).await?;
-                        }
-                    }
-                } else if self.writable
-                    && !self.disk_changed
-                    && message["canSeed"] == true
-                    && self.hub.can_edit(&self.relative)
-                    && self.text.get_string(&self.doc.transact()).is_empty()
-                    && let Some(base) = self.baseline.clone()
-                    && !base.is_empty()
-                    && let Some(permit) = self.hub.checkout_gate().document_write().await
-                    && self.hub.can_edit(&self.relative)
-                    && self.checkout_matches_room().await
-                {
-                    let actual = self.disk.read().await.ok();
-                    if actual.as_deref() == Some(base.as_str()) {
-                        self.hub.edit_started(&permit);
-                        let update = {
-                            let mut txn = self.doc.transact_mut();
-                            self.text.insert(&mut txn, 0, &base);
-                            txn.encode_update_v1()
-                        };
-                        self.shared_pending = true;
-                        self.update_blocker();
-                        self.persist_pending().await?;
-                        drop(permit);
-                        self.publish_update(&update, None);
-                        send(socket, Message::Binary(update.into())).await?;
-                        self.request_flush(socket).await?;
-                    } else if actual.is_some() {
-                        // Disk changed externally before the watcher event fired;
-                        // do not seed a stale saved baseline.
-                        self.disk_changed = true;
-                    }
-                }
+                self.can_seed = message["canSeed"] == true;
+                self.resume_pending_if_writable(socket).await?;
                 self.update_blocker();
                 self.publish_git_status(&message["git"]);
                 self.publish_document();
@@ -1373,7 +1575,10 @@ impl Room {
                     message["status"].as_str(),
                     Some("current" | "branch-outdated")
                 );
+                self.resume_pending_if_writable(socket).await?;
+                self.update_blocker();
                 self.publish_git_status(&message);
+                self.publish_document();
                 self.request_projection(socket).await?;
             }
             Some("sync-flushed")
@@ -1389,17 +1594,44 @@ impl Room {
                             .into(),
                     );
                 }
-                self.recovery.clear().await?;
-                self.shared_pending = false;
+                if self.shared_pending {
+                    self.recovery.clear().await?;
+                    self.shared_pending = false;
+                }
+                if let Some(pending) = self.pending_projection.take() {
+                    if pending.sent_on_current_socket {
+                        if pending.from_disk_merge {
+                            self.baseline = pending.expected_disk;
+                            self.disk_changed = false;
+                        }
+                    } else {
+                        // Reconnected after a CRDT + projection change; keep pending
+                        // projection until the subsequent personal-projection verifies it.
+                        self.pending_projection = Some(pending);
+                    }
+                }
                 self.projection_rerun = false;
                 self.update_blocker();
                 self.request_projection(socket).await?;
             }
             Some("personal-projection")
-                if message["requestId"].as_str() == self.projection.as_deref() =>
+                if self.projection.as_ref().is_some_and(|proj| {
+                    message["requestId"].as_str() == Some(proj.id.as_str())
+                }) =>
             {
                 self.projection = None;
+                self.projection_retries = 0;
                 let rerun = std::mem::take(&mut self.projection_rerun);
+                if rerun
+                    && self.projection_deferrals < MAX_PROJECTION_DEFERRALS
+                    && self.pending_projection.is_none()
+                {
+                    self.projection_deferrals += 1;
+                    self.request_projection(socket).await?;
+                    return Ok(());
+                }
+                self.projection_deferrals = 0;
+                self.pending_materialise = None;
                 let encoded = message["textBase64"]
                     .as_str()
                     .ok_or("Hub не прислал полный снимок проекции.")?;
@@ -1408,6 +1640,44 @@ impl Room {
                     .map_err(|error| error.to_string())?;
                 let text = String::from_utf8(bytes).map_err(|error| error.to_string())?;
                 let text = normalise_line_endings(without_utf8_bom(&text));
+                if let Some(mut pending) = self.pending_projection.take() {
+                    if text == pending.target_text {
+                        if pending.from_disk_merge {
+                            self.baseline = pending.expected_disk;
+                            self.disk_changed = false;
+                        }
+                    } else {
+                        let current_shared = self.text.get_string(&self.doc.transact());
+                        let current_disk = self.disk.read().await.ok();
+                        let still_current = pending.workspace == self.workspace
+                            && pending.head == self.head
+                            && pending.expected_shared == current_shared
+                            && pending.expected_disk == current_disk
+                            && self.hub.can_edit(&self.relative)
+                            && self.checkout_matches_room().await;
+                        if still_current {
+                            let target = pending.target_text.clone();
+                            pending.sent_on_current_socket = true;
+                            pending.verified_needed_on_reconnect = false;
+                            self.pending_projection = Some(pending);
+                            self.awaiting_projection = true;
+                            self.update_blocker();
+                            send_json(
+                                socket,
+                                json!({
+                                    "type": "personal-projection-set", "text": target,
+                                    "author": self.hub.options().user, "color": self.hub.options().color,
+                                }),
+                            )
+                            .await?;
+                            self.request_flush(socket).await?;
+                            return Ok(());
+                        }
+                        if pending.from_disk_merge {
+                            self.disk_changed = true;
+                        }
+                    }
+                }
                 self.personal = Some(text.clone());
                 self.projection_meta = message;
                 self.publish_variants();
@@ -1789,6 +2059,7 @@ impl Room {
             || !self.synced
             || !self.writable
             || self.shared_pending
+            || self.pending_projection.is_some()
             || self.disk_merge.is_some()
             || !self.hub.can_edit(&self.relative)
             || self.projection_meta["gitConflicts"]
@@ -1821,6 +2092,7 @@ impl Room {
             .is_some_and(|resolution| resolution.snapshot != snapshot)
         {
             self.disk_resolution = None;
+            self.disk_merge_retries = 0;
             self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
         }
         let encode =
@@ -1841,7 +2113,7 @@ impl Room {
         self.disk_merge = Some(DiskMerge {
             id,
             snapshot,
-            deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+            deadline: tokio::time::Instant::now() + self.hub.disk_merge_timeout(),
         });
         send_json(socket, request).await
     }
@@ -1854,6 +2126,7 @@ impl Room {
         let Some(merge) = self.disk_merge.take() else {
             return Ok(());
         };
+        self.disk_merge_retries = 0;
         let current = self.text.get_string(&self.doc.transact());
         if message["stale"] == true
             || message["sharedHash"] != hash_text(&current)
@@ -1952,21 +2225,71 @@ impl Room {
         )
         .await?;
         self.disk_resolution = None;
-        self.baseline = Some(merge.snapshot.external);
-        self.disk_changed = false;
-        // Defer materialisation until the server confirms the update and returns
-        // the resulting projection. Expected disk text is still the checked copy.
-        self.awaiting_projection = false;
-        self.shared_pending = true;
+        self.projection = None;
+        self.pending_materialise = None;
+        // Keep baseline/disk_changed untouched until the server confirms
+        // personal-projection-set so a mid-flight disconnect cannot overwrite
+        // the accepted external file with a stale server projection.
+        self.pending_projection = Some(PendingProjection {
+            target_text: personal,
+            expected_shared: shared,
+            expected_disk: Some(merge.snapshot.external),
+            workspace: self.workspace.clone(),
+            head: self.head.clone(),
+            from_disk_merge: true,
+            sent_on_current_socket: true,
+            verified_needed_on_reconnect: false,
+        });
+        self.awaiting_projection = true;
         self.update_blocker();
         self.request_flush(socket).await
     }
 
+    async fn retry_materialise(
+        &mut self,
+        socket: &mut RoomSocket,
+        pending: PendingMaterialise,
+    ) -> Result<(), String> {
+        if self.ticket || !self.synced || !self.writable || self.shared_pending {
+            return Ok(());
+        }
+        let Ok(disk) = self.disk.read().await else {
+            if pending.attempts < MAX_MATERIALISE_RETRIES {
+                self.pending_materialise = Some(PendingMaterialise {
+                    text: pending.text,
+                    retry_at: tokio::time::Instant::now() + self.hub.materialise_retry_delay(),
+                    attempts: pending.attempts + 1,
+                });
+                self.update_blocker();
+            }
+            return Ok(());
+        };
+        if self.baseline.as_deref() != Some(disk.as_str()) {
+            self.disk_changed = true;
+            self.update_blocker();
+            self.request_disk_merge(socket, disk).await?;
+            return Ok(());
+        }
+        if self
+            .materialise_with_attempt(pending.text, pending.attempts)
+            .await
+            && let Ok(latest_disk) = self.disk.read().await
+        {
+            self.request_disk_merge(socket, latest_disk).await?;
+        }
+        Ok(())
+    }
+
     async fn materialise(&mut self, text: String) -> bool {
+        self.materialise_with_attempt(text, 0).await
+    }
+
+    async fn materialise_with_attempt(&mut self, text: String, attempts: u8) -> bool {
         if !self.writable || self.shared_pending {
             return false;
         }
         if !self.hub.can_edit(&self.relative) {
+            self.pending_materialise = None;
             self.awaiting_projection = false;
             self.publish_document();
             self.update_blocker();
@@ -1996,14 +2319,27 @@ impl Room {
         {
             Err(MaterialiseError::ExternalChange(error)) => {
                 external_change = true;
+                self.pending_materialise = None;
                 self.disk_changed = true;
                 self.send_all(json!({"type":"error", "message":error}));
             }
             Err(MaterialiseError::Other(error)) => {
-                self.disk_changed = true;
-                self.send_all(json!({"type":"error", "message":error}));
+                // Keep disk_changed false when the file itself did not diverge so a
+                // transient I/O/lock failure can retry materialisation and reach
+                // documentReady once the handle clears.
+                if attempts == 0 || attempts + 1 >= MAX_MATERIALISE_RETRIES {
+                    self.send_all(json!({"type":"error", "message":error}));
+                }
+                if attempts + 1 < MAX_MATERIALISE_RETRIES {
+                    self.pending_materialise = Some(PendingMaterialise {
+                        text,
+                        retry_at: tokio::time::Instant::now() + self.hub.materialise_retry_delay(),
+                        attempts: attempts + 1,
+                    });
+                }
             }
             Ok(()) => {
+                self.pending_materialise = None;
                 self.baseline = Some(text);
                 self.saved_base = true;
                 self.disk_changed = false;
@@ -2047,4 +2383,149 @@ async fn send_json(socket: &mut RoomSocket, message: Value) -> Result<(), String
         return Err("Сообщение превышает лимит Hub.".into());
     }
     send(socket, Message::Text(json.into())).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+
+    #[tokio::test]
+    async fn reset_corrupted_doc_discards_unpersisted_state_and_rebuilds_undo_managers() {
+        let dir = std::env::temp_dir().join(format!("eaw-doc-reset-{}", Uuid::new_v4()));
+        let repo = dir.join("repo");
+        let state = dir.join("state");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Tester"]);
+        git(&["config", "user.email", "tester@example.com"]);
+        git(&["commit", "--allow-empty", "-m", "init"]);
+
+        let hub = AgentHub::new(crate::config::AgentOptions {
+            server: "ws://127.0.0.1:1".into(),
+            repo: repo.clone(),
+            user: "Tester".into(),
+            color: "#6aa9ff".into(),
+            token: String::new(),
+            workspace: "main".into(),
+            workspace_explicit: true,
+            state: state.clone(),
+            use_windows_credentials: false,
+            review_host_dir: None,
+        })
+        .unwrap();
+        let (doc, text) = text_document();
+        let disk = DocumentDisk::new(
+            hub.options(),
+            "main",
+            "localisation/russian/test_l_russian.yml".into(),
+            hub.checkout_gate().clone(),
+        );
+        let recovery = PendingUpdate::new(
+            &state,
+            &repo,
+            "main",
+            "ws://127.0.0.1:1",
+            "tester",
+            "main:localisation/russian/test_l_russian.yml",
+        );
+        let (_, projection_refresh) = tokio::sync::watch::channel(0u64);
+        let mut room = Room {
+            head: hub.head(),
+            revision: hub.revision(),
+            workspace: "main".into(),
+            presence_id: "p1".into(),
+            presences: HashMap::new(),
+            discussion_updates: false,
+            reservation_updates: false,
+            reservations: Vec::new(),
+            discussion_requests: HashMap::new(),
+            history: json!({"type":"history","entries":[],"headId":""}),
+            hub,
+            id: "main:localisation/russian/test_l_russian.yml".into(),
+            relative: "localisation/russian/test_l_russian.yml".into(),
+            ticket: false,
+            doc,
+            text,
+            doc_corrupted: false,
+            disk,
+            recovery,
+            baseline: None,
+            saved_base: false,
+            git_base: None,
+            git_mode: false,
+            clients: Vec::new(),
+            server_image: StateVector::default(),
+            shared_pending: false,
+            can_seed: false,
+            flush: None,
+            projection: None,
+            projection_retries: 0,
+            projection_rerun: false,
+            projection_deferrals: 0,
+            projection_refresh,
+            pending_projection: None,
+            pending_materialise: None,
+            personal: None,
+            projection_meta: Value::Null,
+            variant_requests: HashMap::new(),
+            disk_merge: None,
+            disk_merge_retries: 0,
+            disk_resolution: None,
+            synced: false,
+            writable: false,
+            terminal: false,
+            disk_changed: false,
+            awaiting_projection: false,
+            dirty: Arc::new(AtomicBool::new(false)),
+        };
+
+        let (reply_tx, _reply_rx) = mpsc::channel(4);
+        room.attach(DocumentRequest {
+            path: repo.join("localisation/russian/test_l_russian.yml"),
+            message: json!({"type": "open"}),
+            reply: reply_tx,
+        });
+        room.clients[0].view_initialized = true;
+        room.clients[0].ready = true;
+
+        // Persist a clean edit, then mutate doc with an unpersisted/corrupted fragment.
+        {
+            let mut txn = room.doc.transact_mut();
+            room.text.insert(&mut txn, 0, "clean_saved");
+        }
+        room.shared_pending = true;
+        room.persist_pending().await.unwrap();
+        {
+            let mut txn = room.doc.transact_mut();
+            room.text.insert(&mut txn, 11, "_corrupted_tail");
+        }
+        room.doc_corrupted = true;
+
+        room.reset_corrupted_doc().await.unwrap();
+        assert!(!room.doc_corrupted);
+        assert_eq!(room.text.get_string(&room.doc.transact()), "clean_saved");
+        assert!(!room.clients[0].view_initialized);
+        assert!(!room.clients[0].ready);
+
+        // Verify the rebuilt UndoManager tracks edits on the fresh Doc.
+        let origin = room.clients[0].origin.clone();
+        {
+            let mut txn = room.doc.transact_mut_with(origin.as_str());
+            room.text.insert(&mut txn, 11, "_next");
+        }
+        assert!(room.clients[0].undo.undo_blocking());
+        assert_eq!(room.text.get_string(&room.doc.transact()), "clean_saved");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
