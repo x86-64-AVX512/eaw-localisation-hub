@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/eaw-agent", "apps/eaw-cli", "apps/eaw-review", "crates/eaw-core", "crates/eaw-win", "crates/yrs-compat"]
+members = ["apps/eaw-agent", "apps/eaw-cli", "apps/eaw-deployer", "apps/eaw-review", "crates/eaw-core", "crates/eaw-win", "crates/yrs-compat"]
 resolver = "3"
 
 [workspace.package]

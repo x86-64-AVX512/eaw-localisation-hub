@@ -4,7 +4,7 @@ EaW Localisation Hub is licensed under GPL-2.0-only. It uses or redistributes th
 
 | Component | Purpose | License | Source |
 | --- | --- | --- | --- |
-| Node.js | Server runtime and bundled Deployer runtime | MIT and bundled third-party notices | <https://nodejs.org/> |
+| Node.js | Server container runtime | MIT and bundled third-party notices | <https://nodejs.org/> |
 | Monaco Editor | Review editor | MIT | <https://github.com/microsoft/monaco-editor> |
 | DOMPurify | HTML sanitization within Monaco | Apache-2.0 or MPL-2.0 | <https://github.com/cure53/DOMPurify> |
 | nspell | Local Hunspell-compatible spelling engine | MIT | <https://github.com/wooorm/nspell> |
@@ -12,13 +12,14 @@ EaW Localisation Hub is licensed under GPL-2.0-only. It uses or redistributes th
 | spell-checker-js Russian word lists | Supplemental Russian word forms and surnames, distributed as a compact probabilistic index | MIT | <https://github.com/danakt/russian-words> |
 | Yjs, lib0, isomorphic.js | Collaborative document model | MIT | package metadata in `node_modules` / `package-lock.json` |
 | ws | WebSocket transport | MIT | <https://github.com/websockets/ws> |
-| ssh2 and its dependencies | Deployer SSH/SFTP transport | MIT-compatible licenses recorded in package metadata | <https://github.com/mscdex/ssh2> |
+| russh & russh-sftp | Native SSH/SFTP transport for Deployer | Apache-2.0 | <https://github.com/warp-tech/russh> |
+| ssh2 and its dependencies | Legacy JS Deployer tests / dev fallback | MIT-compatible licenses recorded in package metadata | <https://github.com/mscdex/ssh2> |
 | esbuild | Review web bundling | MIT | <https://github.com/evanw/esbuild> |
 | windows-rs | Windows and COM bindings | MIT or Apache-2.0 | <https://github.com/microsoft/windows-rs> |
 | webview2-com | Review Host COM bindings | MIT | <https://github.com/wravery/webview2-rs> |
 | Microsoft WebView2 Loader | Statically linked Review Host bootstrapper | Microsoft WebView2 SDK license | <https://www.nuget.org/packages/Microsoft.Web.WebView2/License> |
 | Caddy | Optional TLS reverse proxy Docker image | Apache-2.0 | <https://github.com/caddyserver/caddy> |
 
-The distributable packages retain dependency license files. Packages that bundle a Node.js runtime (such as Deployer) include the complete `LICENSE` file from the exact Node.js distribution used for the build; the native Windows client (`eaw-agent.exe`, `eaw-hub.exe`, `EaWReview.exe`) does not bundle Node.js. `package-lock.json` and `rust/Cargo.lock` record exact JavaScript and Rust dependency versions.
+The distributable packages retain dependency license files. Neither the native Windows client (`eaw-agent.exe`, `eaw-hub.exe`, `EaWReview.exe`) nor the native Windows Deployer (`eaw-deployer.exe`) bundles Node.js. `package-lock.json` and `rust/Cargo.lock` record exact JavaScript and Rust dependency versions.
 
 Microsoft WebView2 Runtime, GitHub Desktop, Git for Windows, Docker and Inno Setup are external prerequisites or build tools and are not relicensed by this project.

@@ -1,0 +1,540 @@
+//! Deployment request validation, shell quoting, payload packaging, and remote scripts
+//! (`apps/deployer/src/deployment-core.mjs`).
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tar::{Builder, Header};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+pub const RUNTIME_SECURITY_BASELINE: &str = "2026-10-21";
+
+pub const LOCAL_DEPLOY_FILES: [&str; 5] = [
+    ".env",
+    "docker-compose.override.yml",
+    "docker-compose.override.yaml",
+    "compose.override.yml",
+    "compose.override.yaml",
+];
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawDeploymentRequest {
+    pub host: Option<String>,
+    pub port: Option<serde_json::Value>,
+    pub username: Option<String>,
+    pub remote_root: Option<String>,
+    pub password: Option<String>,
+    pub private_key_path: Option<String>,
+    pub private_key_passphrase: Option<String>,
+    pub host_fingerprint: Option<String>,
+    #[serde(default)]
+    pub accept_new_host_key: bool,
+    #[serde(default)]
+    pub prefer_offline: bool,
+    pub process_id: Option<serde_json::Value>,
+    pub signal: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeploymentRequest {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub remote_root: String,
+    pub password: Option<Zeroizing<String>>,
+    pub private_key_path: Option<PathBuf>,
+    pub private_key_passphrase: Option<Zeroizing<String>>,
+    pub host_fingerprint: Option<String>,
+    pub accept_new_host_key: bool,
+    pub prefer_offline: bool,
+    pub process_id: Option<u32>,
+    pub signal: Option<String>,
+}
+
+fn is_safe_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')
+}
+
+fn is_safe_remote_path_char(ch: char) -> bool {
+    is_safe_ident_char(ch) || ch == '/'
+}
+
+fn is_safe_release_id(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(is_safe_ident_char)
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_port(raw: Option<&serde_json::Value>) -> Result<u16, String> {
+    let Some(val) = raw else {
+        return Ok(22);
+    };
+    let n = match val {
+        serde_json::Value::Number(num) => num.as_i64(),
+        serde_json::Value::String(s) if !s.trim().is_empty() => s.trim().parse::<i64>().ok(),
+        serde_json::Value::Null => return Ok(22),
+        _ => None,
+    };
+    match n {
+        Some(p) if (1..=65535).contains(&p) => Ok(p as u16),
+        _ => Err("SSH-порт должен быть числом от 1 до 65535.".into()),
+    }
+}
+
+fn parse_process_id(raw: Option<&serde_json::Value>) -> Option<u32> {
+    let val = raw?;
+    let n = match val {
+        serde_json::Value::Number(num) => num.as_i64(),
+        serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }?;
+    u32::try_from(n).ok()
+}
+
+pub fn validate_deployment_request(raw: RawDeploymentRequest) -> Result<DeploymentRequest, String> {
+    let host = raw.host.unwrap_or_default().trim().to_owned();
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '\\' || c.is_control())
+    {
+        return Err("Укажите корректный адрес VPS.".into());
+    }
+
+    let username = raw.username.unwrap_or_default().trim().to_owned();
+    if username.is_empty() || !username.chars().all(is_safe_ident_char) {
+        return Err("Укажите корректного SSH-пользователя.".into());
+    }
+
+    let port = parse_port(raw.port.as_ref())?;
+
+    let remote_root = raw
+        .remote_root
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('/')
+        .to_owned();
+    if !remote_root.starts_with('/')
+        || remote_root.len() <= 1
+        || !remote_root.chars().all(is_safe_remote_path_char)
+        || remote_root.split('/').any(|segment| segment == "..")
+    {
+        return Err(
+            "Удалённый каталог должен быть безопасным абсолютным путём, но не корнем файловой системы."
+                .into(),
+        );
+    }
+
+    let password = raw.password.filter(|s| !s.is_empty()).map(Zeroizing::new);
+    let private_key_path = raw
+        .private_key_path
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if password.is_none() && private_key_path.is_none() {
+        return Err("Укажите пароль или SSH-ключ.".into());
+    }
+
+    let private_key_passphrase = raw
+        .private_key_passphrase
+        .filter(|s| !s.is_empty())
+        .map(Zeroizing::new);
+    let host_fingerprint = raw
+        .host_fingerprint
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    Ok(DeploymentRequest {
+        host,
+        port,
+        username,
+        remote_root,
+        password,
+        private_key_path,
+        private_key_passphrase,
+        host_fingerprint,
+        accept_new_host_key: raw.accept_new_host_key,
+        prefer_offline: raw.prefer_offline,
+        process_id: parse_process_id(raw.process_id.as_ref()),
+        signal: raw.signal,
+    })
+}
+
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r#"'"'"'"#))
+}
+
+pub fn fingerprint_sha256(raw_key: &[u8]) -> String {
+    let digest = Sha256::digest(raw_key);
+    format!("SHA256:{}", STANDARD_NO_PAD.encode(digest))
+}
+
+fn utc_components(time: SystemTime) -> (i64, u64, u64, u64, u64, u64) {
+    let total_secs = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    (year, month, day, hour, minute, second)
+}
+
+fn format_iso_utc(time: SystemTime) -> String {
+    let (year, month, day, hour, minute, second) = utc_components(time);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+pub fn deployment_id(version: &str, now: SystemTime) -> Result<String, String> {
+    let (year, month, day, hour, minute, second) = utc_components(now);
+    let stamp = format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z");
+    let result = format!("{version}-{stamp}");
+    if !is_safe_release_id(&result) {
+        return Err("Не удалось сформировать безопасный идентификатор выпуска.".into());
+    }
+    Ok(result)
+}
+
+pub fn remote_inspection_command(remote_root: &str) -> String {
+    let root = shell_quote(remote_root);
+    [
+        "set -eu".to_owned(),
+        "command -v docker >/dev/null 2>&1".to_owned(),
+        "docker compose version >/dev/null 2>&1".to_owned(),
+        format!(
+            "if [ -f {root}/VERSION ]; then cat {root}/VERSION; else printf '%s\\n' '<not-installed>'; fi"
+        ),
+    ]
+    .join("\n")
+}
+
+pub struct RemoteDeploymentParams<'a> {
+    pub remote_root: &'a str,
+    pub upload_path: &'a str,
+    pub release_id: &'a str,
+    pub expected_digest: &'a str,
+    pub prefer_offline: bool,
+}
+
+pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<String, String> {
+    if !is_safe_release_id(params.release_id) {
+        return Err("Unsafe release id.".into());
+    }
+    if !is_sha256_hex(params.expected_digest) {
+        return Err("Unsafe deployment digest.".into());
+    }
+    let root = shell_quote(params.remote_root);
+    let upload = shell_quote(params.upload_path);
+    let stage = shell_quote(&format!(
+        "{}.stage-{}",
+        params.remote_root, params.release_id
+    ));
+    let rollback_root = format!("{}.rollbacks", params.remote_root);
+    let rollback = shell_quote(&format!("{rollback_root}/{}.tar.gz", params.release_id));
+    let rollback_dir = shell_quote(&rollback_root);
+    let health_url = "http://127.0.0.1:${HUB_PORT:-3210}/health";
+    let preserve_files = LOCAL_DEPLOY_FILES
+        .iter()
+        .map(|name| format!("! -name {}", shell_quote(name)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clean_deploy = format!(
+        r#"find "$ROOT/deploy" -mindepth 1 -maxdepth 1 {preserve_files} ! -name backups ! -name rollbacks -exec rm -rf -- {{}} + 2>/dev/null || true"#
+    );
+    let quoted_local_files = LOCAL_DEPLOY_FILES
+        .iter()
+        .map(|name| shell_quote(name))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let lines = vec![
+        "set -eu".to_owned(),
+        format!("ROOT={root}"),
+        format!("STAGE={stage}"),
+        format!("UPLOAD={upload}"),
+        format!("ROLLBACK={rollback}"),
+        format!("ROLLBACK_DIR={rollback_dir}"),
+        r#"cleanup() { rm -rf -- "$STAGE"; rm -f -- "$UPLOAD"; }"#.to_owned(),
+        "trap cleanup EXIT INT TERM".to_owned(),
+        r#"command -v docker >/dev/null 2>&1 || { echo "Docker is not installed" >&2; exit 20; }"#.to_owned(),
+        r#"docker compose version >/dev/null 2>&1 || { echo "Docker Compose v2 is not installed" >&2; exit 21; }"#.to_owned(),
+        format!(
+            r#"printf '%s  %s\n' {} "$UPLOAD" | sha256sum -c -"#,
+            shell_quote(params.expected_digest)
+        ),
+        r#"rm -rf -- "$STAGE""#.to_owned(),
+        r#"mkdir -p -- "$STAGE" "$ROLLBACK_DIR""#.to_owned(),
+        r#"tar -xzf "$UPLOAD" -C "$STAGE""#.to_owned(),
+        r#"test -f "$STAGE/Dockerfile" && test -f "$STAGE/deploy/docker-compose.yml" && test -f "$STAGE/VERSION""#.to_owned(),
+        r#"if [ -d "$ROOT" ]; then"#.to_owned(),
+        r#"  PREVIOUS_IMAGE=$(cd "$ROOT/deploy" && docker compose images -q server 2>/dev/null | head -n 1 || true)"#.to_owned(),
+        r#"  tar -czf "$ROLLBACK" --exclude=deploy/backups --exclude=deploy/rollbacks -C "$ROOT" ."#.to_owned(),
+        format!("  for config in {quoted_local_files}; do"),
+        r#"    if [ -f "$ROOT/deploy/$config" ]; then cp -p "$ROOT/deploy/$config" "$STAGE/deploy/$config"; fi"#.to_owned(),
+        "  done".to_owned(),
+        "fi".to_owned(),
+        r#"mkdir -p "$STAGE/deploy/backups""#.to_owned(),
+        "rollback() {".to_owned(),
+        r#"  echo "Deployment failed; restoring previous release." >&2"#.to_owned(),
+        r#"  if [ -f "$ROLLBACK" ]; then"#.to_owned(),
+        r#"    ROLLBACK_STAGE="${STAGE}.rollback""#.to_owned(),
+        r#"    rm -rf -- "$ROLLBACK_STAGE" && mkdir -p -- "$ROLLBACK_STAGE""#.to_owned(),
+        r#"    tar -xzf "$ROLLBACK" -C "$ROLLBACK_STAGE""#.to_owned(),
+        r#"    rm -rf -- "$ROOT/apps" "$ROOT/packages""#.to_owned(),
+        r#"    rm -f -- "$ROOT/Dockerfile" "$ROOT/package.json" "$ROOT/package-lock.json" "$ROOT/VERSION""#.to_owned(),
+        r#"    cp -a "$ROLLBACK_STAGE/apps" "$ROLLBACK_STAGE/packages" "$ROOT/""#.to_owned(),
+        r#"    cp "$ROLLBACK_STAGE/Dockerfile" "$ROLLBACK_STAGE/package.json" "$ROLLBACK_STAGE/package-lock.json" "$ROLLBACK_STAGE/VERSION" "$ROOT/""#.to_owned(),
+        r#"    if [ -d "$ROLLBACK_STAGE/scripts" ]; then mkdir -p "$ROOT/scripts"; cp -a "$ROLLBACK_STAGE/scripts/." "$ROOT/scripts/"; fi"#.to_owned(),
+        format!("    {clean_deploy}"),
+        r#"    cp -a "$ROLLBACK_STAGE/deploy/." "$ROOT/deploy/""#.to_owned(),
+        r#"    (cd "$ROOT/deploy" && docker compose up -d --no-build server) || true"#.to_owned(),
+        "  fi".to_owned(),
+        "}".to_owned(),
+        "trap rollback HUP".to_owned(),
+        r#"mkdir -p -- "$ROOT""#.to_owned(),
+        r#"rm -rf -- "$ROOT/apps" "$ROOT/packages""#.to_owned(),
+        r#"rm -f -- "$ROOT/Dockerfile" "$ROOT/package.json" "$ROOT/package-lock.json" "$ROOT/VERSION""#.to_owned(),
+        r#"cp -a "$STAGE/apps" "$STAGE/packages" "$ROOT/""#.to_owned(),
+        r#"cp "$STAGE/Dockerfile" "$STAGE/package.json" "$STAGE/package-lock.json" "$STAGE/VERSION" "$ROOT/""#.to_owned(),
+        r#"mkdir -p "$ROOT/scripts""#.to_owned(),
+        r#"cp -a "$STAGE/scripts/." "$ROOT/scripts/""#.to_owned(),
+        r#"mkdir -p "$ROOT/deploy/backups""#.to_owned(),
+        clean_deploy,
+        r#"cp -a "$STAGE/deploy/." "$ROOT/deploy/""#.to_owned(),
+        r#"cd "$ROOT/deploy""#.to_owned(),
+        format!(
+            "ONLINE_BUILD_OK={}",
+            if params.prefer_offline { "0" } else { "pending" }
+        ),
+        r#"if [ "$ONLINE_BUILD_OK" = pending ] && timeout 300 docker compose build --pull server; then ONLINE_BUILD_OK=1; fi"#.to_owned(),
+        r#"if [ "$ONLINE_BUILD_OK" != 1 ]; then"#.to_owned(),
+        r#"  echo "Online build failed; trying the existing server image as an offline base." >&2"#.to_owned(),
+        r#"  test -n "${PREVIOUS_IMAGE:-}" || { kill -HUP $$; exit 30; }"#.to_owned(),
+        r#"  BASELINE=$(docker image inspect --format '{{ index .Config.Labels "org.eawhub.runtime-security" }}' "$PREVIOUS_IMAGE" 2>/dev/null || true)"#.to_owned(),
+        format!(
+            r#"  if [ "$BASELINE" != {} ]; then echo "Offline base lacks the required Node.js and CA security baseline; perform an online rebuild." >&2; kill -HUP $$; exit 30; fi"#,
+            shell_quote(RUNTIME_SECURITY_BASELINE)
+        ),
+        r#"  TARGET_IMAGE=$(docker compose config --images | head -n 1)"#.to_owned(),
+        r#"  docker build --build-arg "PREVIOUS_IMAGE=$PREVIOUS_IMAGE" -f Dockerfile.incremental -t "$TARGET_IMAGE" .. || { kill -HUP $$; exit 30; }"#.to_owned(),
+        "fi".to_owned(),
+        r#"docker compose up -d --no-build server || { kill -HUP $$; exit 30; }"#.to_owned(),
+        "healthy=0".to_owned(),
+        "attempt=0".to_owned(),
+        r#"while [ "$attempt" -lt 30 ]; do"#.to_owned(),
+        format!(
+            r#"  if command -v curl >/dev/null 2>&1 && curl -fsS {health_url} >/tmp/eaw-hub-health.json 2>/dev/null; then healthy=1; break; fi"#
+        ),
+        format!(
+            r#"  if command -v wget >/dev/null 2>&1 && wget -qO /tmp/eaw-hub-health.json "{health_url}" 2>/dev/null; then healthy=1; break; fi"#
+        ),
+        r#"  attempt=$((attempt + 1))"#.to_owned(),
+        "  sleep 2".to_owned(),
+        "done".to_owned(),
+        r#"if [ "$healthy" -ne 1 ]; then docker compose logs --tail=80 server >&2 || true; kill -HUP $$; exit 31; fi"#.to_owned(),
+        "cat /tmp/eaw-hub-health.json".to_owned(),
+        r#"printf "\nDEPLOYED_VERSION="; cat "$ROOT/VERSION""#.to_owned(),
+        "trap - HUP".to_owned(),
+    ];
+    Ok(lines.join("\n"))
+}
+
+pub struct ServerPayload {
+    pub archive_path: PathBuf,
+    pub digest: String,
+    temp_root: PathBuf,
+}
+
+impl Drop for ServerPayload {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.temp_root);
+    }
+}
+
+fn append_bytes_entry<W: Write>(
+    builder: &mut Builder<W>,
+    archive_rel: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), String> {
+    let mut header = Header::new_gnu();
+    header.set_size(bytes.len() as u64);
+    header.set_mode(mode);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, archive_rel, bytes)
+        .map_err(|err| format!("Failed to add {archive_rel} to server archive: {err}"))
+}
+
+fn append_file_entry<W: Write>(
+    builder: &mut Builder<W>,
+    source: &Path,
+    archive_rel: &str,
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(source)
+        .map_err(|err| format!("Required deployment file is missing ({archive_rel}): {err}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Deployment source is not a regular file: {archive_rel}"
+        ));
+    }
+    let bytes = fs::read(source).map_err(|err| format!("Could not read {archive_rel}: {err}"))?;
+    let mode = if archive_rel.ends_with(".sh") {
+        0o755
+    } else {
+        0o644
+    };
+    append_bytes_entry(builder, archive_rel, &bytes, mode)
+}
+
+fn is_excluded_deploy_entry(rel_prefix: &str, file_name: &str, is_dir: bool) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if is_dir && matches!(lower.as_str(), "backups" | "rollbacks") {
+        return true;
+    }
+    if !is_dir {
+        if LOCAL_DEPLOY_FILES.iter().any(|name| *name == lower) {
+            return true;
+        }
+        if rel_prefix.starts_with("deploy") && (lower.ends_with(".log") || lower.ends_with(".tmp"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn append_dir_recursive<W: Write>(
+    builder: &mut Builder<W>,
+    source_dir: &Path,
+    archive_prefix: &str,
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(source_dir).map_err(|err| {
+        format!("Required deployment directory is missing ({archive_prefix}): {err}")
+    })?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "Expected directory for deployment source: {archive_prefix}"
+        ));
+    }
+
+    let mut entries: Vec<_> = fs::read_dir(source_dir)
+        .map_err(|err| format!("Could not read directory {archive_prefix}: {err}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("Could not iterate directory {archive_prefix}: {err}"))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let name_os = entry.file_name();
+        let name = name_os
+            .to_str()
+            .ok_or_else(|| format!("Non-UTF-8 path inside {archive_prefix}"))?;
+        let full_path = entry.path();
+        let entry_meta = fs::symlink_metadata(&full_path)
+            .map_err(|err| format!("Could not inspect {archive_prefix}/{name}: {err}"))?;
+        if entry_meta.file_type().is_symlink() {
+            continue;
+        }
+        let is_dir = entry_meta.is_dir();
+        if is_excluded_deploy_entry(archive_prefix, name, is_dir) {
+            continue;
+        }
+        let next_rel = format!("{archive_prefix}/{name}");
+        if is_dir {
+            append_dir_recursive(builder, &full_path, &next_rel)?;
+        } else if entry_meta.is_file() {
+            append_file_entry(builder, &full_path, &next_rel)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn create_server_payload(project_root: &Path, version: &str) -> Result<ServerPayload, String> {
+    let temp_root =
+        std::env::temp_dir().join(format!("eaw-hub-deploy-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&temp_root)
+        .map_err(|err| format!("Could not create temporary staging directory: {err}"))?;
+
+    let archive_path = temp_root.join(format!("eaw-hub-server-{version}.tar.gz"));
+    let build_result = (|| -> Result<String, String> {
+        let file = File::create(&archive_path)
+            .map_err(|err| format!("Could not create server archive: {err}"))?;
+        let encoder = GzEncoder::new(file, Compression::default());
+        let mut builder = Builder::new(encoder);
+
+        for file_rel in [
+            "Dockerfile",
+            "package.json",
+            "package-lock.json",
+            "VERSION",
+            "scripts/manage-server.mjs",
+            "scripts/check-node-runtime.mjs",
+        ] {
+            append_file_entry(&mut builder, &project_root.join(file_rel), file_rel)?;
+        }
+
+        for dir_rel in ["apps/server", "packages/shared", "deploy"] {
+            append_dir_recursive(&mut builder, &project_root.join(dir_rel), dir_rel)?;
+        }
+
+        let manifest = json!({
+            "version": version,
+            "createdAt": format_iso_utc(SystemTime::now()),
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest)
+            .map_err(|err| format!("Could not serialize deployment.json: {err}"))?;
+        append_bytes_entry(&mut builder, "deployment.json", &manifest_bytes, 0o644)?;
+
+        let encoder = builder
+            .into_inner()
+            .map_err(|err| format!("Failed to finalize tar stream: {err}"))?;
+        encoder
+            .finish()
+            .map_err(|err| format!("Failed to finish gzip stream: {err}"))?;
+
+        let archive_bytes = fs::read(&archive_path)
+            .map_err(|err| format!("Could not hash generated server archive: {err}"))?;
+        Ok(hex::encode(Sha256::digest(&archive_bytes)))
+    })();
+
+    match build_result {
+        Ok(digest) => Ok(ServerPayload {
+            archive_path,
+            digest,
+            temp_root,
+        }),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&temp_root);
+            Err(err)
+        }
+    }
+}

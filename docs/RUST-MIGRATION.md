@@ -39,14 +39,14 @@
 
 ### В работе
 
-- *(Этап 2B полностью завершён; следующий — Этап 3.)*
+- [ ] **Этап 3 — Убрать PowerShell/WinForms-оболочку клиента и Deployer**
+  - [x] **3A — Нативный Deployer (`rust/apps/eaw-deployer` → `eaw-deployer.exe`):** перенесён `apps/deployer` на `russh` (`ring`) + `russh-sftp` + чистый Rust `tar`/`flate2` (`#![forbid(unsafe_code)]`, постоянное сравнение SHA-256 отпечатка хоста, `Zeroizing` для паролей/ключей, без зависимости от системного `tar.exe` и `ssh2`). Переключены `scripts/build-deployer-package.ps1`, `scripts/verify-deployer-package.ps1`, `scripts/deploy-server-ui.ps1`, `ci.yml` и `test/publication.test.mjs`. **Удалён последний `node.exe` и `node_modules\ssh2` из всех Windows-поставок:** архив Deployer уменьшился с **36.09 MiB** до **2.39 MiB** (`6.13 MiB` в распакованном виде, 0 артефактов Node.js).
+  - [ ] **3B (следующий):** нативный лаунчер/трей/апдейтер (`start-hub.ps1`, `start-review.ps1`, `update-client.ps1`, `install-codex.ps1`, `credential-store.ps1`, `backup-server.ps1`, `install-backup-task.ps1`).
+  - [ ] **3C:** WebView2-панель управления вместо WinForms (`start-agent-ui.ps1`, `repository-sync-ui.ps1`, `cli-access-ui.ps1`, `server-admin-ui.ps1`, `admin-audit-ui.ps1`, `deploy-server-ui.ps1`).
+  - [ ] **3D:** финальное переключение ярлыков/установщика/пакетов на чистые `.exe` без PowerShell-скриптов в поставке.
 
 ### Запланировано далее
 
-- [ ] **Этап 3 — Убрать PowerShell/WinForms-оболочку клиента**
-  - Замена `start-hub.ps1`, `start-review.ps1`, `update-client.ps1`, `credential-store.ps1` на нативный Rust.
-  - Замена WinForms-окон (`start-agent-ui.ps1`, `server-admin-ui.ps1`, `admin-audit-ui.ps1`, `deploy-server-ui.ps1`) на трей (`tray-icon`) + WebView2-окна в едином стиле с Review.
-  - Перенос `apps/deployer` (~390 строк) на `russh` + `russh-sftp`.
 - [ ] **Этап 4 — Сервер синхронизации (`apps/server` → `rust/apps/eaw-server`)**
   - `axum` + `tokio-tungstenite` + `yrs` (с ограниченным декодером) + `eaw-core` + `scrypt` + минимальный Docker-образ без Node.js.
   - Совместимость формата `/data` (`auth.json`, `documents/*.yjs` + metadata JSON, `audit/`, `tickets/`).

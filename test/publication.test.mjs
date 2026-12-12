@@ -56,7 +56,7 @@ test('public repository metadata declares GPL-2.0-only and publication safeguard
   assert.match(workflow, /cargo fmt --check/);
   assert.match(workflow, /cargo clippy --locked --all-targets -- -D warnings/);
   assert.match(workflow, /cargo test --locked/);
-  assert.match(workflow, /cargo build --release --locked --package eaw-cli --package eaw-agent/);
+  assert.match(workflow, /cargo build --release --locked --package eaw-cli --package eaw-agent --package eaw-deployer/);
   assert.doesNotMatch(workflow, /zig/i);
   await assert.rejects(access(new URL('../scripts/bootstrap-zig.ps1', import.meta.url)), { code: 'ENOENT' });
   await assert.rejects(access(new URL('../apps/review-host/src/main.cpp', import.meta.url)), { code: 'ENOENT' });
@@ -72,12 +72,14 @@ test('public repository metadata declares GPL-2.0-only and publication safeguard
   assert.match(powershellSources.join('\n'), /Get-EawFileSha256/u);
 });
 
-test('Windows and source packages carry the Rust client artifacts', async () => {
-  const [host, client, source, check] = await Promise.all([
+test('Windows and source packages carry the Rust client and deployer artifacts', async () => {
+  const [host, client, deployer, source, check, deployerCheck] = await Promise.all([
     read('scripts/build-review-host.ps1'),
     read('scripts/build-client-package.ps1'),
+    read('scripts/build-deployer-package.ps1'),
     read('scripts/build-source-package.ps1'),
     read('scripts/verify-client-package.ps1'),
+    read('scripts/verify-deployer-package.ps1'),
   ]);
   assert.match(host, /cargo build --release --locked[\s\S]+--package eaw-review/u);
   assert.match(host, /Copy-Item.+eaw-review\.exe/u);
@@ -85,8 +87,13 @@ test('Windows and source packages carry the Rust client artifacts', async () => 
   assert.match(client, /Copy-Item.+agentExecutable/u);
   assert.match(client, /Copy-Item.+cliExecutable/u);
   assert.doesNotMatch(client, /node\.exe|node_modules/u);
+  assert.match(deployer, /cargo build --release --locked[\s\S]+--package eaw-deployer/u);
+  assert.match(deployer, /Copy-Item.+deployerExecutable/u);
+  assert.doesNotMatch(deployer, /node\.exe|node_modules/u);
   assert.match(check, /'eaw-agent\.exe', 'eaw-hub\.exe', 'review\/EaWReview\.exe'/u);
   assert.match(check, /'node\.exe'/u);
+  assert.match(deployerCheck, /'eaw-deployer\.exe'/u);
+  assert.match(deployerCheck, /'node\.exe'/u);
   assert.match(source, /\$sourceDirectories = .+'rust'/u);
   assert.match(source, /\$excludedDirectoryNames = .+'target'/u);
 });

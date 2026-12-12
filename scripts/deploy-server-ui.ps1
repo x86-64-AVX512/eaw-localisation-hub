@@ -8,11 +8,19 @@ Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$nodePath = Join-Path $projectRoot 'node.exe'
-if (-not (Test-Path -LiteralPath $nodePath)) {
-    $nodePath = (Get-Command node.exe -ErrorAction Stop).Source
-}
+$nativeDeployer = @(
+    (Join-Path $projectRoot 'eaw-deployer.exe'),
+    (Join-Path $projectRoot 'rust\target\release\eaw-deployer.exe'),
+    (Join-Path $projectRoot 'rust\target\debug\eaw-deployer.exe')
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+$nodePath = $null
 $deployerPath = Join-Path $projectRoot 'apps\deployer\src\main.mjs'
+if (-not $nativeDeployer) {
+    $nodePath = Join-Path $projectRoot 'node.exe'
+    if (-not (Test-Path -LiteralPath $nodePath)) {
+        $nodePath = (Get-Command node.exe -ErrorAction Stop).Source
+    }
+}
 $version = ([IO.File]::ReadAllText((Join-Path $projectRoot 'VERSION'))).Trim()
 $configRoot = Join-Path $env:LOCALAPPDATA 'EaWLocalisationHub'
 $configPath = Join-Path $configRoot 'deployer.json'
@@ -164,14 +172,21 @@ function Invoke-Deployer([string]$action, [bool]$acceptNewHostKey) {
     Append-Log "[$([DateTime]::Now.ToString('HH:mm:ss'))] $($statusLabel.Text)"
     try {
         $start = [Diagnostics.ProcessStartInfo]::new()
-        $start.FileName = $nodePath
-        $start.Arguments = '"' + $deployerPath + '" ' + $action
+        if ($nativeDeployer) {
+            $start.FileName = $nativeDeployer
+            $start.Arguments = $action
+        } else {
+            $start.FileName = $nodePath
+            $start.Arguments = '"' + $deployerPath + '" ' + $action
+        }
         $start.WorkingDirectory = $projectRoot
         $start.UseShellExecute = $false
         $start.CreateNoWindow = $true
         $start.RedirectStandardInput = $true
         $start.RedirectStandardOutput = $true
         $start.RedirectStandardError = $true
+        $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $start.StandardErrorEncoding = [Text.Encoding]::UTF8
         $process = [Diagnostics.Process]::new()
         $process.StartInfo = $start
         [void]$process.Start()
