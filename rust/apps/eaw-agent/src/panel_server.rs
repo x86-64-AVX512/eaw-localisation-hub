@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 use crate::backup_client::normalize_backup_http_base;
 use crate::codex::executable::codex_executable;
 use crate::desktop_commands::{self, CREATE_NO_WINDOW, RegisteredAgent, Result};
+use crate::panel_admin::{self, AdminSession};
 use crate::repo_sync::{RepositorySyncSettings, repository_sync_directory};
 use crate::review_host::{
     OWNER_PROBE_PATH, host_command, random_base64url_token, review_host_session_proof,
@@ -44,15 +45,15 @@ use crate::review_launcher::live_session;
 const PANEL_HTML: &str = include_str!("panel_assets/index.html");
 const PANEL_CSS: &str = include_str!("panel_assets/panel.css");
 const PANEL_JS: &str = include_str!("panel_assets/panel.js");
+const PANEL_ADMIN_JS: &str = include_str!("panel_assets/panel_admin.js");
 
 const PANEL_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
 const MAX_PANEL_BODY_BYTES: usize = 256 * 1024;
 const MAX_REMOTE_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LOG_READ_BYTES: u64 = 64 * 1024;
 
-#[derive(Clone)]
-struct PanelState {
-    exe: PathBuf,
+pub(crate) struct PanelState {
+    pub(crate) exe: PathBuf,
     root: PathBuf,
     state_dir: PathBuf,
     token: Arc<Zeroizing<String>>,
@@ -60,6 +61,7 @@ struct PanelState {
     after_update: bool,
     native_tray: bool,
     initial_tab: Option<String>,
+    pub(crate) admin_session: tokio::sync::Mutex<Option<AdminSession>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -103,7 +105,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn verify_request_auth(
+pub(crate) fn verify_request_auth(
     state: &PanelState,
     headers: &HeaderMap,
 ) -> std::result::Result<(), Response> {
@@ -127,7 +129,7 @@ fn verify_request_auth(
     Ok(())
 }
 
-fn with_security_headers(mut response: Response) -> Response {
+pub(crate) fn with_security_headers(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -145,11 +147,11 @@ fn with_security_headers(mut response: Response) -> Response {
     response
 }
 
-fn err_json(status: StatusCode, message: impl Into<String>) -> Response {
+pub(crate) fn err_json(status: StatusCode, message: impl Into<String>) -> Response {
     with_security_headers((status, Json(json!({ "error": message.into() }))).into_response())
 }
 
-fn ok_json(value: Value) -> Response {
+pub(crate) fn ok_json(value: Value) -> Response {
     with_security_headers((StatusCode::OK, Json(value)).into_response())
 }
 
@@ -273,7 +275,7 @@ async fn read_bounded_json(
     Ok((status, value))
 }
 
-async fn call_hub_api(
+pub(crate) async fn call_hub_api(
     server: &str,
     method: Method,
     route: &str,
@@ -344,6 +346,20 @@ async fn serve_js() -> Response {
                 "application/javascript; charset=utf-8",
             )],
             PANEL_JS,
+        )
+            .into_response(),
+    )
+}
+
+async fn serve_admin_js() -> Response {
+    with_security_headers(
+        (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            )],
+            PANEL_ADMIN_JS,
         )
             .into_response(),
     )
@@ -862,7 +878,9 @@ struct ChangePasswordPayload {
     new_password: String,
 }
 
-fn read_stored_agent_token(server: &str) -> std::result::Result<Zeroizing<String>, String> {
+pub(crate) fn read_stored_agent_token(
+    server: &str,
+) -> std::result::Result<Zeroizing<String>, String> {
     let target = credentials::target(server.trim(), "AgentToken").map_err(|e| e.to_string())?;
     let cred = credentials::read(&target)
         .map_err(|e| e.to_string())?
@@ -1517,6 +1535,7 @@ fn build_router(state: Arc<PanelState>) -> Router {
         .route("/", get(serve_index))
         .route("/panel.css", get(serve_css))
         .route("/panel.js", get(serve_js))
+        .route("/panel_admin.js", get(serve_admin_js))
         .route(OWNER_PROBE_PATH, head(owner_probe))
         .route("/api/panel/state", get(get_state))
         .route("/api/panel/health-check", post(health_check))
@@ -1559,6 +1578,7 @@ fn build_router(state: Arc<PanelState>) -> Router {
         .route("/api/panel/update/install", post(update_install))
         .route("/api/panel/update/cancel", post(update_cancel))
         .route("/api/panel/update/status", get(update_status))
+        .merge(panel_admin::admin_routes())
         .layer(DefaultBodyLimit::max(MAX_PANEL_BODY_BYTES))
         .with_state(state)
 }
@@ -1628,7 +1648,7 @@ pub async fn run(args: &[String]) -> Result<()> {
                 let value = args.get(i).ok_or("Missing value for --tab")?;
                 if !matches!(
                     value.as_str(),
-                    "agent" | "account" | "git" | "cli" | "updates"
+                    "agent" | "account" | "git" | "cli" | "updates" | "admin" | "audit" | "backups"
                 ) {
                     return Err(format!("Unknown panel tab: {value}").into());
                 }
@@ -1686,7 +1706,9 @@ pub async fn run(args: &[String]) -> Result<()> {
         after_update,
         native_tray,
         initial_tab,
+        admin_session: tokio::sync::Mutex::new(None),
     });
+    let panel_cleanup_state = Arc::clone(&panel_state);
     let app = build_router(panel_state);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {
@@ -1715,16 +1737,23 @@ pub async fn run(args: &[String]) -> Result<()> {
     let _window_cleanup = FileCleanupGuard(window_record_path);
 
     let _ = webview_child.wait().await;
+    panel_admin::close_admin_session(&panel_cleanup_state).await;
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
 
-    async fn spawn_test_panel() -> (String, String, PathBuf, tokio::task::JoinHandle<()>) {
+    pub(crate) async fn spawn_test_panel_with_state() -> (
+        String,
+        String,
+        Arc<PanelState>,
+        tokio::task::JoinHandle<()>,
+        PathBuf,
+    ) {
         let dir = std::env::temp_dir().join(format!("eaw-panel-test-{}", Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).unwrap();
         let token = random_base64url_token().unwrap();
@@ -1741,20 +1770,32 @@ mod tests {
             after_update: false,
             native_tray: true,
             initial_tab: Some("git".into()),
+            admin_session: tokio::sync::Mutex::new(None),
         });
-        let app = build_router(state);
+        let app = build_router(Arc::clone(&state));
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        (format!("http://127.0.0.1:{port}"), token, dir, handle)
+        (
+            format!("http://127.0.0.1:{port}"),
+            token,
+            state,
+            handle,
+            dir,
+        )
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[tokio::test]
     async fn control_panel_enforces_auth_origin_csp_and_persists_settings() {
-        let (base, token, dir, server) = spawn_test_panel().await;
+        let (base, token, _state, server, dir) = test_support::spawn_test_panel_with_state().await;
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        // Static HTML serves strict CSP and no-store headers.
+        // Static HTML and JS modules serve strict CSP and no-store headers.
         let html = http.get(format!("{base}/")).send().await.unwrap();
         assert_eq!(html.status(), StatusCode::OK);
         let csp = html
@@ -1765,6 +1806,31 @@ mod tests {
             .unwrap();
         assert!(csp.contains("script-src 'self'"));
         assert!(csp.contains("frame-ancestors 'none'"));
+
+        let admin_js = http
+            .get(format!("{base}/panel_admin.js"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admin_js.status(), StatusCode::OK);
+        assert!(
+            admin_js
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("application/javascript")
+        );
+        assert!(
+            admin_js
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("script-src 'self'")
+        );
 
         // Missing token or foreign Origin is rejected.
         let unauth = http
@@ -1936,6 +2002,47 @@ mod tests {
         assert_eq!(health["serverVersion"], DISPLAY_VERSION);
         assert_eq!(health["serverProtocol"], PROTOCOL_VERSION);
         assert_eq!(health["versionComparison"], 0);
+
+        // Admin routes require an active management session (reauthRequired = true).
+        let unauthed_admin = http
+            .get(format!(
+                "{base}/api/panel/admin/users?server=ws://127.0.0.1:{mock_port}"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauthed_admin.status(), StatusCode::UNAUTHORIZED);
+        let unauthed_body: Value = unauthed_admin.json().await.unwrap();
+        assert_eq!(unauthed_body["reauthRequired"], true);
+
+        // Backup status works without exposing credentials.
+        let bstat: Value = http
+            .get(format!(
+                "{base}/api/panel/admin/backup/status?server=ws://127.0.0.1:{mock_port}"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(bstat.get("hasBackupToken").is_some());
+        assert!(bstat.get("hasPassphrase").is_some());
+        assert!(bstat.get("token").is_none());
+
+        // Passphrase shorter than 12 chars is rejected.
+        assert_eq!(
+            http.post(format!("{base}/api/panel/admin/backup/passphrase"))
+                .bearer_auth(&token)
+                .json(&json!({ "passphrase": "short" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
 
         mock_server.abort();
         server.abort();

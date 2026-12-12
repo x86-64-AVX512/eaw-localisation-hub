@@ -29,6 +29,7 @@ mod document_recovery;
 pub mod git;
 pub mod instance_registry;
 pub mod localisation;
+mod panel_admin;
 pub mod panel_server;
 pub mod repo_sync;
 pub mod review_host;

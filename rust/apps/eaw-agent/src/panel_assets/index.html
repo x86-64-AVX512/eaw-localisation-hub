@@ -32,6 +32,9 @@
         <button class="tab" data-tab="git" role="tab" data-i18n="tabGit">Настройки Git</button>
         <button class="tab" data-tab="cli" role="tab" data-i18n="tabCli">Доступ CLI</button>
         <button class="tab" data-tab="updates" role="tab" data-i18n="tabUpdates">Обновления</button>
+        <button class="tab" data-tab="admin" role="tab" data-i18n="tabAdmin">Команда / Админ</button>
+        <button class="tab" data-tab="audit" role="tab" data-i18n="tabAudit">Журнал аудита</button>
+        <button class="tab" data-tab="backups" role="tab" data-i18n="tabBackups">Бэкапы</button>
       </nav>
 
       <div id="status-banner" class="banner hidden" role="status"></div>
@@ -285,6 +288,198 @@
               <button id="btn-update-check" type="button" class="btn-secondary" data-i18n="updateCheck">Проверить обновления</button>
               <button id="btn-update-install" type="button" class="btn-primary" data-i18n="updateInstall">Скачать и установить</button>
               <button id="btn-update-cancel" type="button" class="btn-danger hidden" data-i18n="cancel">Отменить</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB: TEAM / ADMIN -->
+        <section class="panel" id="tab-admin">
+          <div class="card">
+            <div class="card-head">
+              <h2 data-i18n="adminSessionHeading">Сессия управления командой и сервером</h2>
+              <span id="admin-session-pill" class="pill pill-muted">—</span>
+            </div>
+            <p class="muted" data-i18n="adminSessionHint">
+              Для управления командой нужен сохранённый вход с ролью admin или senior translator и повторный ввод пароля. Для чувствительных действий пароль действует 100 секунд.
+            </p>
+            <div class="input-row">
+              <input id="admin-password" type="password" autocomplete="current-password" placeholder="Пароль учётной записи…" />
+              <button id="btn-admin-open" type="button" class="btn-primary" data-i18n="adminOpenSession">Подтвердить пароль</button>
+              <button id="btn-admin-close" type="button" class="btn-secondary hidden" data-i18n="adminCloseSession">Завершить сессию</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 data-i18n="adminUsersHeading">Пользователи</h2>
+              <button id="btn-admin-refresh-users" type="button" class="btn-secondary" data-i18n="refresh">Обновить</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th data-i18n="colUser">Пользователь</th>
+                    <th data-i18n="colRoles">Роли</th>
+                    <th data-i18n="colStatus">Статус</th>
+                    <th data-i18n="colPassword">Пароль</th>
+                    <th data-i18n="colRecovery">Восстановление</th>
+                  </tr>
+                </thead>
+                <tbody id="admin-users-body"></tbody>
+              </table>
+            </div>
+            <div id="admin-user-actions" class="subcard hidden">
+              <div class="card-head">
+                <strong id="admin-selected-user-label"></strong>
+                <div class="actions">
+                  <button id="btn-user-toggle" type="button" class="btn-secondary"></button>
+                  <button id="btn-user-recovery" type="button" class="btn-secondary" data-i18n="userAllowRecovery">Разрешить новый код</button>
+                  <button id="btn-user-delete" type="button" class="btn-danger" data-i18n="userDelete">Удалить аккаунт</button>
+                </div>
+              </div>
+              <div class="role-checks" id="admin-edit-roles"></div>
+              <div class="actions">
+                <button id="btn-user-save-roles" type="button" class="btn-primary" data-i18n="saveRoles">Сохранить роли</button>
+              </div>
+              <div class="temp-pw-box">
+                <label class="muted" for="admin-temp-pw" data-i18n="tempPwLabel">Временный пароль (мин. 12 символов, пользователь обязан сменить после входа):</label>
+                <div class="input-row">
+                  <input id="admin-temp-pw" type="text" />
+                  <button id="btn-gen-temp-pw" type="button" class="btn-secondary" data-i18n="generate">Сгенерировать</button>
+                  <button id="btn-set-temp-pw" type="button" class="btn-secondary" data-i18n="setTempPw">Установить</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 data-i18n="adminInvitesHeading">Приглашения</h2>
+              <button id="btn-admin-refresh-invites" type="button" class="btn-secondary" data-i18n="refresh">Обновить</button>
+            </div>
+            <div class="role-checks" id="admin-invite-roles"></div>
+            <div class="invite-controls">
+              <label>
+                <span class="muted" data-i18n="inviteUses">Макс. использований</span>
+                <input id="invite-max-uses" type="number" min="1" max="30" value="1" />
+              </label>
+              <label>
+                <span class="muted" data-i18n="inviteHours">Срок (часов)</span>
+                <input id="invite-hours" type="number" min="1" max="720" value="72" />
+              </label>
+              <button id="btn-invite-create" type="button" class="btn-primary" data-i18n="createInvite">Создать приглашение</button>
+            </div>
+            <div id="invite-code-box" class="recovery-box hidden">
+              <p data-i18n="inviteCreatedHint">Одноразовый код приглашения (показывается только сейчас):</p>
+              <code id="invite-code-value" class="code-pill"></code>
+              <div class="actions">
+                <button id="btn-invite-copy" type="button" class="btn-secondary" data-i18n="copy">Скопировать</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th data-i18n="colStatus">Статус</th>
+                    <th data-i18n="colRoles">Роли</th>
+                    <th data-i18n="colUsed">Использовано</th>
+                    <th data-i18n="colExpires">Истекает</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="admin-invites-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB: AUDIT LOG -->
+        <section class="panel" id="tab-audit">
+          <div class="card">
+            <h2 data-i18n="auditHeading">Журнал действий администратора</h2>
+            <div class="audit-filters">
+              <input id="audit-actor" type="text" placeholder="Имя или ID…" />
+              <select id="audit-action">
+                <option value="" data-i18n="auditAll">Все действия</option>
+                <option value="ticket-" data-i18n="auditTickets">Тикеты</option>
+                <option value="comment-" data-i18n="auditComments">Комментарии</option>
+                <option value="suggestion-" data-i18n="auditSuggestions">Правки</option>
+                <option value="reservation-" data-i18n="auditReservations">Брони</option>
+                <option value="document-edit" data-i18n="auditEdits">Редактирование текста</option>
+                <option value="account-" data-i18n="auditAccounts">Управление аккаунтами</option>
+                <option value="git-">Git</option>
+                <option value="history-" data-i18n="auditHistory">История</option>
+              </select>
+              <input id="audit-from" type="datetime-local" />
+              <input id="audit-to" type="datetime-local" />
+              <button id="btn-audit-load" type="button" class="btn-primary" data-i18n="auditShow">Показать</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th data-i18n="colTime">Время</th>
+                    <th data-i18n="colUser">Пользователь</th>
+                    <th data-i18n="colAction">Действие</th>
+                    <th data-i18n="colOutcome">Результат</th>
+                    <th data-i18n="colTarget">Объект</th>
+                  </tr>
+                </thead>
+                <tbody id="audit-body"></tbody>
+              </table>
+            </div>
+            <div class="actions">
+              <button id="btn-audit-older" type="button" class="btn-secondary hidden" data-i18n="auditOlder">Более ранние</button>
+              <span id="audit-count" class="muted"></span>
+            </div>
+            <pre id="audit-details" class="log-box hidden"></pre>
+          </div>
+        </section>
+
+        <!-- TAB: ENCRYPTED BACKUPS -->
+        <section class="panel" id="tab-backups">
+          <div class="card">
+            <div class="card-head">
+              <h2 data-i18n="backupsHeading">Зашифрованные резервные копии сервера</h2>
+              <button id="btn-backup-refresh" type="button" class="btn-secondary" data-i18n="refresh">Обновить</button>
+            </div>
+            <div class="status-grid">
+              <div id="backup-token-state" class="status-cell tone-muted">—</div>
+              <div id="backup-passphrase-state" class="status-cell tone-muted">—</div>
+            </div>
+            <div class="form-grid">
+              <label for="backup-dest" data-i18n="backupDest">Каталог копий</label>
+              <div class="input-row">
+                <input id="backup-dest" type="text" />
+                <button id="btn-backup-pick-dest" type="button" class="btn-secondary" data-i18n="browse">Обзор…</button>
+              </div>
+              <label for="backup-keep" data-i18n="backupKeep">Хранить копий (1–365)</label>
+              <div class="inline-pair">
+                <input id="backup-keep" type="number" min="1" max="365" value="14" />
+                <label class="inline-label" for="backup-at" data-i18n="backupTime">Время (HH:MM:SS)</label>
+                <input id="backup-at" type="text" value="03:00:00" />
+              </div>
+            </div>
+            <div class="actions">
+              <button id="btn-backup-run" type="button" class="btn-primary" data-i18n="backupRunNow">Создать резервную копию сейчас</button>
+              <button id="btn-backup-schedule" type="button" class="btn-secondary" data-i18n="backupScheduleBtn">Включить ежедневное расписание</button>
+            </div>
+            <div id="backup-result" class="info-box hidden"></div>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="backupPassHeading">Пароль шифрования резервных копий</h2>
+            <p class="muted" data-i18n="backupPassHint">
+              Минимум 12 символов. Сохраняется в Windows Credential Manager (EaWLocalisationHub.BackupPassphrase). Потерянный пароль восстановить нельзя.
+            </p>
+            <div class="form-grid">
+              <label for="backup-pass-1" data-i18n="newPassword">Новый пароль</label>
+              <input id="backup-pass-1" type="password" autocomplete="new-password" />
+              <label for="backup-pass-2" data-i18n="passwordConfirm">Повтор нового пароля</label>
+              <input id="backup-pass-2" type="password" autocomplete="new-password" />
+            </div>
+            <div class="actions">
+              <button id="btn-backup-save-pass" type="button" class="btn-secondary" data-i18n="save">Сохранить</button>
             </div>
           </div>
         </section>

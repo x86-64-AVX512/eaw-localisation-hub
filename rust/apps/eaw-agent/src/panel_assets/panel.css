@@ -494,6 +494,103 @@ button:disabled {
   font-weight: 600;
 }
 
+.table-wrap {
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.data-table th,
+.data-table td {
+  text-align: left;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.data-table th {
+  position: sticky;
+  top: 0;
+  background: var(--surface-alt);
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.data-table tbody tr {
+  cursor: pointer;
+}
+
+.data-table tbody tr:hover {
+  background: rgba(106, 169, 255, 0.08);
+}
+
+.data-table tbody tr.selected {
+  background: rgba(106, 169, 255, 0.18);
+}
+
+.data-table tbody tr.disabled-row {
+  color: var(--muted);
+}
+
+.subcard {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.role-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.invite-controls {
+  display: flex;
+  gap: 12px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.invite-controls label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+input[type="number"],
+input[type="datetime-local"] {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 9px;
+  font: inherit;
+}
+
+.temp-pw-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.audit-filters {
+  display: grid;
+  grid-template-columns: 1fr 180px 175px 175px auto;
+  gap: 8px;
+  align-items: center;
+}
+
 .hidden {
   display: none !important;
 }

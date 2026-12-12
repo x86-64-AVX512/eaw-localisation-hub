@@ -49,7 +49,7 @@
     - До 3D обычные ярлыки и WinForms остаются доступными как fallback.
   - [ ] **3C:** WebView2-панель управления вместо WinForms (`start-agent-ui.ps1`, `repository-sync-ui.ps1`, `cli-access-ui.ps1`, `server-admin-ui.ps1`, `admin-audit-ui.ps1`, `deploy-server-ui.ps1`).
     - [x] **3C-1:** нативная WebView2-панель `eaw-agent panel [--after-update] [--native-tray] [--tab agent|account|git|cli|updates]` на базе `EaWReview.exe` (`panel=control`, `1040×760`, UTF-16LE HMAC + PID-проверка, строгий CSP, встроенные HTML/CSS/JS без новых EXE) + `eaw_win::pick_folder` (`IFileOpenDialog`). Реализованы вкладки **Agent и настройки**, **Аккаунт** (токены только в Rust + Credential Manager), **Git-синхронизация**, **Доступ CLI**, **Обновления** (`--operation-id` + `--cancel`).
-    - [ ] **3C-2:** вкладки Админка / Управление командой / Журнал аудита / Зашифрованные бэкапы (замена `server-admin-ui.ps1` и `admin-audit-ui.ps1`).
+    - [x] **3C-2:** вкладки **Команда / Админ** (управление сессией с 100-секундным окном повторного подтверждения и отзывом при закрытии, пользователи, роли, восстановление, временный пароль, приглашения), **Журнал аудита** (фильтры и курсорная пагинация) и **Бэкапы** (статус учётных данных, задание пароля шифрования, запуск с авто-выдачей/обновлением `BackupToken` при 401, настройка ежедневного расписания) в `eaw-agent panel --tab admin|audit|backups` (замена `server-admin-ui.ps1` и `admin-audit-ui.ps1`).
     - [ ] **3C-3:** WebView2-интерфейс Deployer (замена `deploy-server-ui.ps1`).
   - [ ] **3D:** финальное переключение ярлыков/установщика/пакетов на чистые `.exe` без PowerShell-скриптов в поставке.
 

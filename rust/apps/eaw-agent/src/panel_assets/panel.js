@@ -1,12 +1,18 @@
+import { initAdminTabs } from '/panel_admin.js';
+
 const I18N = {
   ru: {
     langLabel: 'Язык',
     langAuto: 'Авто',
+    refresh: 'Обновить',
     tabAgent: 'Agent и настройки',
     tabAccount: 'Аккаунт',
     tabGit: 'Настройки Git',
     tabCli: 'Доступ CLI',
     tabUpdates: 'Обновления',
+    tabAdmin: 'Команда / Админ',
+    tabAudit: 'Журнал аудита',
+    tabBackups: 'Бэкапы',
     agentSettingsHeading: 'Настройка Desktop Agent',
     serverUrl: 'Сервер WebSocket',
     repoPath: 'Репозиторий EaW',
@@ -115,15 +121,67 @@ const I18N = {
     accountHasToken: 'Токен входа сохранён в Windows Credential Manager.',
     updateIdle: 'Нажмите «Проверить обновления», чтобы сверить версию с GitHub Releases.',
     copied: 'Скопировано в буфер обмена.',
+    adminSessionHeading: 'Сессия управления командой и сервером',
+    adminSessionHint:
+      'Для управления командой нужен сохранённый вход с ролью admin или senior translator и повторный ввод пароля. Для чувствительных действий пароль действует 100 секунд.',
+    adminOpenSession: 'Подтвердить пароль',
+    adminCloseSession: 'Завершить сессию',
+    adminUsersHeading: 'Пользователи',
+    colUser: 'Пользователь',
+    colRoles: 'Роли',
+    colStatus: 'Статус',
+    colPassword: 'Пароль',
+    colRecovery: 'Восстановление',
+    userAllowRecovery: 'Разрешить новый код',
+    userDelete: 'Удалить аккаунт',
+    saveRoles: 'Сохранить роли',
+    tempPwLabel: 'Временный пароль (мин. 12 символов, пользователь обязан сменить после входа):',
+    generate: 'Сгенерировать',
+    setTempPw: 'Установить',
+    adminInvitesHeading: 'Приглашения',
+    inviteUses: 'Макс. использований',
+    inviteHours: 'Срок (часов)',
+    createInvite: 'Создать приглашение',
+    inviteCreatedHint: 'Одноразовый код приглашения (показывается только сейчас):',
+    colUsed: 'Использовано',
+    colExpires: 'Истекает',
+    auditHeading: 'Журнал действий администратора',
+    auditAll: 'Все действия',
+    auditTickets: 'Тикеты',
+    auditComments: 'Комментарии',
+    auditSuggestions: 'Правки',
+    auditReservations: 'Брони',
+    auditEdits: 'Редактирование текста',
+    auditAccounts: 'Управление аккаунтами',
+    auditHistory: 'История',
+    auditShow: 'Показать',
+    colTime: 'Время',
+    colAction: 'Действие',
+    colOutcome: 'Результат',
+    colTarget: 'Объект',
+    auditOlder: 'Более ранние',
+    backupsHeading: 'Зашифрованные резервные копии сервера',
+    backupDest: 'Каталог копий',
+    backupKeep: 'Хранить копий (1–365)',
+    backupTime: 'Время (HH:MM:SS)',
+    backupRunNow: 'Создать резервную копию сейчас',
+    backupScheduleBtn: 'Включить ежедневное расписание',
+    backupPassHeading: 'Пароль шифрования резервных копий',
+    backupPassHint:
+      'Минимум 12 символов. Сохраняется в Windows Credential Manager (EaWLocalisationHub.BackupPassphrase). Потерянный пароль восстановить нельзя.',
   },
   en: {
     langLabel: 'Language',
     langAuto: 'Auto',
+    refresh: 'Refresh',
     tabAgent: 'Agent & Settings',
     tabAccount: 'Account',
     tabGit: 'Git Settings',
     tabCli: 'CLI Access',
     tabUpdates: 'Updates',
+    tabAdmin: 'Team / Admin',
+    tabAudit: 'Audit Log',
+    tabBackups: 'Backups',
     agentSettingsHeading: 'Desktop Agent Settings',
     serverUrl: 'WebSocket Server',
     repoPath: 'EaW Repository',
@@ -232,6 +290,54 @@ const I18N = {
     accountHasToken: 'Sign-in token stored in Windows Credential Manager.',
     updateIdle: 'Click "Check for updates" to query GitHub Releases.',
     copied: 'Copied to clipboard.',
+    adminSessionHeading: 'Team & Server Management Session',
+    adminSessionHint:
+      'Managing the team requires a saved admin or senior translator sign-in and password re-entry. Fresh confirmation stays valid for 100 seconds.',
+    adminOpenSession: 'Confirm password',
+    adminCloseSession: 'Close session',
+    adminUsersHeading: 'Users',
+    colUser: 'User',
+    colRoles: 'Roles',
+    colStatus: 'Status',
+    colPassword: 'Password',
+    colRecovery: 'Recovery',
+    userAllowRecovery: 'Allow new code',
+    userDelete: 'Delete account',
+    saveRoles: 'Save roles',
+    tempPwLabel: 'Temporary password (min 12 chars, user must change it after sign-in):',
+    generate: 'Generate',
+    setTempPw: 'Set password',
+    adminInvitesHeading: 'Invites',
+    inviteUses: 'Max uses',
+    inviteHours: 'Lifetime (hours)',
+    createInvite: 'Create invite',
+    inviteCreatedHint: 'One-time invite code (shown only once):',
+    colUsed: 'Used',
+    colExpires: 'Expires',
+    auditHeading: 'Administrator Audit Log',
+    auditAll: 'All actions',
+    auditTickets: 'Tickets',
+    auditComments: 'Comments',
+    auditSuggestions: 'Suggestions',
+    auditReservations: 'Reservations',
+    auditEdits: 'Document edits',
+    auditAccounts: 'Account management',
+    auditHistory: 'History',
+    auditShow: 'Show',
+    colTime: 'Time',
+    colAction: 'Action',
+    colOutcome: 'Outcome',
+    colTarget: 'Target',
+    auditOlder: 'Older entries',
+    backupsHeading: 'Encrypted Server Backups',
+    backupDest: 'Backup directory',
+    backupKeep: 'Keep backups (1–365)',
+    backupTime: 'Daily time (HH:MM:SS)',
+    backupRunNow: 'Create backup now',
+    backupScheduleBtn: 'Enable daily schedule',
+    backupPassHeading: 'Backup Encryption Passphrase',
+    backupPassHint:
+      'Minimum 12 characters. Stored in Windows Credential Manager (EaWLocalisationHub.BackupPassphrase). A lost passphrase cannot be recovered.',
   },
 };
 
@@ -319,10 +425,15 @@ async function api(path, options = {}) {
     const msg =
       (data && (data.error?.message || data.error || data.message)) ||
       `HTTP ${response.status}`;
-    throw new Error(String(msg));
+    const err = new Error(String(msg));
+    err.status = response.status;
+    err.reauthRequired = Boolean(data && data.reauthRequired);
+    throw err;
   }
   return data;
 }
+
+let adminTabs = null;
 
 function selectTab(name) {
   for (const tab of document.querySelectorAll('.tab')) {
@@ -333,6 +444,7 @@ function selectTab(name) {
   }
   if (name === 'cli') void loadCliSettings();
   if (name === 'updates') void refreshUpdateStatus();
+  if (adminTabs) adminTabs.onTabSelected(name);
 }
 
 function renderHealth() {
@@ -1135,6 +1247,14 @@ function wireEvents() {
 }
 
 wireEvents();
+adminTabs = initAdminTabs({
+  api,
+  setBanner,
+  getServer: () => document.getElementById('cfg-server').value,
+  getLang: () => lang,
+  t,
+  selectTab,
+});
 refreshState(false).then(() => {
   if (currentState?.initialTab) selectTab(currentState.initialTab);
   void runHealthCheck();
