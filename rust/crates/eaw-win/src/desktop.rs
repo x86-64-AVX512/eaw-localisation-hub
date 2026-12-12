@@ -1,0 +1,300 @@
+//! Thread-affine desktop primitives used by the launcher and updater.
+use std::{
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        System::{Com::*, ProcessStatus::K32EnumProcesses, Threading::*},
+        UI::{Shell::*, WindowsAndMessaging::*},
+    },
+    core::{HSTRING, PWSTR, Result, w},
+};
+
+struct Owned(HANDLE);
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: exclusively owned successful creation/open result.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+pub struct MutexGuard(Owned);
+impl MutexGuard {
+    pub fn acquire(name: &str) -> Result<Option<Self>> {
+        // SAFETY: non-inherited handle, name lives through call. HANDLE is !Send so
+        // ReleaseMutex will execute on this same thread.
+        unsafe {
+            let handle = Owned(CreateMutexW(None, false, &HSTRING::from(name))?);
+            match WaitForSingleObject(handle.0, 0) {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Some(Self(handle))),
+                WAIT_TIMEOUT => Ok(None),
+                _ => Err(windows::core::Error::from_thread()),
+            }
+        }
+    }
+}
+impl Drop for MutexGuard {
+    fn drop(&mut self) {
+        // SAFETY: created only after acquiring ownership on this thread.
+        unsafe {
+            let _ = ReleaseMutex(self.0.0);
+        }
+    }
+}
+
+pub struct Process {
+    handle: Owned,
+    pid: u32,
+}
+impl Process {
+    pub fn open(pid: u32) -> Result<Self> {
+        // SAFETY: request a non-inheritable process handle, closed by Owned.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+                false,
+                pid,
+            )?
+        };
+        Ok(Self {
+            handle: Owned(handle),
+            pid,
+        })
+    }
+    pub fn if_running(pid: u32) -> Result<Option<Self>> {
+        match Self::open(pid) {
+            Ok(p) if p.wait(0)? => Ok(None),
+            Ok(p) => Ok(Some(p)),
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() && pid != 0 => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn image(&self) -> Result<PathBuf> {
+        let mut buf = vec![0u16; 32768];
+        let mut size = buf.len() as u32;
+        // SAFETY: size specifies writable buffer capacity in UTF-16 units.
+        unsafe {
+            QueryFullProcessImageNameW(
+                self.handle.0,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            )?;
+        }
+        Ok(std::ffi::OsString::from_wide(&buf[..size as usize]).into())
+    }
+    pub fn started_ticks(&self) -> Result<u64> {
+        let mut start = FILETIME::default();
+        // SAFETY: four distinct initialized output slots and a live query handle.
+        unsafe {
+            GetProcessTimes(
+                self.handle.0,
+                &mut start,
+                &mut FILETIME::default(),
+                &mut FILETIME::default(),
+                &mut FILETIME::default(),
+            )?;
+        }
+        Ok(
+            ((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
+                + 504911232000000000,
+        )
+    }
+    pub fn wait(&self, ms: u32) -> Result<bool> {
+        // SAFETY: synchronize access is held for the lifetime of the call.
+        match unsafe { WaitForSingleObject(self.handle.0, ms) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(windows::core::Error::from_thread()),
+        }
+    }
+    pub fn close_windows(&self) -> Result<()> {
+        unsafe extern "system" fn close(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
+            let mut pid = 0;
+            // SAFETY: supplied by EnumWindows. Only a value message is posted.
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == param.0 as u32 && IsWindowVisible(hwnd).as_bool() {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            true.into()
+        }
+        // SAFETY: callback carries only a numeric pid.
+        unsafe { EnumWindows(Some(close), LPARAM(self.pid as isize)) }
+    }
+    pub fn terminate(&self) -> Result<()> {
+        if self.wait(0)? {
+            return Ok(());
+        }
+        // SAFETY: use the held handle, never reopen a possibly recycled PID.
+        unsafe { TerminateProcess(self.handle.0, 1) }
+    }
+}
+
+pub fn processes_at(path: &Path) -> Result<Vec<Process>> {
+    let mut ids = vec![0u32; 1024];
+    loop {
+        let mut bytes = 0;
+        let cap = size_of_val(ids.as_slice()) as u32;
+        // SAFETY: cap is the buffer size in bytes and bytes is a separate output.
+        unsafe {
+            K32EnumProcesses(ids.as_mut_ptr(), cap, &mut bytes).ok()?;
+        }
+        if bytes < cap {
+            ids.truncate(bytes as usize / 4);
+            break;
+        }
+        ids.resize(ids.len() * 2, 0);
+    }
+    Ok(ids
+        .into_iter()
+        .filter_map(|id| Process::open(id).ok())
+        .filter(|p| {
+            p.image()
+                .is_ok_and(|image| image.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+        })
+        .collect())
+}
+
+/// None means that the user declined elevation.
+pub fn run_setup(file: &Path, args: &str) -> Result<Option<u32>> {
+    let file = HSTRING::from(file.as_os_str());
+    let args = HSTRING::from(args);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: windows::core::PCWSTR(file.as_ptr()),
+        lpParameters: windows::core::PCWSTR(args.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: STA initialized and balanced on this thread. Strings live through
+    // synchronous ShellExecuteExW, and only the returned process handle is owned.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let result = ShellExecuteExW(&mut info);
+        CoUninitialize();
+        if let Err(e) = result {
+            if e.code() == ERROR_CANCELLED.to_hresult() {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+        if info.hProcess.is_invalid() {
+            return Err(E_FAIL.into());
+        }
+        let process = Owned(info.hProcess);
+        if WaitForSingleObject(process.0, INFINITE) != WAIT_OBJECT_0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        let mut code = 0;
+        GetExitCodeProcess(process.0, &mut code)?;
+        Ok(Some(code))
+    }
+}
+
+pub fn codex_help(message: &str) -> Result<()> {
+    let text = HSTRING::from(message);
+    // SAFETY: modal call with no owner, valid UTF-16 strings; only open a fixed help URL.
+    unsafe {
+        if MessageBoxW(
+            None,
+            &text,
+            w!("EaW Localisation Hub"),
+            MB_YESNO | MB_ICONINFORMATION,
+        ) == IDYES
+            && ShellExecuteW(
+                None,
+                w!("open"),
+                w!("https://learn.chatgpt.com/docs/codex/cli#getting-started"),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+            .0 as isize
+                <= 32
+        {
+            return Err(E_FAIL.into());
+        }
+    }
+    Ok(())
+}
+
+pub fn local_date() -> String {
+    // SAFETY: returns the local clock by value.
+    let date = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:04}-{:02}-{:02}", date.wYear, date.wMonth, date.wDay)
+}
+
+pub fn register_interactive_task(name: &str, xml: &str) -> Result<()> {
+    task_definition(Some(name), xml)
+}
+
+pub fn validate_task_xml(xml: &str) -> Result<()> {
+    task_definition(None, xml)
+}
+
+fn task_definition(name: Option<&str>, xml: &str) -> Result<()> {
+    use windows::Win32::System::{TaskScheduler::*, Variant::VARIANT};
+    use windows::core::BSTR;
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            // SAFETY: guard is created only after successful CoInitializeEx on this thread.
+            unsafe { CoUninitialize() }
+        }
+    }
+    // SAFETY: all interfaces and BSTRs are apartment-local and dropped before
+    // uninitialization. Empty VARIANTs use the current interactive user.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let _apt = Apartment;
+        let scheduler: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+        let empty = VARIANT::default();
+        scheduler.Connect(&empty, &empty, &empty, &empty)?;
+        let Some(name) = name else {
+            return scheduler.NewTask(0)?.SetXmlText(&BSTR::from(xml));
+        };
+        let folder = scheduler.GetFolder(&BSTR::from("\\"))?;
+        folder.RegisterTask(
+            &BSTR::from(name),
+            &BSTR::from(xml),
+            TASK_CREATE_OR_UPDATE.0,
+            &empty,
+            &empty,
+            TASK_LOGON_INTERACTIVE_TOKEN,
+            &empty,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mutex_excludes_another_thread_and_process_identity_is_stable() {
+        let pid = std::process::id();
+        let p = Process::if_running(pid).unwrap().unwrap();
+        let ticks = p.started_ticks().unwrap();
+        assert!(ticks > 621355968000000000);
+        assert_eq!(ticks, Process::open(pid).unwrap().started_ticks().unwrap());
+        assert_eq!(p.image().unwrap(), std::env::current_exe().unwrap());
+        let name = format!(r"Local\EaWHubTest-{pid}");
+        let guard = MutexGuard::acquire(&name).unwrap().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| assert!(MutexGuard::acquire(&name).unwrap().is_none()))
+                .join()
+                .unwrap()
+        });
+        drop(guard);
+        assert!(MutexGuard::acquire(&name).unwrap().is_some());
+    }
+}

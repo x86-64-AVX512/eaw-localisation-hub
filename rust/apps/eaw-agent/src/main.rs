@@ -46,6 +46,38 @@ async fn main() -> ExitCode {
                     }
                 };
             }
+            "tray" => {
+                return match eaw_agent::tray::run(&argv[1..]) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            "backup-run" | "backup-schedule" | "install-codex" => {
+                let result = if first == "install-codex" {
+                    eaw_agent::install_codex(&argv[1..])
+                } else {
+                    eaw_agent::backup_client::managed(&argv[1..], first == "backup-schedule").await
+                };
+                return match result {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            "update" => {
+                return match eaw_agent::client_updater::run(&argv[1..]).await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("{err}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             "review" => {
                 return match eaw_agent::review_launcher::launch(&argv[1..]).await {
                     Ok(()) => ExitCode::SUCCESS,

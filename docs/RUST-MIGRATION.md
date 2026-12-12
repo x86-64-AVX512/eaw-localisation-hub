@@ -41,9 +41,12 @@
 
 - [ ] **Этап 3 — Убрать PowerShell/WinForms-оболочку клиента и Deployer**
   - [x] **3A — Нативный Deployer (`rust/apps/eaw-deployer` → `eaw-deployer.exe`):** перенесён `apps/deployer` на `russh` (`ring`) + `russh-sftp` + чистый Rust `tar`/`flate2` (`#![forbid(unsafe_code)]`, постоянное сравнение SHA-256 отпечатка хоста, `Zeroizing` для паролей/ключей, без зависимости от системного `tar.exe` и `ssh2`). Переключены `scripts/build-deployer-package.ps1`, `scripts/verify-deployer-package.ps1`, `scripts/deploy-server-ui.ps1`, `ci.yml` и `test/publication.test.mjs`. **Удалён последний `node.exe` и `node_modules\ssh2` из всех Windows-поставок:** архив Deployer уменьшился с **36.09 MiB** до **2.39 MiB** (`6.13 MiB` в распакованном виде, 0 артефактов Node.js).
-  - [ ] **3B (в работе):** нативный лаунчер, трей и апдейтер.
+  - [x] **3B:** нативный лаунчер, трей и апдейтер.
     - [x] Запуск Review через `eaw-agent review [FILE]` из ярлыка и окна Agent. Восстановление последнего документа и тикета, выбор файла через Win32. При холодном старте открывается текущая панель Agent.
-    - [ ] Трей, обновление клиента, установка Codex, управление учётными данными и расписанием резервного копирования. Удаление переходных PowerShell-обёрток.
+    - [x] 3B-1. `eaw-agent update --project-root DIR --check|--install [--json]`. Проверка только читает и выводит результат. Установка запускает временную копию агента вне каталога поставки, прогресс публикуется в `update-status.json` и опционально JSONL. Для панели доступны парные `--owner-process-id` и `--owner-started-at-ticks` (.NET UTC ticks). Ctrl+C отменяет загрузку до остановки клиента.
+    - [x] 3B-2. `install-codex` вызывается установщиком от исходного пользователя. `backup-run` читает Credential Manager и проверяет записанные байты перед ротацией. `backup-schedule` регистрирует ежедневный запуск через COM Task Scheduler (InteractiveToken, LeastPrivilege). Для существующих задач повторно включите расписание, чтобы сменить действие на нативное.
+    - [x] 3B-3. `eaw-agent tray` запускает отдельный экземпляр того же бинарника с меню RU/EN. Повторный запуск открывает настройки. `tray --start` также запускает Agent с сохранённой конфигурацией, `tray --autostart on|off` управляет HKCU Run. Запросы к Agent идут вне потока окна. Панель запускается с `-NativeTray`, без дублирующей иконки.
+    - До 3C/3D обычные ярлыки и WinForms остаются прежними. Кнопка обновления в WinForms пока использует прежний скрипт. Для нативной установки ориентируйтесь на конечное событие JSONL или `update-status.json`, поскольку процесс из каталога установки освобождает EXE до завершения Setup.
   - [ ] **3C:** WebView2-панель управления вместо WinForms (`start-agent-ui.ps1`, `repository-sync-ui.ps1`, `cli-access-ui.ps1`, `server-admin-ui.ps1`, `admin-audit-ui.ps1`, `deploy-server-ui.ps1`).
   - [ ] **3D:** финальное переключение ярлыков/установщика/пакетов на чистые `.exe` без PowerShell-скриптов в поставке.
 

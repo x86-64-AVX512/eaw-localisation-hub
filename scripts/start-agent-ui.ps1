@@ -1,4 +1,4 @@
-﻿param([switch]$StartMinimized, [switch]$AfterUpdate)
+﻿param([switch]$StartMinimized, [switch]$AfterUpdate, [switch]$NativeTray)
 . (Join-Path $PSScriptRoot 'ui-language.ps1')
 
 
@@ -331,6 +331,14 @@ function Set-StartupShortcut {
     param([bool]$Enabled)
     $startup = [Environment]::GetFolderPath('Startup')
     $shortcutPath = Join-Path $startup 'EaW Localisation Hub Agent.lnk'
+    if ($NativeTray) {
+        $mode = if ($Enabled) { 'on' } else { 'off' }
+        $native = (Get-AgentLaunchSpec).Executable
+        & $native tray --autostart $mode
+        if ($LASTEXITCODE -ne 0) { throw 'Could not change Agent startup.' }
+        Remove-Item -LiteralPath $shortcutPath -Force -ErrorAction SilentlyContinue
+        return
+    }
     if (-not $Enabled) {
         Remove-Item -LiteralPath $shortcutPath -Force -ErrorAction SilentlyContinue
         return
@@ -571,7 +579,7 @@ foreach ($spec in $buttonSpecs) {
 $tray = [System.Windows.Forms.NotifyIcon]::new()
 $tray.Icon = [System.Drawing.SystemIcons]::Application
 $tray.Text = 'EaW Localisation Hub Agent'
-$tray.Visible = $true
+$tray.Visible = -not $NativeTray
 $trayMenu = [System.Windows.Forms.ContextMenuStrip]::new()
 $showTrayItem = $trayMenu.Items.Add((Get-EawUiText -Text 'Открыть настройки'))
 $startTrayItem = $trayMenu.Items.Add((Get-EawUiText -Text 'Запустить Agent'))
@@ -587,6 +595,11 @@ $nameBox.Text = if ($saved.User) { [string]$saved.User } else { '' }
 $colorBox.Text = if ($saved.Color) { [string]$saved.Color } else { '#6aa9ff' }
 $startupShortcut = Join-Path ([Environment]::GetFolderPath('Startup')) 'EaW Localisation Hub Agent.lnk'
 $startupCheck.Checked = Test-Path -LiteralPath $startupShortcut
+if ($NativeTray) {
+    $runKey = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+    $startupCheck.Checked = $startupCheck.Checked -or [bool]$runKey.EaWLocalisationHubAgent
+    $trayModeCheck.Enabled = $false
+}
 $trayModeCheck.Checked = $saved.KeepInTray -eq $true
 
 function Current-Config {
@@ -854,7 +867,7 @@ function Start-AgentProcess {
     }
     Cancel-AgentStart
     Save-AgentConfig $config
-    Set-StartupShortcut -Enabled $startupCheck.Checked
+    if (-not $NativeTray) { Set-StartupShortcut -Enabled $startupCheck.Checked }
     New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
     $launch = Get-AgentLaunchSpec
     $arguments = @($launch.PrefixArguments) + @(
@@ -1079,6 +1092,7 @@ $exitTrayItem.Add_Click({
 })
 $form.Add_FormClosing({
     param($sender, $eventArgs)
+    if ($NativeTray) { Cancel-AgentStart; return }
     if (-not $script:allowExit -and $trayModeCheck.Checked) {
         $eventArgs.Cancel = $true
         $form.Hide()

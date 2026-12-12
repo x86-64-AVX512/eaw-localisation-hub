@@ -273,6 +273,25 @@ fn write_backup_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("Could not write temporary backup file: {err}"));
     }
+    // Verify the exact encrypted bytes before publishing the name or rotating older files.
+    let verify = || -> std::io::Result<()> {
+        let mut file = fs::File::open(&tmp_path)?;
+        let mut buf = vec![0; 65536];
+        if file.metadata()?.len() != bytes.len() as u64 {
+            return Err(std::io::Error::other("Unexpected length"));
+        }
+        for chunk in bytes.chunks(buf.len()) {
+            file.read_exact(&mut buf[..chunk.len()])?;
+            if &buf[..chunk.len()] != chunk {
+                return Err(std::io::Error::other("Read-back mismatch"));
+            }
+        }
+        Ok(())
+    };
+    if let Err(err) = verify() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Backup verification failed: {err}"));
+    }
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("Could not finalize backup file: {err}"));
@@ -281,7 +300,15 @@ fn write_backup_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub async fn run_backup_command(argv: &[String]) -> Result<(), String> {
-    let options = parse_backup_args(argv)?;
+    let summary = execute(parse_backup_args(argv)?).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).unwrap_or_else(|_| summary.to_string())
+    );
+    Ok(())
+}
+
+async fn execute(options: BackupOptions) -> Result<serde_json::Value, String> {
     if options.token.is_empty() {
         return Err("Set EAW_HUB_ADMIN_TOKEN or pass --token-file PATH".into());
     }
@@ -356,16 +383,17 @@ pub async fn run_backup_command(argv: &[String]) -> Result<(), String> {
         }
     };
 
+    if !options.unencrypted
+        && (bundle.len() <= 55 || !eaw_core::backup_crypto::is_encrypted_backup(&bundle))
+    {
+        return Err("Missing encrypted backup header".into());
+    }
     write_backup_file(&output, &bundle)?;
     let summary = json!({
         "backup": output.to_string_lossy(),
         "bytes": bundle.len(),
     });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&summary).unwrap_or_else(|_| summary.to_string())
-    );
-    Ok(())
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -444,5 +472,221 @@ mod tests {
         let gz_ok = enc_ok.finish().unwrap();
         assert!(validate_gzip_backup_payload(&gz_ok).is_ok());
         assert!(validate_gzip_backup_payload(&gz_ok[..gz_ok.len() - 4]).is_err());
+    }
+}
+
+fn clock_time(at: &str) -> bool {
+    let b = at.as_bytes();
+    b.len() == 8
+        && b[2] == b':'
+        && b[5] == b':'
+        && [0, 1, 3, 4, 6, 7].iter().all(|&i| b[i].is_ascii_digit())
+        && b[..2] <= b"23"[..]
+        && b[3] < b'6'
+        && b[6] < b'6'
+}
+
+fn scheduled_xml(
+    exe: &str,
+    server: &str,
+    dest: &str,
+    keep: u16,
+    at: &str,
+) -> Result<String, String> {
+    if !clock_time(at) {
+        return Err("Expected HH:MM:SS between 00:00:00 and 23:59:59".into());
+    }
+    if [exe, server, dest]
+        .iter()
+        .any(|s| s.contains('"') || s.chars().any(char::is_control))
+    {
+        return Err("Invalid scheduled task argument".into());
+    }
+    let escape = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let quoted = |s: &str| {
+        format!(
+            "\"{}{}\"",
+            escape(s),
+            "\\".repeat(s.len() - s.trim_end_matches('\\').len())
+        )
+    };
+    let today = eaw_win::desktop::local_date();
+    let exe = escape(exe);
+    let server = quoted(server);
+    let dest = quoted(dest);
+    Ok(format!(
+        r#"<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<Triggers><CalendarTrigger><StartBoundary>{today}T{at}</StartBoundary><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger></Triggers>
+<Principals><Principal id="User"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT30M</ExecutionTimeLimit></Settings>
+<Actions Context="User"><Exec><Command>{exe}</Command><Arguments>backup-run --server {server} --destination {dest} --keep {keep}</Arguments></Exec></Actions>
+</Task>"#
+    ))
+}
+
+fn rotate(dir: &Path, new: &Path, keep: usize) -> std::io::Result<usize> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if entry.path() != new
+            && name.starts_with("eaw-hub-")
+            && name.ends_with(".eawhub.enc")
+            && entry.file_type()?.is_file()
+        {
+            files.push((entry.metadata()?.modified()?, entry.path()));
+        }
+    }
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, path) in files.iter().skip(keep - 1) {
+        fs::remove_file(path)?;
+    }
+    Ok((files.len() + 1).min(keep))
+}
+
+pub async fn managed(args: &[String], schedule: bool) -> crate::desktop_commands::Result<()> {
+    use eaw_win::credentials;
+    let mut allowed = vec!["--server", "--destination", "--keep"];
+    allowed.extend(if schedule {
+        ["--at", "--task-name"]
+    } else {
+        ["--credential-target", "--passphrase-target"]
+    });
+    let flags = crate::desktop_commands::options(args, &allowed)?;
+    let server = *flags.get("--server").ok_or("Missing --server")?;
+    normalize_backup_http_base(server)?;
+    let default = credentials::target(server, "BackupToken")?;
+    let dest = match flags.get("--destination") {
+        Some(s) => std::path::absolute(s)?,
+        None => eaw_win::documents_dir()?.join("EaW Hub Backups"),
+    };
+    let keep = flags.get("--keep").unwrap_or(&"14").parse::<u16>()?;
+    if !(1..=365).contains(&keep) {
+        return Err("Expected --keep 1..365".into());
+    }
+    let secret = |target: &str| -> crate::desktop_commands::Result<_> {
+        Ok(credentials::read(target)?
+            .filter(|c| !c.secret.is_empty())
+            .ok_or(format!("No credential for {target}"))?
+            .secret)
+    };
+    let token = secret(
+        flags
+            .get("--credential-target")
+            .unwrap_or(&default.as_str()),
+    )?;
+    let passphrase = secret(
+        flags
+            .get("--passphrase-target")
+            .unwrap_or(&"EaWLocalisationHub.BackupPassphrase"),
+    )?;
+    if passphrase.encode_utf16().count() < 12 {
+        return Err("Backup passphrase must contain at least 12 characters".into());
+    }
+    if schedule {
+        let name = *flags
+            .get("--task-name")
+            .unwrap_or(&"EaW Localisation Hub Backup");
+        if name.trim().is_empty() || name.contains(['\\', '/', '"', '\r', '\n']) {
+            return Err("Invalid task name".into());
+        }
+        let exe = std::env::current_exe()?;
+        let xml = scheduled_xml(
+            exe.to_str().ok_or("Invalid executable path")?,
+            server,
+            dest.to_str().ok_or("Invalid destination")?,
+            keep,
+            flags.get("--at").unwrap_or(&"03:00:00"),
+        )?;
+        eaw_win::desktop::register_interactive_task(name, &xml)?;
+        println!("Scheduled {name}");
+        return Ok(());
+    }
+    let stamp = format_utc_iso(SystemTime::now()).replace(':', "-");
+    let output = dest.join(format!(
+        "eaw-hub-{stamp}-{}.eawhub.enc",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let options = BackupOptions {
+        server: server.into(),
+        token,
+        passphrase,
+        output: Some(output.clone()),
+        unencrypted: false,
+        token_file: None,
+        passphrase_file: None,
+    };
+    let _guard = eaw_win::desktop::MutexGuard::acquire(r"Local\EaWHubBackupRun")?
+        .ok_or("Backup is already running")?;
+    let mut result = execute(options).await?;
+    result["retained"] = rotate(&dest, &output, keep as usize)?.into();
+    println!("{result}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod managed_tests {
+    use super::*;
+    #[test]
+    fn scheduler_quotes_and_validates() {
+        for t in ["00:00:00", "23:59:59"] {
+            assert!(clock_time(t))
+        }
+        for t in ["24:00:00", "23:60:00", "23:59:60", "3:00:00", "🚀:11:33"] {
+            assert!(!clock_time(t))
+        }
+        let xml = scheduled_xml(
+            "a & b.exe",
+            "wss://example.test",
+            r"C:\a & b\",
+            1,
+            "03:00:00",
+        )
+        .unwrap();
+        assert!(xml.contains(r#""C:\a &amp; b\\""#));
+        assert!(
+            xml.contains("backup-run")
+                && xml.contains("InteractiveToken")
+                && xml.contains("LeastPrivilege")
+        );
+        assert!(scheduled_xml("a", "b", "a\"\r", 1, "03:00:00").is_err());
+    }
+    #[test]
+    #[ignore = "requires local Windows Task Scheduler service; parses XML without registration"]
+    fn native_scheduler_accepts_xml() {
+        let xml = scheduled_xml(
+            r"C:\EaW Hub\eaw-agent.exe",
+            "https://example.test",
+            r"C:\A & B",
+            14,
+            "03:00:00",
+        )
+        .unwrap();
+        eaw_win::desktop::validate_task_xml(&xml).unwrap();
+    }
+    #[test]
+    fn rotation_always_preserves_new_and_unrelated() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let new = dir.join("eaw-hub-new.eawhub.enc");
+        for path in [
+            &new,
+            &dir.join("eaw-hub-old.eawhub.enc"),
+            &dir.join("keep.txt"),
+        ] {
+            fs::write(path, "data").unwrap();
+        }
+        assert_eq!(rotate(&dir, &new, 1).unwrap(), 1);
+        assert!(
+            new.exists()
+                && dir.join("keep.txt").exists()
+                && !dir.join("eaw-hub-old.eawhub.enc").exists()
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

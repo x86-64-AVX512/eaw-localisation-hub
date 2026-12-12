@@ -14,6 +14,13 @@ Usage: eaw-agent --repo PATH [--server ws://127.0.0.1:3210]
        eaw-agent backup --server URL [--output FILE] [--token-file PATH]
        [--passphrase-file PATH] [--unencrypted]
        eaw-agent review [FILE]
+       eaw-agent tray [--start | --autostart on|off]
+       eaw-agent update --project-root DIR (--check | --install) [--json]
+       eaw-agent install-codex [--language ru|en]
+       eaw-agent backup-run --server URL [--destination DIR] [--keep N]
+       [--credential-target TARGET] [--passphrase-target TARGET]
+       eaw-agent backup-schedule --server URL [--destination DIR] [--keep N]
+       [--at HH:MM:SS] [--task-name NAME]
        eaw-agent --check-codex | --client-metadata
 ";
 

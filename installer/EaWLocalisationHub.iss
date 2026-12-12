@@ -89,7 +89,7 @@ Name: "{autodesktop}\EaW Localisation Hub Review"; Filename: "{app}\Launch EaW H
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "EaWLocalisationHubAgent"; ValueData: "{app}\Launch EaW Hub Agent.cmd"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install-codex.ps1"" -Language {language}"; Description: "{cm:InstallCodex}"; WorkingDir: "{app}"; Flags: postinstall runasoriginaluser skipifsilent unchecked
+Filename: "{app}\eaw-agent.exe"; Parameters: "install-codex --language {language}"; Description: "{cm:InstallCodex}"; WorkingDir: "{app}"; Flags: postinstall runasoriginaluser skipifsilent unchecked
 Filename: "{app}\Launch EaW Hub Agent.cmd"; Description: "{cm:LaunchAgent}"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent unchecked
 
 [Code]

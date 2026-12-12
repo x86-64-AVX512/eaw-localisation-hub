@@ -15,9 +15,12 @@ pub mod backup_client;
 pub mod checkout_gate;
 pub mod cli_api;
 mod cli_commands;
+pub mod client_updater;
 pub mod codex;
 pub mod config;
 pub mod crdt;
+mod desktop_commands;
+pub use desktop_commands::install_codex;
 pub mod diff_cache;
 mod document;
 mod document_actions;
@@ -33,6 +36,7 @@ pub mod review_server;
 pub mod session;
 mod ticket_workflow;
 pub mod tracked_fs;
+pub mod tray;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

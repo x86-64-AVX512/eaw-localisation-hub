@@ -13,13 +13,21 @@ use windows::core::Result;
 /// Uses the Windows known folder, matching the PowerShell launchers. Environment overrides do not
 /// redirect the Review endpoint proof or WebView profile.
 pub fn local_data_dir() -> Result<PathBuf> {
+    Ok(known_folder(&FOLDERID_LocalAppData)?.join("EaWLocalisationHub"))
+}
+
+pub fn documents_dir() -> Result<PathBuf> {
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_Documents)
+}
+
+fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
     // SAFETY: The known folder ID is valid, and the returned NUL-terminated path is owned by
     // the caller and freed with CoTaskMemFree after copying its UTF-16 units.
     unsafe {
-        let folder = SHGetKnownFolderPath(&FOLDERID_LocalAppData, Default::default(), None)?;
+        let folder = SHGetKnownFolderPath(id, Default::default(), None)?;
         let path = OsString::from_wide(folder.as_wide());
         CoTaskMemFree(Some(folder.0.cast()));
-        Ok(PathBuf::from(path).join("EaWLocalisationHub"))
+        Ok(PathBuf::from(path))
     }
 }
 

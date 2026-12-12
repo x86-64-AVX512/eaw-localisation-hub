@@ -21,7 +21,7 @@ fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).ok()
 }
 
-async fn live_session(state: &Path) -> Option<ReviewDiscoveryRecord> {
+pub(crate) async fn live_session(state: &Path) -> Option<ReviewDiscoveryRecord> {
     let record: ReviewDiscoveryRecord = read_record(&state.join("review-session.json"))?;
     let port = record
         .origin
