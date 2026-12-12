@@ -43,35 +43,43 @@ pub(crate) async fn live_session(state: &Path) -> Option<ReviewDiscoveryRecord> 
     Some(record)
 }
 
-async fn start_agent(root: &Path, state: &Path) -> Result<ReviewDiscoveryRecord, String> {
-    // The settings UI stays in PowerShell until the WebView2 panel lands in 3C.
-    let script = root.join("scripts/start-agent-ui.ps1");
-    if !script.is_file() {
-        return Err("Missing Desktop Agent settings UI".into());
-    }
-    tokio::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-        ])
-        .arg(script)
-        .current_dir(root)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+async fn start_agent(
+    exe: &Path,
+    root: &Path,
+    state: &Path,
+) -> Result<ReviewDiscoveryRecord, String> {
+    let mut child = match crate::desktop_commands::spawn_configured_agent(exe, root, state) {
+        Ok(Some(child)) => Some(child),
+        Ok(None) => {
+            // No saved configuration yet: open the settings UI so the user can configure Agent.
+            let script = root.join("scripts/start-agent-ui.ps1");
+            if !script.is_file() {
+                return Err("Missing Desktop Agent settings UI".into());
+            }
+            crate::desktop_commands::settings(root, &[]).map_err(|e| e.to_string())?;
+            None
+        }
+        Err(err) => return Err(err.to_string()),
+    };
     tokio::time::timeout(Duration::from_secs(25), async {
         loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
             if let Some(session) = live_session(state).await {
-                return session;
+                return Ok(session);
             }
+            if let Some(ref mut proc) = child
+                && proc.try_wait().map_err(|e| e.to_string())?.is_some()
+            {
+                let _ = crate::desktop_commands::settings(root, &[]);
+                return Err(format!(
+                    "Desktop Agent exited before starting. See {}",
+                    state.join("logs").display()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     })
     .await
-    .map_err(|_| "Desktop Agent did not start in time. Check Agent settings.".into())
+    .map_err(|_| "Desktop Agent did not start in time. Check Agent settings.".to_owned())?
 }
 
 fn last_review(state: &Path, repo: &Path) -> Option<LastReview> {
@@ -126,7 +134,7 @@ pub async fn launch(args: &[String]) -> Result<(), String> {
     }
     let session = match live_session(&state).await {
         Some(session) => session,
-        None => start_agent(&root, &state).await?,
+        None => start_agent(&exe, &root, &state).await?,
     };
     let access: serde_json::Value = reqwest::Client::builder()
         .no_proxy()

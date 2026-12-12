@@ -1,16 +1,15 @@
 //! Native tray controller. The shell thread never performs HTTP or waits for
 //! an Agent process. The panel adapter can be replaced independently in 3C.
 use crate::{
-    desktop_commands::{self, RegisteredAgent, Result},
+    desktop_commands::{self, CREATE_NO_WINDOW, RegisteredAgent, Result, UPDATE_STOPPING_EVENT},
     review_launcher::live_session,
 };
 use eaw_core::ui_language::{UiCatalog, UiLanguage};
 use eaw_win::{
-    desktop::{MutexGuard, Process},
+    desktop::{MutexGuard, NamedEvent, Process},
     tray::{self, Event, Reply},
 };
 use std::{
-    fs,
     future::Future,
     os::windows::process::CommandExt,
     path::PathBuf,
@@ -19,9 +18,11 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
+
+const EXIT_BUDGET: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -50,6 +51,7 @@ enum ExitMode {
 struct ExitSignal {
     seq: u64,
     mode: ExitMode,
+    requested_at: Option<Instant>,
 }
 
 fn has_pending_exit(exit_rx: &watch::Receiver<ExitSignal>, handled_seq: u64) -> bool {
@@ -79,15 +81,6 @@ fn labels(lang: UiLanguage) -> [String; 5] {
     ]
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct Config {
-    repo: PathBuf,
-    server: String,
-    user: String,
-    color: String,
-}
-
 struct Controller {
     exe: PathBuf,
     root: PathBuf,
@@ -111,41 +104,27 @@ impl Controller {
         exit_rx: &mut watch::Receiver<ExitSignal>,
         handled_seq: u64,
     ) -> Result<()> {
-        if has_pending_exit(exit_rx, handled_seq) || live_session(&self.state).await.is_some() {
-            return Ok(());
-        }
-        let config = self.state.join("agent-config.json");
-        if !config.is_file() {
-            self.settings()?;
-            return Err("Configure Desktop Agent first".into());
-        }
-        let raw = fs::read(config)?;
-        let c: Config = serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))?;
-        let logs = self.state.join("logs");
-        fs::create_dir_all(&logs)?;
-        let log = |name| {
-            fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(logs.join(name))
-        };
         if has_pending_exit(exit_rx, handled_seq) {
             return Ok(());
         }
-        let mut child = Command::new(&self.exe)
-            .creation_flags(0x08000000)
-            .env_remove("EAW_HUB_TOKEN")
-            .current_dir(&self.root)
-            .arg("--repo")
-            .arg(c.repo)
-            .args([
-                "--server", &c.server, "--user", &c.user, "--color", &c.color, "--state",
-            ])
-            .arg(&self.state)
-            .arg("--windows-credentials")
-            .stdout(log("agent.out.log")?)
-            .stderr(log("agent.err.log")?)
-            .spawn()?;
+        if NamedEvent::is_open_and_signaled(UPDATE_STOPPING_EVENT) {
+            return Err("Client update in progress".into());
+        }
+        if live_session(&self.state).await.is_some() {
+            return Ok(());
+        }
+        if let Some(ref mut existing) = self.starting_child {
+            if existing.try_wait()?.is_none() {
+                return Err("Agent is already starting".into());
+            }
+            self.starting_child = None;
+        }
+        let Some(mut child) =
+            desktop_commands::spawn_configured_agent(&self.exe, &self.root, &self.state)?
+        else {
+            self.settings()?;
+            return Err("Configure Desktop Agent first".into());
+        };
         for _ in 0..100 {
             if has_pending_exit(exit_rx, handled_seq) {
                 self.starting_child = Some(child);
@@ -156,7 +135,9 @@ impl Controller {
             }
             if child.try_wait()?.is_some() {
                 self.settings()?;
-                return Err(format!("Agent exited. See {}", logs.display()).into());
+                return Err(
+                    format!("Agent exited. See {}", self.state.join("logs").display()).into(),
+                );
             }
             tokio::select! {
                 biased;
@@ -170,28 +151,66 @@ impl Controller {
         self.starting_child = Some(child);
         Err("Agent startup timed out".into())
     }
-    async fn stop(&self, wait_ms: u32) -> Result<()> {
-        if let Some(session) = live_session(&self.state).await {
-            desktop_commands::shutdown(&self.state, session.pid).await?;
-            let pid = session.pid;
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                if let Some(p) = Process::if_running_query_sync(pid)?
-                    && !p.wait(wait_ms)?
-                {
-                    return Err("Agent is still stopping".into());
+    async fn stop(
+        &mut self,
+        deadline: Instant,
+        interrupt_on_window_close: Option<Arc<AtomicBool>>,
+    ) -> Result<()> {
+        // Always verify installation ownership via inspect_registered_agent first
+        // so a dev tray never shuts down an installed Agent (or vice versa).
+        let target = {
+            match desktop_commands::inspect_registered_agent(&self.state, &self.exe, None).await? {
+                RegisteredAgent::None => return Ok(()),
+                RegisteredAgent::LegacyNode { .. } | RegisteredAgent::OtherInstallation => {
+                    return Err("Another installation owns the Agent".into());
                 }
-                Ok(())
-            })
-            .await??;
-            return Ok(());
-        }
-        match desktop_commands::inspect_registered_agent(&self.state, &self.exe, None).await? {
-            RegisteredAgent::None => Ok(()),
-            RegisteredAgent::Native { .. } => Err("Agent is not ready for shutdown".into()),
-            RegisteredAgent::LegacyNode { .. } | RegisteredAgent::OtherInstallation => {
-                Err("Another installation owns the Agent".into())
+                RegisteredAgent::Native { pid, process } => {
+                    if process.wait(0)? {
+                        return Ok(());
+                    }
+                    (pid, process.started_ticks()?, process.image()?)
+                }
             }
+        };
+        let (pid, expected_ticks, expected_image) = target;
+        if live_session(&self.state)
+            .await
+            .is_some_and(|s| s.pid == pid)
+        {
+            desktop_commands::shutdown(&self.state, pid).await?;
+        } else {
+            return Err("Agent is not ready for shutdown".into());
         }
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let Some(process) = Process::if_running_query_sync(pid)? else {
+                return Ok(());
+            };
+            if process.started_ticks()? != expected_ticks
+                || !eaw_win::desktop::same_image_path(&process.image()?, &expected_image)
+            {
+                return Ok(());
+            }
+            loop {
+                if process.wait(0)? {
+                    return Ok(());
+                }
+                if interrupt_on_window_close
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    return Ok(());
+                }
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err("Agent is still stopping".into());
+                };
+                let slice_ms = remaining.min(Duration::from_millis(200)).as_millis() as u32;
+                if process.wait(slice_ms.max(1))? {
+                    return Ok(());
+                }
+            }
+        })
+        .await??;
+        Ok(())
     }
     fn close_panel_best_effort(&mut self) {
         if let Some(p) = &mut self.panel
@@ -206,6 +225,7 @@ impl Controller {
         action: Action,
         exit_rx: &mut watch::Receiver<ExitSignal>,
         handled_seq: u64,
+        window_close_pending: Arc<AtomicBool>,
     ) -> Result<()> {
         match action {
             Action::Settings => self.settings()?,
@@ -215,45 +235,50 @@ impl Controller {
                     return Ok(());
                 }
                 Command::new(&self.exe)
-                    .creation_flags(0x08000000)
+                    .creation_flags(CREATE_NO_WINDOW)
                     .arg("review")
                     .spawn()?;
             }
             Action::Start => self.start(exit_rx, handled_seq).await?,
-            Action::Stop => self.stop(10000).await?,
+            Action::Stop => {
+                self.stop(Instant::now() + EXIT_BUDGET, Some(window_close_pending))
+                    .await?
+            }
             Action::Exit => {}
         }
         Ok(())
     }
-    async fn handle_exit(&mut self, mode: ExitMode) -> Result<()> {
-        // If a newly spawned Agent was interrupted right before binding its HTTP
-        // listener, give it a brief window to publish review-session.json so we can
-        // shut it down gracefully instead of leaving it running during an update.
-        if let Some(mut child) = self.starting_child.take()
-            && child.try_wait().ok().flatten().is_none()
-        {
-            for _ in 0..30 {
-                if live_session(&self.state).await.is_some()
-                    || child.try_wait().ok().flatten().is_some()
-                {
+    async fn handle_exit(&mut self, mode: ExitMode, requested_at: Instant) -> Result<()> {
+        let deadline = requested_at + EXIT_BUDGET;
+        // Keep ownership of any mid-startup child until it exits or publishes
+        // live_session so we never leave an untracked Agent starting in the background.
+        if let Some(ref mut child) = self.starting_child {
+            loop {
+                if child.try_wait()?.is_some() {
+                    self.starting_child = None;
                     break;
+                }
+                if live_session(&self.state).await.is_some() {
+                    self.starting_child = None;
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err("Agent is still starting; retry exit shortly".into());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        // On WM_CLOSE (e.g. updater close_for_update), keep the wait bounded so
-        // the tray always exits well inside close_for_update's 15s timeout.
-        let wait_ms = if mode == ExitMode::WindowClose {
-            5000
-        } else {
-            10000
-        };
-        let stop_result = self.stop(wait_ms).await;
-        if mode == ExitMode::WindowClose || stop_result.is_ok() {
+        // When the updater initiated WM_CLOSE (holding UPDATE_STOPPING_EVENT), it
+        // performs the authoritative Agent shutdown right after the tray exits.
+        // We only waited above to ensure no unregistered starting_child remained.
+        if mode == ExitMode::WindowClose && NamedEvent::is_open_and_signaled(UPDATE_STOPPING_EVENT)
+        {
             self.close_panel_best_effort();
-        }
-        if mode == ExitMode::WindowClose {
             return Ok(());
+        }
+        let stop_result = self.stop(deadline, None).await;
+        if stop_result.is_ok() {
+            self.close_panel_best_effort();
         }
         stop_result
     }
@@ -269,7 +294,7 @@ async fn run_worker<RunAction, ActionFut, RunExit, ExitFut>(
 ) where
     RunAction: FnMut(Action, watch::Receiver<ExitSignal>, u64) -> ActionFut,
     ActionFut: Future<Output = Result<()>>,
-    RunExit: FnMut(ExitMode) -> ExitFut,
+    RunExit: FnMut(ExitMode, Instant) -> ExitFut,
     ExitFut: Future<Output = Result<()>>,
 {
     let mut handled_seq = 0u64;
@@ -277,7 +302,8 @@ async fn run_worker<RunAction, ActionFut, RunExit, ExitFut>(
         let signal = *exit_rx.borrow_and_update();
         if signal.mode != ExitMode::None && signal.seq > handled_seq {
             handled_seq = signal.seq;
-            match run_exit(signal.mode).await {
+            let requested_at = signal.requested_at.unwrap_or_else(Instant::now);
+            match run_exit(signal.mode, requested_at).await {
                 Ok(()) => {
                     should_exit.store(true, Ordering::Release);
                     let _ = reply.try_send(Reply::Exit);
@@ -357,9 +383,12 @@ pub fn run(args: &[String]) -> Result<()> {
     let (exit_tx, exit_rx) = watch::channel(ExitSignal {
         seq: 0,
         mode: ExitMode::None,
+        requested_at: None,
     });
     let should_exit = Arc::new(AtomicBool::new(false));
+    let window_close_pending = Arc::new(AtomicBool::new(false));
     let worker_exit = Arc::clone(&should_exit);
+    let worker_wc = Arc::clone(&window_close_pending);
     let worker = tokio::spawn(async move {
         let ctrl_action = Arc::clone(&controller);
         let ctrl_exit = Arc::clone(&controller);
@@ -370,11 +399,12 @@ pub fn run(args: &[String]) -> Result<()> {
             worker_exit,
             move |action, mut rx, seq| {
                 let ctrl = Arc::clone(&ctrl_action);
-                async move { ctrl.lock().await.handle(action, &mut rx, seq).await }
+                let wc = Arc::clone(&worker_wc);
+                async move { ctrl.lock().await.handle(action, &mut rx, seq, wc).await }
             },
-            move |mode| {
+            move |mode, requested_at| {
                 let ctrl = Arc::clone(&ctrl_exit);
-                async move { ctrl.lock().await.handle_exit(mode).await }
+                async move { ctrl.lock().await.handle_exit(mode, requested_at).await }
             },
         )
         .await;
@@ -385,8 +415,12 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let result = tray::run(&labels(lang), |event| match event {
         Event::Exit => {
+            window_close_pending.store(true, Ordering::Release);
             exit_tx.send_modify(|s| {
                 s.seq += 1;
+                if s.mode != ExitMode::WindowClose {
+                    s.requested_at = Some(Instant::now());
+                }
                 s.mode = ExitMode::WindowClose;
             });
             Reply::Continue
@@ -408,6 +442,7 @@ pub fn run(args: &[String]) -> Result<()> {
                     s.seq += 1;
                     if s.mode != ExitMode::WindowClose {
                         s.mode = ExitMode::Menu;
+                        s.requested_at = Some(Instant::now());
                     }
                 });
                 return Reply::Continue;
@@ -426,6 +461,7 @@ pub fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -450,6 +486,7 @@ mod tests {
         let (exit_tx, exit_rx) = watch::channel(ExitSignal {
             seq: 0,
             mode: ExitMode::None,
+            requested_at: None,
         });
         let should_exit = Arc::new(AtomicBool::new(false));
         let started = Arc::new(tokio::sync::Notify::new());
@@ -474,7 +511,7 @@ mod tests {
                     Ok(())
                 }
             },
-            move |mode| {
+            move |mode, _requested_at| {
                 let seen = Arc::clone(&exit_mode_worker);
                 async move {
                     *seen.lock().await = Some(mode);
@@ -493,6 +530,7 @@ mod tests {
         exit_tx.send_modify(|s| {
             s.seq += 1;
             s.mode = ExitMode::WindowClose;
+            s.requested_at = Some(Instant::now());
         });
 
         tokio::time::timeout(Duration::from_secs(2), worker)
@@ -512,6 +550,7 @@ mod tests {
         let (exit_tx, exit_rx) = watch::channel(ExitSignal {
             seq: 0,
             mode: ExitMode::None,
+            requested_at: None,
         });
         let should_exit = Arc::new(AtomicBool::new(false));
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -523,7 +562,7 @@ mod tests {
             reply,
             Arc::clone(&should_exit),
             |_, _, _| async { Ok(()) },
-            move |mode| {
+            move |mode, _requested_at| {
                 let attempts = Arc::clone(&attempts_worker);
                 async move {
                     attempts.fetch_add(1, Ordering::SeqCst);
@@ -539,6 +578,7 @@ mod tests {
         exit_tx.send_modify(|s| {
             s.seq += 1;
             s.mode = ExitMode::Menu;
+            s.requested_at = Some(Instant::now());
         });
         let first = tokio::time::timeout(Duration::from_secs(2), replies.recv())
             .await
@@ -550,6 +590,7 @@ mod tests {
         exit_tx.send_modify(|s| {
             s.seq += 1;
             s.mode = ExitMode::WindowClose;
+            s.requested_at = Some(Instant::now());
         });
         tokio::time::timeout(Duration::from_secs(2), worker)
             .await
@@ -563,7 +604,7 @@ mod tests {
     async fn stop_ignores_stale_corrupt_and_recycled_instance_records() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         fs::create_dir_all(&dir).unwrap();
-        let ctrl = Controller {
+        let mut ctrl = Controller {
             exe: dir.join("eaw-agent.exe"),
             root: dir.clone(),
             state: dir.clone(),
@@ -572,7 +613,9 @@ mod tests {
         };
         // Corrupt JSON must not block tray stop/exit.
         fs::write(dir.join("agent-instance.json"), "{broken").unwrap();
-        ctrl.stop(1000).await.unwrap();
+        ctrl.stop(Instant::now() + Duration::from_secs(1), None)
+            .await
+            .unwrap();
 
         // Recycled PID (current test process with mismatched timestamp and different image).
         let stale = serde_json::json!({
@@ -581,8 +624,46 @@ mod tests {
             "startedAt": "2000-01-01T00:00:00.000Z"
         });
         fs::write(dir.join("agent-instance.json"), stale.to_string()).unwrap();
-        ctrl.stop(1000).await.unwrap();
+        ctrl.stop(Instant::now() + Duration::from_secs(1), None)
+            .await
+            .unwrap();
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_exit_keeps_live_starting_child_and_refuses_exit_on_deadline() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let child = Command::new("cmd.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/C", "ping -n 6 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let mut ctrl = Controller {
+            exe: dir.join("eaw-agent.exe"),
+            root: dir.clone(),
+            state: dir.clone(),
+            panel: None,
+            starting_child: Some(child),
+        };
+        // Already-expired deadline must fail instead of abandoning starting_child.
+        let err = ctrl
+            .handle_exit(ExitMode::WindowClose, Instant::now() - EXIT_BUDGET)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("still starting"));
+        assert!(ctrl.starting_child.is_some());
+        // Clean up the test child process.
+        if let Some(mut c) = ctrl.starting_child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        // Make sure test child exited.
+        if let Ok(Some(p)) = Process::if_running_query_sync(child_pid) {
+            let _ = p.wait(1000);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

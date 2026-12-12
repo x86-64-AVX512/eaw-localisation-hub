@@ -1,6 +1,8 @@
 //! GitHub release selection, bounded download and explicit Inno Setup handoff.
-use crate::desktop_commands::{self, RegisteredAgent, Result};
-use eaw_win::desktop::{self, MutexGuard, Process};
+use crate::desktop_commands::{
+    self, CREATE_NO_WINDOW, RegisteredAgent, Result, UPDATE_STOPPING_EVENT,
+};
+use eaw_win::desktop::{self, MutexGuard, NamedEvent, Process};
 use reqwest::{Client, StatusCode, redirect::Policy};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -12,8 +14,6 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
-
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const API: &str =
     "https://api.github.com/repos/x86-64-AVX512/eaw-localisation-hub/releases?per_page=100";
@@ -196,27 +196,49 @@ struct Status<'a> {
     state: &'a Path,
     install: bool,
     json: bool,
+    operation_id: Option<Uuid>,
 }
 impl Status<'_> {
-    fn report(&self, stage: &str, message: &str, v: &str, n: u64, total: u64) -> Result<()> {
+    fn build_record(
+        &self,
+        stage: &str,
+        message: &str,
+        v: &str,
+        n: u64,
+        total: u64,
+    ) -> serde_json::Value {
         let percent = if total > 0 {
             Some((100 * u128::from(n)) / u128::from(total))
-        } else if stage == "complete" {
+        } else if matches!(stage, "complete" | "restart-required") {
             Some(100)
         } else {
             None
         };
-        let record = serde_json::json!({"Stage":stage,"Message":message,"Version":v,"InstallRequested":self.install,"ProgressPercent":percent,"BytesReceived":n,"BytesTotal":total,"UpdatedAt":crate::format_utc_iso(SystemTime::now())});
+        serde_json::json!({
+            "OperationId": self.operation_id.map(|id| id.to_string()),
+            "Stage": stage,
+            "Message": message,
+            "Version": v,
+            "InstallRequested": self.install,
+            "ProgressPercent": percent,
+            "BytesReceived": n,
+            "BytesTotal": total,
+            "UpdatedAt": crate::format_utc_iso(SystemTime::now()),
+        })
+    }
+    fn write_atomic(target: &Path, record: &serde_json::Value) -> Result<()> {
+        let parent = target.parent().ok_or("Missing status directory")?;
+        let tmp = parent.join(format!("update-status.{}.tmp", Uuid::new_v4()));
+        if let Err(e) = fs::write(&tmp, record.to_string()).and_then(|_| fs::rename(&tmp, target)) {
+            let _ = fs::remove_file(tmp);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+    fn report(&self, stage: &str, message: &str, v: &str, n: u64, total: u64) -> Result<()> {
+        let record = self.build_record(stage, message, v, n, total);
         if self.install {
-            let tmp = self
-                .state
-                .join(format!("update-status.{}.tmp", Uuid::new_v4()));
-            if let Err(e) = fs::write(&tmp, record.to_string())
-                .and_then(|_| fs::rename(&tmp, self.state.join("update-status.json")))
-            {
-                let _ = fs::remove_file(tmp);
-                return Err(e.into());
-            }
+            Self::write_atomic(&self.state.join("update-status.json"), &record)?;
         }
         if self.json {
             let _ = writeln!(std::io::stdout(), "{record}");
@@ -224,6 +246,20 @@ impl Status<'_> {
             let _ = writeln!(std::io::stdout(), "{stage} {v} {message}");
         }
         Ok(())
+    }
+    /// Publish an initialization failure for this operation without overwriting
+    /// `update-status.json` owned by another active update.
+    fn report_isolated_error(&self, message: &str, v: &str) {
+        let record = self.build_record("error", message, v, 0, 0);
+        if self.install
+            && let Some(id) = self.operation_id
+            && fs::create_dir_all(self.state).is_ok()
+        {
+            let _ = Self::write_atomic(&self.state.join(format!("update-op-{id}.json")), &record);
+        }
+        if self.json {
+            let _ = writeln!(std::io::stdout(), "{record}");
+        }
     }
 }
 
@@ -265,6 +301,10 @@ async fn stop(
     owner: Option<&Process>,
     stopped: &mut bool,
 ) -> Result<()> {
+    let installed_agent = root.join("eaw-agent.exe");
+    // Close the tray FIRST (while UPDATE_STOPPING_EVENT is already signaled so the
+    // tray cannot launch a new Agent and must account for any starting_child).
+    eaw_win::tray::close_for_update(&installed_agent)?;
     for review in desktop::processes_at(&root.join("review").join("EaWReview.exe"))? {
         if owner.is_none() {
             *stopped = true;
@@ -273,22 +313,17 @@ async fn stop(
     }
     match desktop_commands::inspect_registered_agent(
         state,
-        &root.join("eaw-agent.exe"),
+        &installed_agent,
         Some(&root.join("node.exe")),
     )
     .await?
     {
         RegisteredAgent::None => {}
-        RegisteredAgent::LegacyNode { pid } => {
-            if let Some(p) = Process::if_running(pid)? {
-                if owner.is_none() {
-                    *stopped = true;
-                }
-                p.terminate()?;
-                if !p.wait(10000)? {
-                    return Err("Legacy Agent did not exit in time".into());
-                }
+        RegisteredAgent::LegacyNode { pid, process } => {
+            if owner.is_none() {
+                *stopped = true;
             }
+            desktop_commands::terminate_verified_legacy_node(pid, &process)?;
         }
         RegisteredAgent::Native { pid, process } => {
             if owner.is_none() {
@@ -312,7 +347,11 @@ async fn stop(
             return Err("Another installation owns the Agent".into());
         }
     }
-    eaw_win::tray::close_for_update(&root.join("eaw-agent.exe"))?;
+    // Confirm no unregistered `eaw-agent.exe` from this installation remains running
+    // before launching Setup.
+    if !desktop::processes_at(&installed_agent)?.is_empty() {
+        return Err("Desktop Agent is still running in this installation".into());
+    }
     *stopped = true;
     if let Some(owner) = owner {
         finish(owner, 5000)?;
@@ -386,10 +425,20 @@ async fn update(
     installed_version: &str,
     status: &Status<'_>,
     owner: Option<&Process>,
+    cancel_event: Option<&NamedEvent>,
     fetch: impl Future<Output = Result<Vec<Release>>>,
 ) -> Result<()> {
     let mut stopped = false;
-    let result = perform_update(root, installed_version, status, owner, fetch, &mut stopped).await;
+    let result = perform_update(
+        root,
+        installed_version,
+        status,
+        owner,
+        cancel_event,
+        fetch,
+        &mut stopped,
+    )
+    .await;
     finish_update(status, installed_version, result, || {
         if stopped && root.join("scripts/start-agent-ui.ps1").is_file() {
             desktop_commands::settings(root, &["-AfterUpdate"])?;
@@ -420,16 +469,35 @@ async fn perform_update(
     installed_version: &str,
     status: &Status<'_>,
     owner: Option<&Process>,
+    cancel_event: Option<&NamedEvent>,
     fetch: impl Future<Output = Result<Vec<Release>>>,
     stopped: &mut bool,
 ) -> Result<()> {
     let cancelled = || status.report("cancelled", "Update cancelled", "", 0, 0);
     let signal = async {
-        if tokio::signal::ctrl_c().await.is_err() {
-            std::future::pending::<()>().await
+        let ctrl_c = async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await
+            }
+        };
+        let named = async {
+            let Some(ev) = cancel_event else {
+                std::future::pending::<()>().await;
+                return;
+            };
+            while !ev.is_signaled() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            () = ctrl_c => {}
+            () = named => {}
         }
     };
     tokio::pin!(signal);
+    if cancel_event.is_some_and(NamedEvent::is_signaled) {
+        return cancelled();
+    }
     if status.install {
         status.report(
             "checking",
@@ -466,6 +534,7 @@ async fn perform_update(
         return Err("Installation changed while downloading".into());
     }
     status.report("installing", "Starting Setup", &s.version, 0, 0)?;
+    let _stopping_gate = NamedEvent::create(UPDATE_STOPPING_EVENT, true, true)?;
     stop(root, status.state, owner, stopped).await?;
     let args = format!(
         "/SILENT /SP- /NORESTART /RESTARTEXITCODE=3010 /CLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /DIR=\"{}\"",
@@ -476,8 +545,34 @@ async fn perform_update(
         Some(0) if installed(root)? == s.version => {
             status.report("complete", "Client updated", &s.version, 0, 0)
         }
-        Some(0) => Err("Setup did not update this client".into()),
+        Some(3010) if installed(root)? == s.version => status.report(
+            "restart-required",
+            "Client updated; restart Windows to finish",
+            &s.version,
+            0,
+            0,
+        ),
+        Some(0 | 3010) => Err("Setup did not update this client".into()),
         Some(code) => Err(format!("Setup exited with {code}").into()),
+    }
+}
+
+fn cancel_event_name(id: Uuid) -> String {
+    format!(r"Local\EaWHubClientUpdateCancel-{id}")
+}
+
+struct WorkerCleanupGuard {
+    installed_exe: PathBuf,
+    worker_id: Option<Uuid>,
+}
+impl Drop for WorkerCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.worker_id {
+            let _ = std::process::Command::new(&self.installed_exe)
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["update", "--cleanup-worker", &id.to_string()])
+                .spawn();
+        }
     }
 }
 
@@ -536,41 +631,101 @@ pub async fn run(args: &[String]) -> Result<()> {
     let mut flags = Vec::new();
     let mut mode = None;
     let mut json = false;
-    for arg in args {
+    let mut cancel_target = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--install" | "--check" if mode.is_none() => mode = Some(arg == "--install"),
+            "--install" | "--check" if mode.is_none() && cancel_target.is_none() => {
+                mode = Some(arg == "--install")
+            }
+            "--cancel" if mode.is_none() && cancel_target.is_none() => {
+                let id = iter.next().ok_or("Missing operation ID for --cancel")?;
+                cancel_target = Some(id.parse::<Uuid>()?);
+            }
             "--json" if !json => json = true,
             _ => flags.push(arg.clone()),
         }
     }
-    let install = mode.ok_or("Specify --check or --install")?;
+    if let Some(id) = cancel_target {
+        if !flags.is_empty() {
+            return Err("Unexpected arguments with --cancel".into());
+        }
+        let signaled = NamedEvent::signal_existing(&cancel_event_name(id))?;
+        if json {
+            let _ = writeln!(
+                std::io::stdout(),
+                "{}",
+                serde_json::json!({ "OperationId": id.to_string(), "Signaled": signaled })
+            );
+        }
+        return Ok(());
+    }
+    let install = mode.ok_or("Specify --check, --install, or --cancel <uuid>")?;
     let opts = desktop_commands::options(
         &flags,
         &[
             "--project-root",
             "--owner-process-id",
             "--owner-started-at-ticks",
+            "--operation-id",
         ],
     )?;
     let root = std::path::absolute(opts.get("--project-root").ok_or("Missing --project-root")?)?;
+    let exe = std::env::current_exe()?;
+    let installed_exe = root.join("eaw-agent.exe");
+    // Register RAII worker cleanup immediately so early validation failures still remove
+    // the temporary update-<uuid>.exe copy.
+    let _worker_cleanup = WorkerCleanupGuard {
+        installed_exe: installed_exe.clone(),
+        worker_id: if install {
+            worker_id_for_exe(&exe, &state)
+        } else {
+            None
+        },
+    };
+    let operation_id = if install {
+        Some(match opts.get("--operation-id") {
+            Some(raw) => raw.parse::<Uuid>()?,
+            None => Uuid::new_v4(),
+        })
+    } else {
+        None
+    };
     if root.to_string_lossy().contains(['"', '\r', '\n']) {
         return Err("Invalid installation path".into());
     }
-    let v = installed(&root)?;
-    let exe = std::env::current_exe()?;
-    let installed_exe = root.join("eaw-agent.exe");
-    if install && fs::canonicalize(&exe)? == fs::canonicalize(&installed_exe)? {
+    if install
+        && let (Ok(cur), Ok(inst)) = (fs::canonicalize(&exe), fs::canonicalize(&installed_exe))
+        && cur == inst
+    {
+        let _ = installed(&root)?;
         fs::create_dir_all(&state)?;
         let copy = worker(&state, Uuid::new_v4());
-        fs::copy(&exe, &copy)?;
-        if let Err(e) = std::process::Command::new(&copy)
-            .creation_flags(CREATE_NO_WINDOW)
-            .arg("update")
-            .args(args)
-            .spawn()
-        {
-            let _ = fs::remove_file(copy);
+        if let Err(e) = fs::copy(&exe, &copy) {
+            let _ = fs::remove_file(&copy);
             return Err(e.into());
+        }
+        let mut cmd = std::process::Command::new(&copy);
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .arg("update")
+            .args(args);
+        if !opts.contains_key("--operation-id")
+            && let Some(op_id) = operation_id
+        {
+            cmd.args(["--operation-id", &op_id.to_string()]);
+        }
+        if let Err(e) = cmd.spawn() {
+            let _ = fs::remove_file(&copy);
+            return Err(e.into());
+        }
+        if json && let Some(op_id) = operation_id {
+            let status = Status {
+                state: &state,
+                install: false,
+                json: true,
+                operation_id: Some(op_id),
+            };
+            let _ = status.report("starting", "Updater started", "", 0, 0);
         }
         return Ok(());
     }
@@ -578,14 +733,19 @@ pub async fn run(args: &[String]) -> Result<()> {
         state: &state,
         install,
         json,
+        operation_id,
     };
-    let result = async {
-        let _mutex =
-            MutexGuard::acquire(r"Local\EaWHubClientUpdater")?.ok_or("Updater already running")?;
-        if install {
-            fs::create_dir_all(&state)?;
-            sweep_stale_workers(&state, &exe);
-        }
+    let Some(_mutex) = MutexGuard::acquire(r"Local\EaWHubClientUpdater")? else {
+        let msg = "Updater already running";
+        status.report_isolated_error(msg, "");
+        return Err(msg.into());
+    };
+    if install {
+        fs::create_dir_all(&state)?;
+        sweep_stale_workers(&state, &exe);
+    }
+    let init = (|| -> Result<(String, Option<Process>, Option<NamedEvent>)> {
+        let v = installed(&root)?;
         let owner = if !install {
             None
         } else {
@@ -604,16 +764,31 @@ pub async fn run(args: &[String]) -> Result<()> {
                 _ => return Err("Specify both owner PID and start ticks".into()),
             }
         };
-        update(&root, &v, &status, owner.as_ref(), releases()).await
-    }
-    .await;
-    if install && let Some(id) = worker_id_for_exe(&exe, &state) {
-        let _ = std::process::Command::new(installed_exe)
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["update", "--cleanup-worker", &id.to_string()])
-            .spawn();
-    }
-    result
+        let cancel_event = if let Some(op_id) = operation_id {
+            Some(NamedEvent::create(&cancel_event_name(op_id), false, false)?)
+        } else {
+            None
+        };
+        Ok((v, owner, cancel_event))
+    })();
+    let (v, owner, cancel_event) = match init {
+        Ok(ready) => ready,
+        Err(err) => {
+            if install {
+                let _ = status.report("error", &err.to_string(), "", 0, 0);
+            }
+            return Err(err);
+        }
+    };
+    update(
+        &root,
+        &v,
+        &status,
+        owner.as_ref(),
+        cancel_event.as_ref(),
+        releases(),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -648,6 +823,7 @@ mod tests {
             state: &state,
             install: false,
             json: true,
+            operation_id: None,
         };
         assert!(installed(&dir.0).is_err());
         let mut list = [
@@ -671,9 +847,11 @@ mod tests {
             .is_err()
         );
         assert!(verify(&s, &hash, &format!("{hash}  wrong.exe")).is_err());
-        update(&dir.0, "0.8.9F3", &status, None, async { Ok(list.into()) })
-            .await
-            .unwrap();
+        update(&dir.0, "0.8.9F3", &status, None, None, async {
+            Ok(list.into())
+        })
+        .await
+        .unwrap();
         assert!(!state.exists());
         let mut bad = release("v0.8.9F4", "0.8.9F4");
         bad.assets[0].browser_download_url = "https://example.org/setup.exe".into();
@@ -777,6 +955,7 @@ mod tests {
             state: &dir.0,
             install: true,
             json: false,
+            operation_id: Some(Uuid::new_v4()),
         };
         let stage = || {
             serde_json::from_slice::<serde_json::Value>(
@@ -785,7 +964,7 @@ mod tests {
             .unwrap()["Stage"]
                 .clone()
         };
-        for expected in ["complete", "cancelled", "error"] {
+        for expected in ["complete", "restart-required", "cancelled", "error"] {
             status
                 .report("installing", "Setup", "1.2.3F4", 0, 0)
                 .unwrap();
@@ -813,6 +992,7 @@ mod tests {
             state: &dir.0,
             install: true,
             json: false,
+            operation_id: Some(Uuid::new_v4()),
         };
         for n in [0, 5, 10] {
             status
@@ -822,8 +1002,72 @@ mod tests {
             let record: serde_json::Value = serde_json::from_slice(&raw).unwrap();
             assert_eq!(record["ProgressPercent"], n * 10);
             assert_eq!(record["BytesReceived"], n);
+            assert_eq!(
+                record["OperationId"],
+                status.operation_id.unwrap().to_string()
+            );
             assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn named_cancel_event_cancels_update_and_isolated_error_preserves_active_status() {
+        let dir = temp();
+        let active_id = Uuid::new_v4();
+        let active = Status {
+            state: &dir.0,
+            install: true,
+            json: false,
+            operation_id: Some(active_id),
+        };
+        active
+            .report("downloading", "Active download", "1.2.3F4", 5, 10)
+            .unwrap();
+
+        let rival_id = Uuid::new_v4();
+        let rival = Status {
+            state: &dir.0,
+            install: true,
+            json: false,
+            operation_id: Some(rival_id),
+        };
+        rival.report_isolated_error("Updater already running", "");
+
+        let active_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.0.join("update-status.json")).unwrap()).unwrap();
+        assert_eq!(active_json["OperationId"], active_id.to_string());
+        assert_eq!(active_json["Stage"], "downloading");
+
+        let rival_json: serde_json::Value = serde_json::from_slice(
+            &fs::read(dir.0.join(format!("update-op-{rival_id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rival_json["OperationId"], rival_id.to_string());
+        assert_eq!(rival_json["Stage"], "error");
+
+        let op_id = Uuid::new_v4();
+        let cancel_ev = NamedEvent::create(&cancel_event_name(op_id), false, false).unwrap();
+        let status = Status {
+            state: &dir.0,
+            install: true,
+            json: false,
+            operation_id: Some(op_id),
+        };
+        assert!(NamedEvent::signal_existing(&cancel_event_name(op_id)).unwrap());
+        update(
+            &dir.0,
+            "0.8.9F3",
+            &status,
+            None,
+            Some(&cancel_ev),
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        let cancelled_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.0.join("update-status.json")).unwrap()).unwrap();
+        assert_eq!(cancelled_json["Stage"], "cancelled");
+        assert_eq!(cancelled_json["OperationId"], op_id.to_string());
     }
 
     #[tokio::test]

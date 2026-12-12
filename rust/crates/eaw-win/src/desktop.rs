@@ -46,6 +46,76 @@ impl Drop for MutexGuard {
     }
 }
 
+/// Named manual-reset Win32 event for cross-process coordination (e.g. update
+/// cancellation and stop-gate signalling).
+pub struct NamedEvent {
+    handle: Owned,
+    reset_on_drop: bool,
+}
+
+impl NamedEvent {
+    pub fn create(name: &str, initially_signaled: bool, reset_on_drop: bool) -> Result<Self> {
+        // SAFETY: non-inherited handle, name lives through call.
+        let handle = unsafe {
+            Owned(CreateEventW(
+                None,
+                true,
+                initially_signaled,
+                &HSTRING::from(name),
+            )?)
+        };
+        if initially_signaled {
+            // Ensure signaled state even if an existing handle kept the kernel object alive.
+            // SAFETY: handle was just created/opened with full event rights.
+            unsafe { SetEvent(handle.0)? };
+        }
+        Ok(Self {
+            handle,
+            reset_on_drop,
+        })
+    }
+
+    pub fn is_signaled(&self) -> bool {
+        // SAFETY: handle is valid for the lifetime of Self.
+        unsafe { WaitForSingleObject(self.handle.0, 0) == WAIT_OBJECT_0 }
+    }
+
+    pub fn signal_existing(name: &str) -> Result<bool> {
+        // SAFETY: opens an existing named event with modify rights only; closed by Owned.
+        let handle = match unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(name)) } {
+            Ok(h) => Owned(h),
+            Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        // SAFETY: handle is a valid event with EVENT_MODIFY_STATE.
+        unsafe { SetEvent(handle.0)? };
+        Ok(true)
+    }
+
+    pub fn is_open_and_signaled(name: &str) -> bool {
+        // SAFETY: opens an existing named event with SYNCHRONIZE only; closed by Owned.
+        let Ok(handle) =
+            (unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(name)) })
+        else {
+            return false;
+        };
+        let owned = Owned(handle);
+        // SAFETY: owned holds a valid SYNCHRONIZE handle.
+        unsafe { WaitForSingleObject(owned.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for NamedEvent {
+    fn drop(&mut self) {
+        if self.reset_on_drop {
+            // SAFETY: handle was created with full event rights and is still open.
+            unsafe {
+                let _ = ResetEvent(self.handle.0);
+            }
+        }
+    }
+}
+
 pub struct Process {
     handle: Owned,
     pid: u32,
@@ -364,5 +434,23 @@ mod tests {
         });
         drop(guard);
         assert!(MutexGuard::acquire(&name).unwrap().is_some());
+    }
+
+    #[test]
+    fn named_event_coordinates_cancellation_and_resets_on_drop() {
+        let cancel_name = format!(r"Local\EaWHubTestCancel-{}", std::process::id());
+        assert!(!NamedEvent::signal_existing(&cancel_name).unwrap());
+        let cancel = NamedEvent::create(&cancel_name, false, false).unwrap();
+        assert!(!cancel.is_signaled());
+        assert!(NamedEvent::signal_existing(&cancel_name).unwrap());
+        assert!(cancel.is_signaled());
+        drop(cancel);
+
+        let gate_name = format!(r"Local\EaWHubTestGate-{}", std::process::id());
+        assert!(!NamedEvent::is_open_and_signaled(&gate_name));
+        let gate = NamedEvent::create(&gate_name, true, true).unwrap();
+        assert!(NamedEvent::is_open_and_signaled(&gate_name));
+        drop(gate);
+        assert!(!NamedEvent::is_open_and_signaled(&gate_name));
     }
 }

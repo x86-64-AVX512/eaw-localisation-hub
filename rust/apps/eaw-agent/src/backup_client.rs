@@ -184,12 +184,13 @@ fn validate_backup_content_type(content_type: Option<&str>) -> Result<(), String
 struct BackupManifest {
     schema: u32,
     #[serde(deserialize_with = "validate_files", rename = "files")]
-    _files: (),
+    file_count: usize,
 }
 
-fn validate_files<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
+fn validate_files<'de, D: serde::Deserializer<'de>>(input: D) -> Result<usize, D::Error> {
     use base64::Engine;
     use serde::de::{Error, SeqAccess, Visitor};
+    use std::collections::HashSet;
 
     #[derive(serde::Deserialize)]
     struct Entry {
@@ -200,13 +201,15 @@ fn validate_files<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::E
 
     struct Files;
     impl<'de> Visitor<'de> for Files {
-        type Value = ();
+        type Value = usize;
 
         fn expecting(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
             fmt.write_str("an array of backup files")
         }
 
-        fn visit_seq<A: SeqAccess<'de>>(self, mut files: A) -> Result<(), A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut files: A) -> Result<usize, A::Error> {
+            let mut seen = HashSet::new();
+            let mut count = 0usize;
             while let Some(file) = files.next_element::<Entry>()? {
                 let path = file.path.replace('\\', "/");
                 let supported = matches!(
@@ -222,6 +225,9 @@ fn validate_files<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::E
                 if !supported || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
                     return Err(A::Error::custom("invalid backup path"));
                 }
+                if !seen.insert(path) {
+                    return Err(A::Error::custom("duplicate backup path"));
+                }
                 let mut buf = [0; 3072];
                 let mut chunks = file.data.as_bytes().chunks(4096).peekable();
                 while let Some(chunk) = chunks.next() {
@@ -232,14 +238,15 @@ fn validate_files<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::E
                         .decode_slice(chunk, &mut buf)
                         .map_err(A::Error::custom)?;
                 }
+                count += 1;
             }
-            Ok(())
+            Ok(count)
         }
     }
     input.deserialize_seq(Files)
 }
 
-pub fn validate_gzip_backup_payload(compressed: &[u8]) -> Result<(), String> {
+pub fn validate_gzip_backup_payload(compressed: &[u8]) -> Result<usize, String> {
     let decoder = MultiGzDecoder::new(compressed);
     let mut bounded = decoder.take(MAX_UNCOMPRESSED_BACKUP_BYTES as u64 + 1);
     let parsed =
@@ -251,7 +258,7 @@ pub fn validate_gzip_backup_payload(compressed: &[u8]) -> Result<(), String> {
     if manifest.schema != 1 {
         return Err("Unsupported backup schema".into());
     }
-    Ok(())
+    Ok(manifest.file_count)
 }
 
 fn write_backup_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -300,7 +307,7 @@ fn write_backup_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub async fn run_backup_command(argv: &[String]) -> Result<(), String> {
-    let summary = execute(parse_backup_args(argv)?).await?;
+    let (summary, _file_count) = execute(parse_backup_args(argv)?).await?;
     println!(
         "{}",
         serde_json::to_string_pretty(&summary).unwrap_or_else(|_| summary.to_string())
@@ -308,7 +315,7 @@ pub async fn run_backup_command(argv: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-async fn execute(options: BackupOptions) -> Result<serde_json::Value, String> {
+async fn execute(options: BackupOptions) -> Result<(serde_json::Value, usize), String> {
     if options.token.is_empty() {
         return Err("Set EAW_HUB_ADMIN_TOKEN or pass --token-file PATH".into());
     }
@@ -359,16 +366,18 @@ async fn execute(options: BackupOptions) -> Result<serde_json::Value, String> {
     let downloaded = read_bounded(response, MAX_BACKUP_BYTES).await?;
     let passphrase = options.passphrase.clone();
     let unencrypted = options.unencrypted;
-    let bundle = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        validate_gzip_backup_payload(&downloaded)?;
-        if unencrypted {
-            Ok(downloaded)
-        } else {
-            encrypt_backup(&downloaded, passphrase.as_str())
-        }
-    })
-    .await
-    .map_err(|err| format!("Backup processing task failed: {err}"))??;
+    let (bundle, file_count) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, usize), String> {
+            let file_count = validate_gzip_backup_payload(&downloaded)?;
+            let bytes = if unencrypted {
+                downloaded
+            } else {
+                encrypt_backup(&downloaded, passphrase.as_str())?
+            };
+            Ok((bytes, file_count))
+        })
+        .await
+        .map_err(|err| format!("Backup processing task failed: {err}"))??;
 
     let output = match options.output {
         Some(path) => path,
@@ -392,8 +401,9 @@ async fn execute(options: BackupOptions) -> Result<serde_json::Value, String> {
     let summary = json!({
         "backup": output.to_string_lossy(),
         "bytes": bundle.len(),
+        "files": file_count,
     });
-    Ok(summary)
+    Ok((summary, file_count))
 }
 
 #[cfg(test)]
@@ -528,19 +538,34 @@ fn scheduled_xml(
     ))
 }
 
-fn rotate(dir: &Path, new: &Path, keep: usize) -> std::io::Result<usize> {
+fn server_backup_prefix(normalized_base: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(normalized_base.as_bytes());
+    format!("eaw-hub-{}-", hex::encode(&digest[..4]))
+}
+
+fn rotate(
+    dir: &Path,
+    new: &Path,
+    prefix: &str,
+    keep: usize,
+    allow_delete: bool,
+) -> std::io::Result<usize> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if entry.path() != new
-            && name.starts_with("eaw-hub-")
+            && name.starts_with(prefix)
             && name.ends_with(".eawhub.enc")
             && entry.file_type()?.is_file()
         {
             files.push((entry.metadata()?.modified()?, entry.path()));
         }
+    }
+    if !allow_delete {
+        return Ok(files.len() + 1);
     }
     files.sort_unstable_by(|a, b| b.cmp(a));
     for (_, path) in files.iter().skip(keep - 1) {
@@ -559,7 +584,7 @@ pub async fn managed(args: &[String], schedule: bool) -> crate::desktop_commands
     });
     let flags = crate::desktop_commands::options(args, &allowed)?;
     let server = *flags.get("--server").ok_or("Missing --server")?;
-    normalize_backup_http_base(server)?;
+    let (normalized_base, _) = normalize_backup_http_base(server)?;
     let default = credentials::target(server, "BackupToken")?;
     let dest = match flags.get("--destination") {
         Some(s) => std::path::absolute(s)?,
@@ -608,9 +633,10 @@ pub async fn managed(args: &[String], schedule: bool) -> crate::desktop_commands
         return Ok(());
     }
     eaw_win::desktop::detach_private_console();
+    let prefix = server_backup_prefix(&normalized_base);
     let stamp = format_utc_iso(SystemTime::now()).replace(':', "-");
     let output = dest.join(format!(
-        "eaw-hub-{stamp}-{}.eawhub.enc",
+        "{prefix}{stamp}-{}.eawhub.enc",
         uuid::Uuid::new_v4().simple()
     ));
     let options = BackupOptions {
@@ -624,8 +650,13 @@ pub async fn managed(args: &[String], schedule: bool) -> crate::desktop_commands
     };
     let _guard = eaw_win::desktop::MutexGuard::acquire(r"Local\EaWHubBackupRun")?
         .ok_or("Backup is already running")?;
-    let mut result = execute(options).await?;
-    result["retained"] = rotate(&dest, &output, keep as usize)?.into();
+    let (mut result, file_count) = execute(options).await?;
+    // Never rotate away older non-empty backups when the server returns an empty manifest.
+    let allow_delete = file_count > 0;
+    result["retained"] = rotate(&dest, &output, &prefix, keep as usize, allow_delete)?.into();
+    if !allow_delete {
+        result["rotationSkippedEmpty"] = true.into();
+    }
     println!("{result}");
     Ok(())
 }
@@ -671,23 +702,46 @@ mod managed_tests {
         eaw_win::desktop::validate_task_xml(&xml).unwrap();
     }
     #[test]
-    fn rotation_always_preserves_new_and_unrelated() {
+    fn rotation_isolates_servers_preserves_legacy_and_skips_deletion_on_empty_manifest() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        // Duplicate paths in a backup manifest must be rejected.
+        let mut enc_dup = GzEncoder::new(Vec::new(), Compression::default());
+        enc_dup
+            .write_all(
+                br#"{"schema":1,"files":[{"path":"auth.json","dataBase64":"e30="},{"path":"auth.json","dataBase64":"e30="}]}"#,
+            )
+            .unwrap();
+        assert!(validate_gzip_backup_payload(&enc_dup.finish().unwrap()).is_err());
+
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&dir).unwrap();
-        let new = dir.join("eaw-hub-new.eawhub.enc");
-        for path in [
-            &new,
-            &dir.join("eaw-hub-old.eawhub.enc"),
-            &dir.join("keep.txt"),
-        ] {
+        let prefix_a = server_backup_prefix("https://server-a.example");
+        let prefix_b = server_backup_prefix("https://server-b.example");
+        assert_ne!(prefix_a, prefix_b);
+
+        let old_a = dir.join(format!("{prefix_a}2026-01-01.eawhub.enc"));
+        let new_a = dir.join(format!("{prefix_a}2026-01-02.eawhub.enc"));
+        let only_b = dir.join(format!("{prefix_b}2026-01-01.eawhub.enc"));
+        let legacy = dir.join("eaw-hub-2025-12-31T00-00-00.000Z.eawhub.enc");
+        let unrelated = dir.join("keep.txt");
+        for path in [&old_a, &new_a, &only_b, &legacy, &unrelated] {
             fs::write(path, "data").unwrap();
         }
-        assert_eq!(rotate(&dir, &new, 1).unwrap(), 1);
-        assert!(
-            new.exists()
-                && dir.join("keep.txt").exists()
-                && !dir.join("eaw-hub-old.eawhub.enc").exists()
-        );
+
+        // Empty manifest skips deletion so old_a is preserved.
+        assert_eq!(rotate(&dir, &new_a, &prefix_a, 1, false).unwrap(), 2);
+        assert!(old_a.exists() && new_a.exists());
+
+        // Non-empty manifest rotates only server A's older backup; server B, legacy, and unrelated remain.
+        assert_eq!(rotate(&dir, &new_a, &prefix_a, 1, true).unwrap(), 1);
+        assert!(new_a.exists());
+        assert!(!old_a.exists());
+        assert!(only_b.exists());
+        assert!(legacy.exists());
+        assert!(unrelated.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

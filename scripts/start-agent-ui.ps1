@@ -537,7 +537,7 @@ $status.Text = (Get-EawUiText -Text 'Для первого входа нужны
 if ($AfterUpdate) {
     try {
         $result = Get-Content -LiteralPath (Join-Path $stateDirectory 'update-status.json') -Raw -Encoding utf8 | ConvertFrom-Json
-        if ($result.InstallRequested -and $result.Stage -in @('complete', 'cancelled', 'error')) {
+        if ($result.InstallRequested -and $result.Stage -in @('complete', 'restart-required', 'cancelled', 'error')) {
             $status.Text = [string]$result.Message
         }
     } catch {}
@@ -1129,7 +1129,7 @@ $timer.Add_Tick({
                     [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
                 if ($updateAtUtc -ge $script:uiStartedAtUtc -and
                     ($updateStatus.Stage -eq 'available' -or $updateStatus.InstallRequested) -and
-                    $updateStatus.Stage -in @('checking', 'available', 'current', 'downloading', 'verifying', 'installing', 'switching', 'complete', 'cancelled', 'error')) {
+                    $updateStatus.Stage -in @('checking', 'available', 'current', 'downloading', 'verifying', 'installing', 'switching', 'complete', 'restart-required', 'cancelled', 'error')) {
                     $status.Text = [string]$updateStatus.Message
                     if ($updateStatus.Stage -eq 'error' -and $updateStatus.InstallRequested) {
                         $tray.ShowBalloonTip(5000, (Get-EawUiText -Text 'EaW Hub – ошибка обновления'), [string]$updateStatus.Message, 'Error')

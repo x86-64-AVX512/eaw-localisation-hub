@@ -1,6 +1,15 @@
-use eaw_win::desktop::{self, Process};
-use std::{fs, path::Path, time::Duration};
+use eaw_win::desktop::{self, NamedEvent, Process};
+use std::{
+    fs,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    time::Duration,
+};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x08000000;
+pub(crate) const UPDATE_STOPPING_EVENT: &str = r"Local\EaWHubClientUpdateStopping";
 
 pub(crate) fn matches_start(at: &str, ticks: u64) -> bool {
     const UNIX_EPOCH_TICKS: i128 = 621_355_968_000_000_000;
@@ -13,8 +22,103 @@ pub(crate) fn matches_start(at: &str, ticks: u64) -> bool {
 pub(crate) enum RegisteredAgent {
     None,
     Native { pid: u32, process: Process },
-    LegacyNode { pid: u32 },
+    LegacyNode { pid: u32, process: Process },
     OtherInstallation,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AgentConfig {
+    #[serde(default)]
+    repo: PathBuf,
+    #[serde(default)]
+    server: String,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    color: String,
+}
+
+/// Start `eaw-agent.exe` from saved `agent-config.json`. Returns `Ok(None)` when
+/// configuration is missing or incomplete so the caller can open settings UI.
+pub(crate) fn spawn_configured_agent(
+    exe: &Path,
+    root: &Path,
+    state: &Path,
+) -> Result<Option<Child>> {
+    if NamedEvent::is_open_and_signaled(UPDATE_STOPPING_EVENT) {
+        return Err("Client update in progress".into());
+    }
+    let config = state.join("agent-config.json");
+    if !config.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read(config)?;
+    let c: AgentConfig = serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))?;
+    if c.repo.as_os_str().is_empty() || c.server.trim().is_empty() || c.user.trim().is_empty() {
+        return Ok(None);
+    }
+    let color = if c.color.trim().is_empty() {
+        "#6aa9ff"
+    } else {
+        c.color.trim()
+    };
+    let logs = state.join("logs");
+    fs::create_dir_all(&logs)?;
+    let log = |name| {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(logs.join(name))
+    };
+    if NamedEvent::is_open_and_signaled(UPDATE_STOPPING_EVENT) {
+        return Err("Client update in progress".into());
+    }
+    let child = Command::new(exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .env_remove("EAW_HUB_TOKEN")
+        .current_dir(root)
+        .arg("--repo")
+        .arg(c.repo)
+        .args([
+            "--server",
+            c.server.trim(),
+            "--user",
+            c.user.trim(),
+            "--color",
+            color,
+            "--state",
+        ])
+        .arg(state)
+        .arg("--windows-credentials")
+        .stdout(log("agent.out.log")?)
+        .stderr(log("agent.err.log")?)
+        .spawn()?;
+    Ok(Some(child))
+}
+
+/// Re-open a verified legacy `node.exe` process with `PROCESS_TERMINATE`,
+/// confirming its start time and image path still match the pinned handle before
+/// terminating. Prevents killing a recycled PID.
+pub(crate) fn terminate_verified_legacy_node(pid: u32, verified: &Process) -> Result<()> {
+    if verified.wait(0)? {
+        return Ok(());
+    }
+    let expected_ticks = verified.started_ticks()?;
+    let expected_image = verified.image()?;
+    let Some(term) = Process::if_running(pid)? else {
+        return Ok(());
+    };
+    if term.started_ticks()? != expected_ticks
+        || !desktop::same_image_path(&term.image()?, &expected_image)
+    {
+        return Ok(());
+    }
+    term.terminate()?;
+    if !term.wait(10000)? {
+        return Err("Legacy Agent did not exit in time".into());
+    }
+    Ok(())
 }
 
 fn is_known_agent_filename(path: &Path) -> bool {
@@ -55,7 +159,10 @@ pub(crate) async fn inspect_registered_agent(
                         });
                     }
                     if legacy_node_exe.is_some_and(|node| desktop::same_image_path(&image, node)) {
-                        return Ok(RegisteredAgent::LegacyNode { pid: record.pid });
+                        return Ok(RegisteredAgent::LegacyNode {
+                            pid: record.pid,
+                            process,
+                        });
                     }
                     if is_known_agent_filename(&image) {
                         return Ok(RegisteredAgent::OtherInstallation);

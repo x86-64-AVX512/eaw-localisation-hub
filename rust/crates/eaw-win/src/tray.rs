@@ -251,6 +251,15 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
             result.ok()?
         }
     }
+    // Remove any legacy PowerShell Startup folder shortcut so both mechanisms never coexist.
+    if let Ok(startup) = crate::startup_dir() {
+        let legacy = startup.join("EaW Localisation Hub Agent.lnk");
+        if let Err(err) = std::fs::remove_file(legacy)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            let _ = err;
+        }
+    }
     Ok(())
 }
 /// Ask the tray in this installation to release its image before Setup.

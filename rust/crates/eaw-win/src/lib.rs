@@ -8,7 +8,7 @@ mod local_data;
 mod tcp;
 pub mod tray;
 
-pub use local_data::{UiLanguage, documents_dir, local_data_dir};
+pub use local_data::{UiLanguage, documents_dir, local_data_dir, startup_dir};
 pub use tcp::owns_loopback_listener;
 
 pub fn pick_localisation(

@@ -20,6 +20,10 @@ pub fn documents_dir() -> Result<PathBuf> {
     known_folder(&windows::Win32::UI::Shell::FOLDERID_Documents)
 }
 
+pub fn startup_dir() -> Result<PathBuf> {
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_Startup)
+}
+
 fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
     // SAFETY: The known folder ID is valid, and the returned NUL-terminated path is owned by
     // the caller and freed with CoTaskMemFree after copying its UTF-16 units.
