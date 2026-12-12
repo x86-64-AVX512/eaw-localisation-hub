@@ -710,7 +710,9 @@ impl Room {
                     }
                 } => {
                     disk_check_at = None;
-                    self.check_disk(socket).await?;
+                    if self.check_disk(socket).await? {
+                        disk_check_at = Some(Instant::now() + self.hub.materialise_retry_delay());
+                    }
                 }
                 _ = async {
                     if let Some(flush) = &self.flush {
@@ -801,8 +803,10 @@ impl Room {
                     if self.synced {
                         send(socket, Message::Ping(Vec::new().into())).await?;
                     }
-                    if disk_watch.is_none() || (self.disk_changed && self.disk_resolution.is_none()) {
-                        self.check_disk(socket).await?;
+                    if (disk_watch.is_none() || (self.disk_changed && self.disk_resolution.is_none()))
+                        && self.check_disk(socket).await?
+                    {
+                        disk_check_at = Some(Instant::now() + self.hub.materialise_retry_delay());
                     }
                 }
                 _ = sleep_until(idle) => return Err("Истекло время ожидания документа Hub.".into()),
@@ -810,16 +814,16 @@ impl Room {
         }
     }
 
-    async fn check_disk(&mut self, socket: &mut RoomSocket) -> Result<(), String> {
+    async fn check_disk(&mut self, socket: &mut RoomSocket) -> Result<bool, String> {
         if self.ticket {
-            return Ok(());
+            return Ok(false);
         }
         let disk = match self.disk.read().await {
             Ok(disk) => disk,
             Err(_) => {
                 // Transient read failure (e.g. exclusive file lock on Windows) is NOT
                 // a confirmed external edit: preserve pending materialisation / merge
-                // state and keep a retry timer armed instead of dropping them.
+                // state and ask the caller to reschedule check_disk() regardless of disk_changed.
                 if self.disk_changed
                     && self.disk_merge.is_none()
                     && self.disk_merge_retry_at.is_none()
@@ -829,7 +833,7 @@ impl Room {
                     self.disk_merge_retry_at =
                         Some(tokio::time::Instant::now() + self.hub.disk_merge_timeout());
                 }
-                return Ok(());
+                return Ok(true);
             }
         };
         let changed = self.baseline.as_deref() != Some(disk.as_str());
@@ -869,7 +873,7 @@ impl Room {
         } else if self.disk_resolution.is_none() && self.pending_projection.is_none() {
             self.request_disk_merge(socket, disk).await?;
         }
-        Ok(())
+        Ok(false)
     }
 
     fn attach(&mut self, request: DocumentRequest) {
@@ -1789,7 +1793,18 @@ impl Room {
                                         "Временная ошибка проверки Git при сверке проекции: {error}"
                                     ));
                                 }
-                                CheckoutMatch::Changed => {}
+                                CheckoutMatch::Changed => {
+                                    if !self.hub.checkout_gate().is_closing()
+                                        && self.hub.revision() == self.revision
+                                        && self.hub.workspace() == self.workspace
+                                    {
+                                        self.pending_projection = Some(pending);
+                                        return Err(
+                                            "Состояние Git checkout временно не совпадает; переподключение для сверки."
+                                                .into(),
+                                        );
+                                    }
+                                }
                             }
                         }
                         if pending.from_disk_merge {
@@ -2312,7 +2327,16 @@ impl Room {
         }
         match self.checkout_matches_room().await {
             CheckoutMatch::Current => {}
-            CheckoutMatch::Changed => return Ok(()),
+            CheckoutMatch::Changed => {
+                if !self.hub.checkout_gate().is_closing()
+                    && self.hub.revision() == self.revision
+                    && self.hub.workspace() == self.workspace
+                {
+                    self.disk_merge_retry_at =
+                        Some(tokio::time::Instant::now() + self.hub.disk_merge_timeout());
+                }
+                return Ok(());
+            }
             CheckoutMatch::TransientError(error) => {
                 return Err(format!(
                     "Временная ошибка проверки Git при применении сверки файла: {error}"
