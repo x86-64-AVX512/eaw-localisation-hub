@@ -46,3 +46,65 @@ pub fn pick_localisation(
     let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
     Ok(Some(std::ffi::OsString::from_wide(&buffer[..len]).into()))
 }
+
+pub fn pick_folder(
+    initial: Option<&std::path::Path>,
+    title: &str,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+        IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    };
+    use windows::core::HSTRING;
+
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            // SAFETY: created only after a successful CoInitializeEx on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    let io_err = |err: windows::core::Error| std::io::Error::other(err.to_string());
+    // SAFETY: STA apartment is initialized and balanced on this thread. All COM objects
+    // and shell strings are released before CoUninitialize runs in Drop.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(io_err)?;
+        let _apt = Apartment;
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(io_err)?;
+        let opts = dialog.GetOptions().map_err(io_err)?;
+        dialog
+            .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)
+            .map_err(io_err)?;
+        dialog.SetTitle(&HSTRING::from(title)).map_err(io_err)?;
+        if let Some(dir) = initial
+            && dir.is_dir()
+            && let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(
+                &HSTRING::from(dir.as_os_str()),
+                None,
+            )
+        {
+            let _ = dialog.SetFolder(&folder);
+        }
+        match dialog.Show(None) {
+            Ok(()) => {}
+            Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+            Err(err) => return Err(io_err(err)),
+        }
+        let item = dialog.GetResult().map_err(io_err)?;
+        let ptr = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(io_err)?;
+        let path = OsString::from_wide(ptr.as_wide());
+        CoTaskMemFree(Some(ptr.0.cast()));
+        Ok(Some(path.into()))
+    }
+}

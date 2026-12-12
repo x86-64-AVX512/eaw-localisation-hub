@@ -29,7 +29,7 @@ fn run() -> u8 {
 
     let data = local_data_dir().ok();
     let language = UiLanguage::load(data.as_deref());
-    let title = window::title(language, false);
+    let title = window::title(language, launch::WindowKind::Review);
     let mut args = std::env::args_os().skip(1);
     let Some(argument) = args.next().filter(|_| args.next().is_none()) else {
         window::message(

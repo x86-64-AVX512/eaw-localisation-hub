@@ -223,6 +223,30 @@ pub fn run(labels: &[String], mut handler: impl FnMut(Event) -> Reply) -> Result
     }
 }
 
+pub fn is_autostart_enabled() -> bool {
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let name = w!("EaWLocalisationHubAgent");
+    let mut size = 0u32;
+    // SAFETY: probing value existence with NULL output buffer and initialized size.
+    let reg_present = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+    } == ERROR_SUCCESS
+        && size > 2;
+    if reg_present {
+        return true;
+    }
+    crate::startup_dir()
+        .is_ok_and(|startup| startup.join("EaW Localisation Hub Agent.lnk").is_file())
+}
+
 pub fn set_autostart(enabled: bool) -> Result<()> {
     let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     let name = w!("EaWLocalisationHubAgent");

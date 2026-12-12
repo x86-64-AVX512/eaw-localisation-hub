@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 use zeroize::Zeroizing;
 
-use crate::launch::Launch;
+use crate::launch::{Launch, WindowKind};
 use crate::{singleton, webview};
 
 const CLASS: PCWSTR = w!("EaWLocalisationHubReviewWindow");
@@ -147,7 +147,7 @@ impl Review {
         self.exit_code.set(1);
         message(
             self.hwnd(),
-            title(self.language, self.launch.english()),
+            title(self.language, self.launch.kind()),
             text,
             MB_ICONERROR,
         );
@@ -170,17 +170,24 @@ impl Review {
     }
 }
 
-pub(crate) fn title(language: UiLanguage, english_original: bool) -> &'static str {
-    if english_original {
-        language.choose(
+pub(crate) fn title(language: UiLanguage, kind: WindowKind) -> &'static str {
+    match kind {
+        WindowKind::EnglishOriginal => language.choose(
             "EaW Localisation Hub – English original",
             "EaW Localisation Hub – Английский оригинал",
-        )
-    } else {
-        language.choose(
+        ),
+        WindowKind::ControlPanel => language.choose(
+            "EaW Localisation Hub – Control Panel",
+            "EaW Localisation Hub – Панель управления",
+        ),
+        WindowKind::Deployer => language.choose(
+            "EaW Localisation Hub – Deployer",
+            "EaW Localisation Hub – Развёртывание сервера",
+        ),
+        WindowKind::Review => language.choose(
             "EaW Localisation Hub – Review",
             "EaW Localisation Hub – Рецензирование",
-        )
+        ),
     }
 }
 
@@ -205,7 +212,7 @@ pub(crate) fn run(
     language: UiLanguage,
     property: Option<HSTRING>,
 ) -> u8 {
-    let window_title = HSTRING::from(title(language, launch.english()));
+    let window_title = HSTRING::from(title(language, launch.kind()));
     let state = Rc::new(Review {
         url: RefCell::new(launch.url(None)),
         launch,
@@ -293,7 +300,7 @@ fn create_window(state: &Rc<Review>, title: &HSTRING) -> Result<HWND, u8> {
             size_of::<BOOL>() as u32,
         );
         let dpi = GetDpiForWindow(window).max(96);
-        let bounds = initial_bounds(work, dpi);
+        let bounds = initial_bounds(work, dpi, state.launch.kind());
         let _ = SetWindowPos(
             window,
             None,
@@ -330,11 +337,16 @@ fn work_area() -> RECT {
     }
 }
 
-fn initial_bounds(work: RECT, dpi: u32) -> RECT {
+fn initial_bounds(work: RECT, dpi: u32, kind: WindowKind) -> RECT {
     let (width, height) = (work.right - work.left, work.bottom - work.top);
     let scaled = |size| size * dpi as i32 / 96;
-    let target_width = (width * 9 / 10).min(scaled(1500));
-    let target_height = (height * 9 / 10).min(scaled(900));
+    let (max_w, max_h) = match kind {
+        WindowKind::ControlPanel => (1040, 760),
+        WindowKind::Deployer => (760, 720),
+        WindowKind::Review | WindowKind::EnglishOriginal => (1500, 900),
+    };
+    let target_width = (width * 9 / 10).min(scaled(max_w));
+    let target_height = (height * 9 / 10).min(scaled(max_h));
     let left = work.left + (width - target_width) / 2;
     let top = work.top + (height - target_height) / 2;
     RECT {
@@ -492,7 +504,7 @@ mod tests {
             bottom: 728,
         };
         assert_eq!(
-            initial_bounds(laptop, 144),
+            initial_bounds(laptop, 144, WindowKind::Review),
             RECT {
                 left: -1298,
                 top: 36,
@@ -507,7 +519,7 @@ mod tests {
             bottom: 2100,
         };
         assert_eq!(
-            initial_bounds(large, 96),
+            initial_bounds(large, 96, WindowKind::Review),
             RECT {
                 left: 1170,
                 top: 600,
@@ -515,5 +527,8 @@ mod tests {
                 bottom: 1500
             }
         );
+        let panel = initial_bounds(large, 96, WindowKind::ControlPanel);
+        assert_eq!(panel.right - panel.left, 1040);
+        assert_eq!(panel.bottom - panel.top, 760);
     }
 }

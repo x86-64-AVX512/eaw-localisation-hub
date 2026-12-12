@@ -48,6 +48,14 @@ fn decimal<T: std::str::FromStr>(input: &str) -> Option<T> {
     input.parse().ok()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WindowKind {
+    Review,
+    EnglishOriginal,
+    ControlPanel,
+    Deployer,
+}
+
 pub(crate) struct Launch {
     origin: Origin,
     token: Zeroizing<String>,
@@ -86,6 +94,15 @@ impl Launch {
 
     pub(crate) fn english(&self) -> bool {
         english(&self.fragment)
+    }
+
+    pub(crate) fn kind(&self) -> WindowKind {
+        match parameter(&self.fragment, "panel") {
+            Some("control") => WindowKind::ControlPanel,
+            Some("deployer") => WindowKind::Deployer,
+            _ if self.english() => WindowKind::EnglishOriginal,
+            _ => WindowKind::Review,
+        }
     }
 
     pub(crate) fn url(&self, navigation: Option<(u64, &str)>) -> Zeroizing<String> {
@@ -194,7 +211,8 @@ fn valid_fragment(fragment: &str) -> bool {
     fragment
         .bytes()
         .all(|b| (b'!'..=b'~').contains(&b) && b != b'#')
-        && parameter(fragment, "path").is_some_and(|path| !path.is_empty())
+        && (parameter(fragment, "path").is_some_and(|path| !path.is_empty())
+            || matches!(parameter(fragment, "panel"), Some("control" | "deployer")))
 }
 
 fn english(fragment: &str) -> bool {
@@ -233,6 +251,7 @@ mod tests {
         for fragment in [
             "path=",
             "ticket=123",
+            "panel=unknown",
             "path=bad path",
             "path=bad#path",
             "path=текст",
@@ -242,6 +261,18 @@ mod tests {
                 "{fragment}"
             );
         }
+        assert_eq!(
+            Launch::parse(&input(LOOPBACK, "panel=control"))
+                .unwrap()
+                .kind(),
+            WindowKind::ControlPanel
+        );
+        assert_eq!(
+            Launch::parse(&input(LOOPBACK, "panel=deployer"))
+                .unwrap()
+                .kind(),
+            WindowKind::Deployer
+        );
         assert!(Launch::parse(&input(LOOPBACK, PATH).replacen("token=a", "token=+", 1)).is_none());
         assert!(
             Launch::parse(&input(LOOPBACK, PATH).replacen("/#token=", "/?q=1#token=", 1)).is_none()

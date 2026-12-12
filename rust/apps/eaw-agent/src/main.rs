@@ -55,6 +55,15 @@ async fn main() -> ExitCode {
                     }
                 };
             }
+            "panel" => {
+                return match eaw_agent::panel_server::run(&argv[1..]).await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             "backup-run" | "backup-schedule" | "install-codex" => {
                 let result = if first == "install-codex" {
                     eaw_agent::install_codex(&argv[1..])

@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>EaW Localisation Hub</title>
+    <link rel="stylesheet" href="/panel.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <h1 id="app-title">EaW Localisation Hub</h1>
+          <span id="app-version" class="badge"></span>
+        </div>
+        <div class="topbar-meta">
+          <span id="agent-pill" class="pill pill-muted"></span>
+          <label class="lang-switch">
+            <span data-i18n="langLabel">Язык</span>
+            <select id="language-select">
+              <option value="auto" data-i18n="langAuto">Авто</option>
+              <option value="ru">Русский</option>
+              <option value="en">English</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="agent" role="tab" data-i18n="tabAgent">Agent и настройки</button>
+        <button class="tab" data-tab="account" role="tab" data-i18n="tabAccount">Аккаунт</button>
+        <button class="tab" data-tab="git" role="tab" data-i18n="tabGit">Git-синхронизация</button>
+        <button class="tab" data-tab="cli" role="tab" data-i18n="tabCli">Доступ CLI</button>
+        <button class="tab" data-tab="updates" role="tab" data-i18n="tabUpdates">Обновления</button>
+      </nav>
+
+      <div id="status-banner" class="banner hidden" role="status"></div>
+
+      <main class="content">
+        <!-- TAB: AGENT & SETTINGS -->
+        <section class="panel active" id="tab-agent">
+          <div class="card">
+            <h2 data-i18n="agentSettingsHeading">Настройки Desktop Agent</h2>
+            <div class="form-grid">
+              <label for="cfg-server" data-i18n="serverUrl">Сервер Hub</label>
+              <input id="cfg-server" type="text" placeholder="wss://eawhub.mooo.com:10443" />
+
+              <label for="cfg-repo" data-i18n="repoPath">Репозиторий EaW</label>
+              <div class="input-row">
+                <input id="cfg-repo" type="text" />
+                <button id="btn-pick-repo" type="button" class="btn-secondary" data-i18n="browse">Обзор…</button>
+              </div>
+
+              <label for="cfg-user" data-i18n="displayName">Имя пользователя</label>
+              <input id="cfg-user" type="text" />
+
+              <label for="cfg-color" data-i18n="cursorColor">Цвет курсора</label>
+              <div class="input-row">
+                <input id="cfg-color-picker" type="color" value="#6aa9ff" class="color-swatch" />
+                <input id="cfg-color" type="text" value="#6aa9ff" />
+              </div>
+            </div>
+
+            <div class="checks">
+              <label class="check-row">
+                <input id="cfg-autostart" type="checkbox" />
+                <span data-i18n="autostartLabel">Запускать Agent автоматически при входе в Windows</span>
+              </label>
+              <label class="check-row">
+                <input id="cfg-keep-tray" type="checkbox" />
+                <span data-i18n="keepTrayLabel">Оставлять в области уведомлений (трее)</span>
+              </label>
+            </div>
+
+            <div class="actions">
+              <button id="btn-save-config" type="button" class="btn-secondary" data-i18n="saveConfig">Сохранить настройки</button>
+              <button id="btn-agent-start" type="button" class="btn-primary" data-i18n="startAgent">Запустить Agent</button>
+              <button id="btn-agent-stop" type="button" class="btn-danger" data-i18n="stopAgent">Остановить Agent</button>
+              <button id="btn-open-review" type="button" class="btn-secondary" data-i18n="openReview">Открыть Review</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="diagnosticsHeading">Состояние и инструменты</h2>
+            <div class="kv-grid">
+              <span class="kv-label" data-i18n="agentStateLabel">Desktop Agent</span>
+              <span id="diag-agent">—</span>
+              <span class="kv-label" data-i18n="codexStateLabel">Codex CLI</span>
+              <span id="diag-codex">—</span>
+            </div>
+            <div class="actions">
+              <button id="btn-refresh-state" type="button" class="btn-secondary" data-i18n="refresh">Обновить</button>
+              <button id="btn-install-codex" type="button" class="btn-secondary" data-i18n="installCodex">Установить Codex CLI</button>
+              <button id="btn-load-logs" type="button" class="btn-secondary" data-i18n="showLogs">Показать логи</button>
+            </div>
+            <pre id="agent-logs" class="log-box hidden"></pre>
+          </div>
+        </section>
+
+        <!-- TAB: ACCOUNT -->
+        <section class="panel" id="tab-account">
+          <div class="card">
+            <h2 data-i18n="accountHeading">Учётная запись Hub</h2>
+            <div id="account-summary" class="info-box"></div>
+
+            <div class="form-grid">
+              <label for="acc-name" data-i18n="displayName">Имя пользователя</label>
+              <input id="acc-name" type="text" autocomplete="username" />
+
+              <label for="acc-password" data-i18n="password">Пароль</label>
+              <input id="acc-password" type="password" autocomplete="current-password" />
+
+              <label for="acc-code" data-i18n="inviteOrRecovery">Код приглашения / восстановления</label>
+              <input id="acc-code" type="text" />
+            </div>
+
+            <div class="actions">
+              <button id="btn-login" type="button" class="btn-primary" data-i18n="login">Войти</button>
+              <button id="btn-redeem" type="button" class="btn-secondary" data-i18n="redeemInvite">Зарегистрироваться по приглашению</button>
+              <button id="btn-recover-password" type="button" class="btn-secondary" data-i18n="recoverPassword">Восстановить пароль</button>
+              <button id="btn-check-me" type="button" class="btn-secondary" data-i18n="checkAccount">Проверить вход</button>
+              <button id="btn-logout" type="button" class="btn-danger" data-i18n="logout">Выйти</button>
+            </div>
+
+            <div id="recovery-box" class="recovery-box hidden">
+              <p data-i18n="recoveryPrompt">Сохраните одноразовый код восстановления в надёжном месте и подтвердите:</p>
+              <code id="recovery-code-value" class="code-pill"></code>
+              <div class="actions">
+                <button id="btn-copy-recovery" type="button" class="btn-secondary" data-i18n="copy">Скопировать</button>
+                <button id="btn-confirm-recovery" type="button" class="btn-primary" data-i18n="confirmRecovery">Подтвердить сохранение</button>
+                <button id="btn-discard-recovery" type="button" class="btn-danger" data-i18n="discardRecovery">Отменить код</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="changePasswordHeading">Смена пароля</h2>
+            <div class="form-grid">
+              <label for="pw-current" data-i18n="currentPassword">Текущий пароль</label>
+              <input id="pw-current" type="password" autocomplete="current-password" />
+
+              <label for="pw-next" data-i18n="newPassword">Новый пароль</label>
+              <input id="pw-next" type="password" autocomplete="new-password" />
+            </div>
+            <div class="actions">
+              <button id="btn-change-password" type="button" class="btn-secondary" data-i18n="changePassword">Сменить пароль</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB: GIT SYNC -->
+        <section class="panel" id="tab-git">
+          <div class="card">
+            <h2 data-i18n="gitSyncHeading">Git-синхронизация репозитория</h2>
+            <div id="git-sync-status" class="info-box"></div>
+            <div class="actions">
+              <button id="btn-git-check" type="button" class="btn-secondary" data-i18n="gitCheckNow">Проверить коммиты</button>
+              <button id="btn-git-update" type="button" class="btn-primary" data-i18n="gitUpdateNow">Обновить ветку (fast-forward)</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="gitSyncSettingsHeading">Параметры автосинхронизации</h2>
+            <div class="checks">
+              <label class="check-row">
+                <input id="git-autofetch" type="checkbox" />
+                <span data-i18n="gitAutoFetch">Автоматически проверять новые коммиты (git fetch)</span>
+              </label>
+              <label class="check-row">
+                <input id="git-autopull" type="checkbox" />
+                <span data-i18n="gitAutoPull">Автоматически обновлять текущую ветку (только fast-forward)</span>
+              </label>
+              <label class="check-row">
+                <input id="git-sound" type="checkbox" />
+                <span data-i18n="gitSound">Звуковой сигнал при блокировке обновления</span>
+              </label>
+              <label class="check-row">
+                <input id="git-flash" type="checkbox" />
+                <span data-i18n="gitFlash">Мигание окна при блокировке обновления</span>
+              </label>
+              <label class="check-row">
+                <input id="git-notify" type="checkbox" />
+                <span data-i18n="gitNotify">Уведомление Windows о блокировке обновления</span>
+              </label>
+            </div>
+            <div class="form-grid compact">
+              <label for="git-interval" data-i18n="gitInterval">Интервал проверки (мин.)</label>
+              <select id="git-interval">
+                <option value="1">1</option>
+                <option value="5">5</option>
+                <option value="10">10</option>
+                <option value="15">15</option>
+                <option value="30">30</option>
+              </select>
+            </div>
+            <p class="muted" data-i18n="gitSafetyNote">
+              При локальных изменениях, конфликтах или неподтверждённых правках Review ветка не меняется. Никаких reset, stash, rebase, коммитов и push.
+            </p>
+            <div class="actions">
+              <button id="btn-git-save" type="button" class="btn-primary" data-i18n="save">Сохранить</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB: CLI ACCESS -->
+        <section class="panel" id="tab-cli">
+          <div class="card">
+            <h2 data-i18n="cliHeading">Доступ CLI (eaw-hub)</h2>
+            <div class="form-grid compact">
+              <label for="cli-mode" data-i18n="cliMode">Режим CLI</label>
+              <div class="input-row">
+                <select id="cli-mode">
+                  <option value="off" data-i18n="cliOff">Выключено</option>
+                  <option value="read" data-i18n="cliRead">Только чтение</option>
+                  <option value="write" data-i18n="cliWrite">Чтение и изменения</option>
+                </select>
+                <button id="btn-cli-apply-mode" type="button" class="btn-secondary" data-i18n="apply">Применить</button>
+              </div>
+
+              <label for="cli-label" data-i18n="cliGrantName">Название токена</label>
+              <input id="cli-label" type="text" value="Agent" maxlength="80" />
+
+              <label for="cli-ttl" data-i18n="cliGrantTtl">Срок (минут)</label>
+              <select id="cli-ttl">
+                <option value="15">15</option>
+                <option value="60">60</option>
+                <option value="240">240</option>
+              </select>
+            </div>
+
+            <div class="actions">
+              <button id="btn-cli-issue" type="button" class="btn-primary" data-i18n="cliIssue">Выдать доступ</button>
+              <button id="btn-cli-refresh" type="button" class="btn-secondary" data-i18n="refresh">Обновить</button>
+            </div>
+
+            <div id="cli-token-box" class="recovery-box hidden">
+              <p data-i18n="cliTokenHint">Одноразовый токен CLI (скопируйте и передайте нужному инструменту):</p>
+              <code id="cli-token-value" class="code-pill"></code>
+              <div class="actions">
+                <button id="btn-cli-copy" type="button" class="btn-secondary" data-i18n="copy">Скопировать</button>
+              </div>
+            </div>
+
+            <div id="cli-grants-list" class="list-box"></div>
+          </div>
+        </section>
+
+        <!-- TAB: UPDATES -->
+        <section class="panel" id="tab-updates">
+          <div class="card">
+            <h2 data-i18n="updatesHeading">Обновление клиента</h2>
+            <div id="update-summary" class="info-box"></div>
+            <div class="progress-wrap hidden" id="update-progress-wrap">
+              <div class="progress-bar">
+                <div class="progress-fill" id="update-progress-fill"></div>
+              </div>
+              <span id="update-progress-text" class="muted"></span>
+            </div>
+            <div class="actions">
+              <button id="btn-update-check" type="button" class="btn-secondary" data-i18n="updateCheck">Проверить обновления</button>
+              <button id="btn-update-install" type="button" class="btn-primary" data-i18n="updateInstall">Скачать и установить</button>
+              <button id="btn-update-cancel" type="button" class="btn-danger hidden" data-i18n="cancel">Отменить</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="/panel.js"></script>
+  </body>
+</html>

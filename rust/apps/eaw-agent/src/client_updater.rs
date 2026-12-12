@@ -441,8 +441,9 @@ async fn update(
         &mut stopped,
     )
     .await;
+    let owner_exited = owner.is_some_and(|p| p.wait(0).unwrap_or(false));
     finish_update(status, installed_version, result, || {
-        if stopped && root.join("scripts/start-agent-ui.ps1").is_file() {
+        if (stopped || owner_exited) && root.join("scripts/start-agent-ui.ps1").is_file() {
             desktop_commands::settings(root, &["-AfterUpdate"])?;
         }
         Ok(())
@@ -546,7 +547,10 @@ async fn perform_update(
     // or sees the closed event and reports an error.
     let cancelled_late = {
         let _cancel_lock = match status.operation_id {
-            Some(op_id) => MutexGuard::acquire_timeout(&cancel_lock_name(op_id), 5000)?,
+            Some(op_id) => Some(
+                MutexGuard::acquire_timeout(&cancel_lock_name(op_id), 5000)?
+                    .ok_or("Timed out waiting for cancellation lock")?,
+            ),
             None => None,
         };
         let was_signaled = cancel_event.as_ref().is_some_and(NamedEvent::is_signaled);
@@ -780,6 +784,10 @@ pub async fn run(args: &[String]) -> Result<()> {
                 return Err("Update worker did not initialize in time".into());
             }
         }
+        if child.try_wait()?.is_some() {
+            let _ = fs::remove_file(&copy);
+            return Err("Update worker exited before starting".into());
+        }
         go_ev.set()?;
         if json {
             let status = Status {
@@ -792,6 +800,12 @@ pub async fn run(args: &[String]) -> Result<()> {
         }
         return Ok(());
     }
+    let status = Status {
+        state: &state,
+        install,
+        json,
+        operation_id,
+    };
     // Open the worker's own handle to the cancel event BEFORE completing the two-way
     // handshake with the parent so ownership is continuous and timed-out workers abort.
     let cancel_event = if let Some(op_id) = operation_id {
@@ -800,19 +814,18 @@ pub async fn run(args: &[String]) -> Result<()> {
             let Some(go_ev) = NamedEvent::open_wait(&go_event_name(op_id))? else {
                 return Err("Update parent timed out before handshake".into());
             };
-            if !NamedEvent::signal_existing(&ready_event_name(op_id))? || !go_ev.wait_ms(5000)? {
-                return Err("Update parent did not confirm start".into());
+            if !NamedEvent::signal_existing(&ready_event_name(op_id))? {
+                return Err("Update parent timed out before handshake".into());
+            }
+            if !go_ev.wait_ms(5000)? {
+                let msg = "Update parent did not confirm start";
+                status.report_isolated_error(msg, "");
+                return Err(msg.into());
             }
         }
         Some(ev)
     } else {
         None
-    };
-    let status = Status {
-        state: &state,
-        install,
-        json,
-        operation_id,
     };
     let Some(_mutex) = MutexGuard::acquire(r"Local\EaWHubClientUpdater")? else {
         let msg = "Updater already running";
