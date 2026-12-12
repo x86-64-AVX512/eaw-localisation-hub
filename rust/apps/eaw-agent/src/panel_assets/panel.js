@@ -4,35 +4,41 @@ const I18N = {
     langAuto: 'Авто',
     tabAgent: 'Agent и настройки',
     tabAccount: 'Аккаунт',
-    tabGit: 'Git-синхронизация',
+    tabGit: 'Настройки Git',
     tabCli: 'Доступ CLI',
     tabUpdates: 'Обновления',
-    agentSettingsHeading: 'Настройки Desktop Agent',
-    serverUrl: 'Сервер Hub',
+    agentSettingsHeading: 'Настройка Desktop Agent',
+    serverUrl: 'Сервер WebSocket',
     repoPath: 'Репозиторий EaW',
     browse: 'Обзор…',
-    displayName: 'Имя пользователя',
-    cursorColor: 'Цвет курсора',
-    autostartLabel: 'Запускать Agent автоматически при входе в Windows',
-    keepTrayLabel: 'Оставлять в области уведомлений (трее)',
+    displayName: 'Имя участника',
+    cursorColor: 'Цвет',
+    autostartLabel: 'Запускать Agent вместе с Windows',
+    keepTrayLabel: 'После закрытия оставлять в области уведомлений',
     saveConfig: 'Сохранить настройки',
     startAgent: 'Запустить Agent',
     stopAgent: 'Остановить Agent',
-    openReview: 'Открыть Review',
-    diagnosticsHeading: 'Состояние и инструменты',
-    agentStateLabel: 'Desktop Agent',
-    codexStateLabel: 'Codex CLI',
-    refresh: 'Обновить',
+    openReview: 'Запустить Review',
+    statusHeading: 'Состояние',
+    updateClientBtn: 'Обновить клиент…',
+    checkNow: 'Проверить сейчас',
     installCodex: 'Установить Codex CLI',
     showLogs: 'Показать логи',
+    gitCardHeading: 'Git – текущая ветка репозитория (не обновление клиента)',
+    gitCheckAgain: 'Проверить снова',
+    gitUpdateRepoNow: 'Обновить репозиторий сейчас',
+    gitSettingsBtn: 'Настройки Git…',
     accountHeading: 'Учётная запись Hub',
+    passwordWarning:
+      'ВАЖНО: придумайте отдельный пароль только для этого сервера. Не используйте пароль от GitHub, Discord, почты, банка или любого другого сайта.',
     password: 'Пароль',
-    inviteOrRecovery: 'Код приглашения / восстановления',
-    login: 'Войти',
+    passwordConfirm: 'Повтор нового пароля',
+    inviteOrRecovery: 'Приглашение / код восстановления',
+    login: 'Войти по паролю',
     redeemInvite: 'Регистрация по приглашению',
-    recoverPassword: 'Восстановить пароль',
+    recoverPassword: 'Восстановить по коду',
     checkAccount: 'Проверить вход',
-    logout: 'Выйти',
+    logout: 'Выйти и удалить токен',
     recoveryPrompt: 'Сохраните одноразовый код восстановления в надёжном месте и подтвердите:',
     copy: 'Скопировать',
     confirmRecovery: 'Подтвердить сохранение',
@@ -40,11 +46,8 @@ const I18N = {
     changePasswordHeading: 'Смена пароля',
     currentPassword: 'Текущий пароль',
     newPassword: 'Новый пароль',
-    changePassword: 'Сменить пароль',
-    gitSyncHeading: 'Git-синхронизация репозитория',
-    gitCheckNow: 'Проверить коммиты',
-    gitUpdateNow: 'Обновить ветку (fast-forward)',
-    gitSyncSettingsHeading: 'Параметры автосинхронизации',
+    changePassword: 'Изменить мой пароль',
+    gitSyncSettingsHeading: 'Git – настройки для выбранного репозитория',
     gitAutoFetch: 'Автоматически проверять новые коммиты (git fetch)',
     gitAutoPull: 'Автоматически обновлять текущую ветку (только fast-forward)',
     gitSound: 'Звуковой сигнал при блокировке обновления',
@@ -68,16 +71,48 @@ const I18N = {
     updateCheck: 'Проверить обновления',
     updateInstall: 'Скачать и установить',
     cancel: 'Отменить',
-    agentRunning: 'Agent работает',
-    agentStopped: 'Agent остановлен',
-    agentOther: 'Запущен из другой установки',
-    codexInstalled: 'Установлен',
-    codexMissing: 'Не найден',
+    agentRunning: 'Agent: запущен',
+    agentStopped: 'Agent: остановлен',
+    agentOther: 'Agent: другая установка',
+    serverChecking: 'Сервер: проверка…',
+    serverAvailable: 'Сервер: доступен',
+    serverUnavailable: 'Сервер: недоступен',
+    tokenChecking: 'Токен: проверка…',
+    tokenValid: 'Токен: действует',
+    tokenTempPassword: 'Токен: действует; смените временный пароль',
+    tokenMissing: 'Токен: отсутствует',
+    tokenExpired: 'Токен: истёк или отозван – войдите снова',
+    tokenUnknown: 'Токен: состояние неизвестно',
+    versionActual: 'Версия актуальна',
+    versionUpdateAvailable: 'Доступно обновление',
+    versionServerNeedsUpdate: 'Сервер требует обновления',
+    versionProtocolMismatch: 'Протокол несовместим',
+    versionUnchecked: 'Обновление не проверено',
+    checkedLabel: 'Проверка',
+    confirmedLabel: 'Токен подтверждён',
+    codexInstalled: 'Codex CLI: установлен',
+    codexMissing: 'Codex CLI: не найден',
+    gitAutoFetchOn: 'Авто-fetch: вкл.',
+    gitAutoFetchOff: 'Авто-fetch: выкл.',
+    gitAutoPullOn: 'автообновление ветки: вкл.',
+    gitAutoPullOff: 'автообновление ветки: выкл.',
+    gitNewCommits: 'новых коммитов',
+    gitLastCheck: 'Последняя проверка',
+    gitNeverChecked: 'ещё не было',
+    gitCheckingNow: 'Проверка выполняется…',
+    gitUpdatingNow: 'Обновление выполняется…',
+    gitAutoOff: 'Автопроверка выключена.',
+    gitSchedulePending: 'Расписание пока недоступно.',
+    gitNextIn: 'Следующая через',
+    gitNextSoon: 'Следующая: скоро…',
+    gitStartAgentHint: 'Запустите Agent для отслеживания ветки Git.',
+    gitPickRepoHint: 'Выберите корректный репозиторий EaW.',
+    passwordMismatch: 'Пароль и подтверждение пароля не совпадают.',
     revoke: 'Отозвать',
     noGrants: 'Активных токенов CLI нет.',
     cliNeedsAgent: 'Запустите Desktop Agent, чтобы управлять доступом CLI.',
     accountSignedOut: 'Токен входа для выбранного сервера не сохранён.',
-    accountHasToken: 'Токен входа сохранён в Windows Credential Manager. Нажмите «Проверить вход» для сверки с сервером.',
+    accountHasToken: 'Токен входа сохранён в Windows Credential Manager.',
     updateIdle: 'Нажмите «Проверить обновления», чтобы сверить версию с GitHub Releases.',
     copied: 'Скопировано в буфер обмена.',
   },
@@ -86,35 +121,41 @@ const I18N = {
     langAuto: 'Auto',
     tabAgent: 'Agent & Settings',
     tabAccount: 'Account',
-    tabGit: 'Git Sync',
+    tabGit: 'Git Settings',
     tabCli: 'CLI Access',
     tabUpdates: 'Updates',
     agentSettingsHeading: 'Desktop Agent Settings',
-    serverUrl: 'Hub Server',
+    serverUrl: 'WebSocket Server',
     repoPath: 'EaW Repository',
     browse: 'Browse…',
     displayName: 'Display name',
-    cursorColor: 'Cursor color',
-    autostartLabel: 'Start Agent automatically on Windows sign-in',
-    keepTrayLabel: 'Keep running in the notification area (tray)',
+    cursorColor: 'Color',
+    autostartLabel: 'Start Agent with Windows',
+    keepTrayLabel: 'Keep running in the notification area after closing',
     saveConfig: 'Save settings',
     startAgent: 'Start Agent',
     stopAgent: 'Stop Agent',
     openReview: 'Open Review',
-    diagnosticsHeading: 'Status & Tools',
-    agentStateLabel: 'Desktop Agent',
-    codexStateLabel: 'Codex CLI',
-    refresh: 'Refresh',
+    statusHeading: 'Status',
+    updateClientBtn: 'Update client…',
+    checkNow: 'Check now',
     installCodex: 'Install Codex CLI',
     showLogs: 'Show logs',
+    gitCardHeading: 'Git – current repository branch (not client updates)',
+    gitCheckAgain: 'Check again',
+    gitUpdateRepoNow: 'Update repository now',
+    gitSettingsBtn: 'Git settings…',
     accountHeading: 'Hub Account',
+    passwordWarning:
+      'IMPORTANT: create a separate password only for this server. Do not reuse passwords from GitHub, Discord, email, banking, or any other site.',
     password: 'Password',
+    passwordConfirm: 'Confirm new password',
     inviteOrRecovery: 'Invite / recovery code',
-    login: 'Sign in',
+    login: 'Sign in with password',
     redeemInvite: 'Register with invite',
-    recoverPassword: 'Recover password',
+    recoverPassword: 'Recover with code',
     checkAccount: 'Verify sign-in',
-    logout: 'Sign out',
+    logout: 'Sign out & remove token',
     recoveryPrompt: 'Save this one-time recovery code in a safe place and confirm:',
     copy: 'Copy',
     confirmRecovery: 'Confirm saved',
@@ -122,11 +163,8 @@ const I18N = {
     changePasswordHeading: 'Change Password',
     currentPassword: 'Current password',
     newPassword: 'New password',
-    changePassword: 'Change password',
-    gitSyncHeading: 'Repository Git Sync',
-    gitCheckNow: 'Check commits',
-    gitUpdateNow: 'Update branch (fast-forward)',
-    gitSyncSettingsHeading: 'Automatic Sync Settings',
+    changePassword: 'Change my password',
+    gitSyncSettingsHeading: 'Git – settings for selected repository',
     gitAutoFetch: 'Automatically check for new commits (git fetch)',
     gitAutoPull: 'Automatically update current branch (fast-forward only)',
     gitSound: 'Play sound when update is blocked',
@@ -150,16 +188,48 @@ const I18N = {
     updateCheck: 'Check for updates',
     updateInstall: 'Download and install',
     cancel: 'Cancel',
-    agentRunning: 'Agent running',
-    agentStopped: 'Agent stopped',
-    agentOther: 'Running from another installation',
-    codexInstalled: 'Installed',
-    codexMissing: 'Not found',
+    agentRunning: 'Agent: running',
+    agentStopped: 'Agent: stopped',
+    agentOther: 'Agent: other installation',
+    serverChecking: 'Server: checking…',
+    serverAvailable: 'Server: reachable',
+    serverUnavailable: 'Server: unreachable',
+    tokenChecking: 'Token: checking…',
+    tokenValid: 'Token: valid',
+    tokenTempPassword: 'Token: valid; change your temporary password',
+    tokenMissing: 'Token: missing',
+    tokenExpired: 'Token: expired or revoked – sign in again',
+    tokenUnknown: 'Token: status unknown',
+    versionActual: 'Up to date',
+    versionUpdateAvailable: 'Update available',
+    versionServerNeedsUpdate: 'Server needs update',
+    versionProtocolMismatch: 'Protocol mismatch',
+    versionUnchecked: 'Update not checked',
+    checkedLabel: 'Checked',
+    confirmedLabel: 'Token confirmed',
+    codexInstalled: 'Codex CLI: installed',
+    codexMissing: 'Codex CLI: not found',
+    gitAutoFetchOn: 'Auto-fetch: on',
+    gitAutoFetchOff: 'Auto-fetch: off',
+    gitAutoPullOn: 'auto-update branch: on',
+    gitAutoPullOff: 'auto-update branch: off',
+    gitNewCommits: 'new commits',
+    gitLastCheck: 'Last check',
+    gitNeverChecked: 'never',
+    gitCheckingNow: 'Checking…',
+    gitUpdatingNow: 'Updating…',
+    gitAutoOff: 'Automatic checks are off.',
+    gitSchedulePending: 'Schedule unavailable yet.',
+    gitNextIn: 'Next in',
+    gitNextSoon: 'Next: soon…',
+    gitStartAgentHint: 'Start Agent to track the Git branch.',
+    gitPickRepoHint: 'Select a valid EaW repository.',
+    passwordMismatch: 'Password and confirmation do not match.',
     revoke: 'Revoke',
     noGrants: 'No active CLI grants.',
     cliNeedsAgent: 'Start Desktop Agent to manage CLI access.',
     accountSignedOut: 'No saved sign-in token for this server.',
-    accountHasToken: 'Sign-in token stored in Windows Credential Manager. Click "Verify sign-in" to confirm with the server.',
+    accountHasToken: 'Sign-in token stored in Windows Credential Manager.',
     updateIdle: 'Click "Check for updates" to query GitHub Releases.',
     copied: 'Copied to clipboard.',
   },
@@ -173,9 +243,13 @@ if (TOKEN) {
 
 let lang = 'ru';
 let currentState = null;
+let lastHealth = null;
+let lastConfirmedAtIso = null;
+let healthChecking = false;
 let pendingRecoveryCode = '';
 let activeUpdateOpId = '';
 let updatePollTimer = null;
+let formHydrated = false;
 
 function t(key) {
   return (I18N[lang] && I18N[lang][key]) || I18N.ru[key] || key;
@@ -189,6 +263,11 @@ function applyI18n() {
   }
 }
 
+function setTone(el, text, tone) {
+  el.textContent = text;
+  el.className = `${el.className.split(' ')[0]} tone-${tone}`;
+}
+
 function setBanner(text, kind = 'ok') {
   const el = document.getElementById('status-banner');
   if (!text) {
@@ -198,6 +277,24 @@ function setBanner(text, kind = 'ok') {
   }
   el.textContent = text;
   el.className = `banner ${kind}`;
+}
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function formatDateTime(iso) {
+  if (!iso) return '–';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '–';
+  return `${pad2(d.getDate())}.${pad2(d.getMonth() + 1)}.${d.getFullYear()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+function formatShortDateTime(iso) {
+  if (!iso) return t('gitNeverChecked');
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return t('gitNeverChecked');
+  return `${pad2(d.getDate())}.${pad2(d.getMonth() + 1)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
 async function api(path, options = {}) {
@@ -238,6 +335,188 @@ function selectTab(name) {
   if (name === 'updates') void refreshUpdateStatus();
 }
 
+function renderHealth() {
+  const serverEl = document.getElementById('st-server');
+  const tokenEl = document.getElementById('st-token');
+  const versionEl = document.getElementById('st-version');
+  const tsEl = document.getElementById('st-timestamps');
+
+  if (!lastHealth) {
+    setTone(serverEl, t('serverChecking'), 'muted');
+    setTone(tokenEl, t('tokenChecking'), 'muted');
+    setTone(
+      versionEl,
+      currentState ? `${t('versionUnchecked')}: ${currentState.version}, EHSP ${currentState.protocol}` : '—',
+      'muted',
+    );
+    tsEl.textContent = '';
+    return;
+  }
+
+  const h = lastHealth;
+  if (h.serverReachable) {
+    setTone(serverEl, `${t('serverAvailable')} (${h.serverVersion || '?'})`, 'ok');
+    if (h.serverProtocol !== h.clientProtocol) {
+      setTone(
+        versionEl,
+        `${t('versionProtocolMismatch')}: ${h.clientProtocol} / ${h.serverProtocol}`,
+        'error',
+      );
+    } else if (h.versionComparison === null || h.versionComparison === undefined) {
+      setTone(versionEl, `${h.clientVersion} / ${h.serverVersion}`, 'warn');
+    } else if (h.versionComparison < 0) {
+      setTone(
+        versionEl,
+        `${t('versionUpdateAvailable')}: ${h.clientVersion} → ${h.serverVersion}`,
+        'warn',
+      );
+    } else if (h.versionComparison > 0) {
+      setTone(
+        versionEl,
+        `${h.clientVersion}; ${t('versionServerNeedsUpdate')} (${h.serverVersion})`,
+        'info',
+      );
+    } else {
+      setTone(
+        versionEl,
+        `${t('versionActual')}: ${h.clientVersion}, EHSP ${h.serverProtocol}`,
+        'ok',
+      );
+    }
+  } else {
+    setTone(serverEl, t('serverUnavailable'), 'error');
+    setTone(versionEl, `${h.clientVersion}; ${t('versionUnchecked')}`, 'warn');
+  }
+
+  switch (h.tokenState) {
+    case 'valid':
+      setTone(
+        tokenEl,
+        `${t('tokenValid')}${h.displayName ? ` (${h.displayName})` : ''}`,
+        'ok',
+      );
+      break;
+    case 'temporary-password':
+      setTone(tokenEl, t('tokenTempPassword'), 'warn');
+      break;
+    case 'missing':
+      setTone(tokenEl, t('tokenMissing'), 'warn');
+      break;
+    case 'expired':
+      setTone(tokenEl, t('tokenExpired'), 'error');
+      break;
+    default:
+      setTone(tokenEl, t('tokenUnknown'), 'warn');
+      break;
+  }
+
+  tsEl.textContent = `${t('checkedLabel')}: ${formatDateTime(h.checkedAt)}\n${t('confirmedLabel')}: ${formatDateTime(lastConfirmedAtIso)}`;
+
+  const accSummary = document.getElementById('account-summary');
+  if (h.tokenState === 'valid' || h.tokenState === 'temporary-password') {
+    const roles = Array.isArray(h.roles) && h.roles.length ? h.roles.join(', ') : 'user';
+    accSummary.textContent = `${h.displayName || ''} (${roles})`;
+  } else if (h.tokenState === 'missing') {
+    accSummary.textContent = t('accountSignedOut');
+  } else if (h.tokenState === 'expired') {
+    accSummary.textContent = t('tokenExpired');
+  }
+}
+
+async function runHealthCheck() {
+  if (healthChecking) return;
+  healthChecking = true;
+  const btn = document.getElementById('btn-check-now');
+  btn.disabled = true;
+  setTone(document.getElementById('st-server'), t('serverChecking'), 'muted');
+  setTone(document.getElementById('st-token'), t('tokenChecking'), 'muted');
+  try {
+    const server = document.getElementById('cfg-server').value.trim();
+    const res = await api('/api/panel/health-check', {
+      method: 'POST',
+      body: { server },
+    });
+    lastHealth = res;
+    if (res.confirmedAt) lastConfirmedAtIso = res.confirmedAt;
+    renderHealth();
+  } catch (err) {
+    setBanner(err.message, 'error');
+  } finally {
+    healthChecking = false;
+    btn.disabled = false;
+  }
+}
+
+function formatGitTiming(st, settings) {
+  const last = formatShortDateTime(st?.checkedAt);
+  let next = t('gitSchedulePending');
+  if (st && (st.stage === 'checking' || st.stage === 'fetching')) {
+    next = t('gitCheckingNow');
+  } else if (st && st.stage === 'updating') {
+    next = t('gitUpdatingNow');
+  } else if (settings && !settings.autoFetch && !settings.autoPull) {
+    next = t('gitAutoOff');
+  } else if (st && st.nextCheckAt) {
+    const targetMs = Date.parse(st.nextCheckAt);
+    if (!Number.isNaN(targetMs)) {
+      const secs = Math.max(0, Math.ceil((targetMs - Date.now()) / 1000));
+      if (secs > 0) {
+        const mins = Math.floor(secs / 60);
+        const rem = secs % 60;
+        next = `${t('gitNextIn')} ${pad2(mins)}:${pad2(rem)}`;
+      } else {
+        next = t('gitNextSoon');
+      }
+    }
+  }
+  return `${t('gitLastCheck')}: ${last} | ${next}`;
+}
+
+function renderGitCard() {
+  const summaryEl = document.getElementById('home-git-summary');
+  const timingEl = document.getElementById('home-git-timing');
+  const checkBtn = document.getElementById('btn-home-git-check');
+  const updateBtn = document.getElementById('btn-home-git-update');
+
+  const cfg = currentState?.config || {};
+  const gitSync = currentState?.gitSync || {};
+  const settings = gitSync.settings || {};
+  const st = gitSync.status || null;
+  const running = Boolean(currentState?.agent?.running);
+
+  const autoLine = `${settings.autoFetch ? t('gitAutoFetchOn') : t('gitAutoFetchOff')}; ${settings.autoPull ? t('gitAutoPullOn') : t('gitAutoPullOff')}`;
+
+  if (!cfg.Repo) {
+    setTone(summaryEl, `${autoLine}\n${t('gitPickRepoHint')}`, 'muted');
+    timingEl.textContent = '';
+    checkBtn.disabled = true;
+    updateBtn.disabled = true;
+    return;
+  }
+  if (!running || !st) {
+    setTone(summaryEl, `${autoLine}\n${t('gitStartAgentHint')}`, 'muted');
+    timingEl.textContent = formatGitTiming(st, settings);
+    checkBtn.disabled = !running;
+    updateBtn.disabled = !running;
+    return;
+  }
+
+  const busy = st.stage === 'checking' || st.stage === 'fetching' || st.stage === 'updating';
+  checkBtn.disabled = busy;
+  updateBtn.disabled = busy;
+
+  const behindPart = typeof st.behind === 'number' ? ` | ${t('gitNewCommits')}: ${st.behind}` : '';
+  const branchLine = `${st.branch || ''}${behindPart}`;
+  const lines = [autoLine, branchLine, st.message || ''].filter(Boolean);
+
+  let tone = 'muted';
+  if (st.stage === 'current' || st.stage === 'updated') tone = 'ok';
+  else if (st.stage === 'blocked' && (st.behind || 0) > 0) tone = 'error';
+  else if (st.stage === 'error' || st.stage === 'blocked') tone = 'warn';
+  setTone(summaryEl, lines.join('\n'), tone);
+  timingEl.textContent = formatGitTiming(st, st.settings || settings);
+}
+
 function renderState(state) {
   currentState = state;
   lang = state.language === 'en' ? 'en' : 'ru';
@@ -247,78 +526,62 @@ function renderState(state) {
   document.getElementById('language-select').value = state.languagePreference || 'auto';
 
   const pill = document.getElementById('agent-pill');
-  const diagAgent = document.getElementById('diag-agent');
+  const stAgent = document.getElementById('st-agent');
   if (state.agent.running) {
-    pill.textContent = `${t('agentRunning')} (PID ${state.agent.pid})`;
+    const label = `${t('agentRunning')} (PID ${state.agent.pid})`;
+    pill.textContent = label;
     pill.className = 'pill pill-ok';
-    diagAgent.textContent = `${state.agent.origin || ''} · ${state.agent.workspace || ''} · ${state.agent.repository || ''}`;
+    setTone(stAgent, label, 'ok');
   } else if (state.agent.otherInstallation) {
     pill.textContent = t('agentOther');
     pill.className = 'pill pill-warn';
-    diagAgent.textContent = t('agentOther');
+    setTone(stAgent, t('agentOther'), 'warn');
   } else {
     pill.textContent = t('agentStopped');
     pill.className = 'pill pill-muted';
-    diagAgent.textContent = t('agentStopped');
+    setTone(stAgent, t('agentStopped'), 'muted');
   }
 
   document.getElementById('btn-agent-start').disabled = state.agent.running || state.agent.otherInstallation;
   document.getElementById('btn-agent-stop').disabled = !state.agent.running;
 
-  const diagCodex = document.getElementById('diag-codex');
-  diagCodex.textContent = state.codex.installed
-    ? `${t('codexInstalled')}: ${state.codex.path}`
+  const stCodex = document.getElementById('st-codex');
+  stCodex.textContent = state.codex.installed
+    ? `${t('codexInstalled')} (${state.codex.path})`
     : t('codexMissing');
 
   const cfg = state.config || {};
-  document.getElementById('cfg-server').value = cfg.Server || 'wss://eawhub.mooo.com:10443';
-  document.getElementById('cfg-repo').value = cfg.Repo || '';
-  document.getElementById('cfg-user').value = cfg.User || '';
-  const color = /^#[0-9a-fA-F]{6}$/.test(cfg.Color || '') ? cfg.Color : '#6aa9ff';
-  document.getElementById('cfg-color').value = color;
-  document.getElementById('cfg-color-picker').value = color;
-  document.getElementById('cfg-autostart').checked = Boolean(state.autostart?.enabled);
-  const keepTray = document.getElementById('cfg-keep-tray');
-  keepTray.checked = Boolean(cfg.KeepInTray);
-  keepTray.disabled = Boolean(state.nativeTray);
+  if (!formHydrated) {
+    formHydrated = true;
+    document.getElementById('cfg-server').value = cfg.Server || 'wss://eawhub.mooo.com:10443';
+    document.getElementById('cfg-repo').value = cfg.Repo || '';
+    document.getElementById('cfg-user').value = cfg.User || '';
+    const color = /^#[0-9a-fA-F]{6}$/.test(cfg.Color || '') ? cfg.Color : '#6aa9ff';
+    document.getElementById('cfg-color').value = color;
+    document.getElementById('cfg-color-picker').value = color;
+    document.getElementById('cfg-keep-tray').checked = Boolean(cfg.KeepInTray);
+    if (cfg.User) document.getElementById('acc-name').value = cfg.User;
 
-  if (!document.getElementById('acc-name').value && cfg.User) {
-    document.getElementById('acc-name').value = cfg.User;
+    const settings = state.gitSync?.settings || {};
+    document.getElementById('git-autofetch').checked = Boolean(settings.autoFetch);
+    document.getElementById('git-autopull').checked = Boolean(settings.autoPull);
+    document.getElementById('git-sound').checked = settings.sound !== false;
+    document.getElementById('git-flash').checked = settings.flash !== false;
+    document.getElementById('git-notify').checked = settings.notification !== false;
+    document.getElementById('git-interval').value = String(settings.intervalMinutes || 5);
   }
-  const accSummary = document.getElementById('account-summary');
-  if (!accSummary.dataset.verified) {
-    accSummary.textContent = state.account?.hasStoredToken
+  document.getElementById('cfg-autostart').checked = Boolean(state.autostart?.enabled);
+  document.getElementById('cfg-keep-tray').disabled = Boolean(state.nativeTray);
+
+  if (!lastHealth) {
+    document.getElementById('account-summary').textContent = state.account?.hasStoredToken
       ? t('accountHasToken')
       : t('accountSignedOut');
   }
 
-  renderGitSync(state.gitSync);
+  renderHealth();
+  renderGitCard();
   if (state.update) renderUpdate(state.update);
-}
-
-function renderGitSync(gitSync) {
-  const settings = gitSync?.settings || {};
-  document.getElementById('git-autofetch').checked = Boolean(settings.autoFetch);
-  document.getElementById('git-autopull').checked = Boolean(settings.autoPull);
-  document.getElementById('git-sound').checked = settings.sound !== false;
-  document.getElementById('git-flash').checked = settings.flash !== false;
-  document.getElementById('git-notify').checked = settings.notification !== false;
-  document.getElementById('git-interval').value = String(settings.intervalMinutes || 5);
-
-  const box = document.getElementById('git-sync-status');
-  const st = gitSync?.status;
-  if (!st) {
-    box.textContent = currentState?.agent?.running
-      ? '—'
-      : t('agentStopped');
-    return;
-  }
-  const parts = [];
-  if (st.branch) parts.push(`Branch: ${st.branch}`);
-  if (st.stage) parts.push(`Stage: ${st.stage}`);
-  if (typeof st.behind === 'number') parts.push(`Behind: ${st.behind}`);
-  if (st.message) parts.push(st.message);
-  box.textContent = parts.join(' · ') || '—';
 }
 
 function renderUpdate(record) {
@@ -449,6 +712,19 @@ function currentConfigPayload() {
   };
 }
 
+async function triggerGitAction(action) {
+  try {
+    await api('/api/panel/git-sync/action', {
+      method: 'POST',
+      body: { repo: document.getElementById('cfg-repo').value.trim(), action },
+    });
+    setBanner(action === 'check' ? t('gitCheckAgain') : t('gitUpdateRepoNow'), 'ok');
+    setTimeout(() => void refreshState(true), 800);
+  } catch (err) {
+    setBanner(err.message, 'error');
+  }
+}
+
 function wireEvents() {
   for (const tab of document.querySelectorAll('.tab')) {
     tab.addEventListener('click', () => selectTab(tab.dataset.tab));
@@ -505,6 +781,7 @@ function wireEvents() {
       await api('/api/panel/config', { method: 'POST', body: currentConfigPayload() });
       setBanner(t('saveConfig'), 'ok');
       await refreshState(true);
+      void runHealthCheck();
     } catch (err) {
       setBanner(err.message, 'error');
     }
@@ -544,7 +821,24 @@ function wireEvents() {
     }
   });
 
-  document.getElementById('btn-refresh-state').addEventListener('click', () => refreshState(false));
+  document.getElementById('btn-check-now').addEventListener('click', async () => {
+    await refreshState(true);
+    await runHealthCheck();
+  });
+
+  document.getElementById('btn-open-updates').addEventListener('click', async () => {
+    selectTab('updates');
+    try {
+      const res = await api('/api/panel/update/check', { method: 'POST' });
+      renderUpdate(res.status);
+    } catch (err) {
+      setBanner(err.message, 'error');
+    }
+  });
+
+  document.getElementById('btn-home-git-check').addEventListener('click', () => triggerGitAction('check'));
+  document.getElementById('btn-home-git-update').addEventListener('click', () => triggerGitAction('update'));
+  document.getElementById('btn-home-git-settings').addEventListener('click', () => selectTab('git'));
 
   document.getElementById('btn-install-codex').addEventListener('click', async () => {
     try {
@@ -568,11 +862,7 @@ function wireEvents() {
 
   // Account actions
   function showAccountUser(res) {
-    const box = document.getElementById('account-summary');
-    box.dataset.verified = '1';
     const user = res.user || {};
-    const roles = Array.isArray(user.roles) ? user.roles.join(', ') : '';
-    box.textContent = `${user.displayName || ''} (${roles || 'user'})`;
     if (user.displayName) {
       document.getElementById('cfg-user').value = user.displayName;
       document.getElementById('acc-name').value = user.displayName;
@@ -582,20 +872,10 @@ function wireEvents() {
       document.getElementById('recovery-code-value').textContent = pendingRecoveryCode;
       document.getElementById('recovery-box').classList.remove('hidden');
     }
+    void runHealthCheck();
   }
 
-  document.getElementById('btn-check-me').addEventListener('click', async () => {
-    try {
-      const res = await api('/api/panel/account/me', {
-        method: 'POST',
-        body: { server: document.getElementById('cfg-server').value.trim() },
-      });
-      showAccountUser(res);
-      setBanner('', 'ok');
-    } catch (err) {
-      setBanner(err.message, 'error');
-    }
-  });
+  document.getElementById('btn-check-me').addEventListener('click', () => void runHealthCheck());
 
   document.getElementById('btn-login').addEventListener('click', async () => {
     try {
@@ -617,6 +897,12 @@ function wireEvents() {
   });
 
   document.getElementById('btn-redeem').addEventListener('click', async () => {
+    const pw = document.getElementById('acc-password').value;
+    const confirm = document.getElementById('acc-password-confirm').value;
+    if (pw !== confirm) {
+      setBanner(t('passwordMismatch'), 'error');
+      return;
+    }
     try {
       const res = await api('/api/panel/account/redeem', {
         method: 'POST',
@@ -624,10 +910,11 @@ function wireEvents() {
           server: document.getElementById('cfg-server').value.trim(),
           inviteCode: document.getElementById('acc-code').value.trim(),
           displayName: document.getElementById('acc-name').value.trim(),
-          password: document.getElementById('acc-password').value,
+          password: pw,
         },
       });
       document.getElementById('acc-password').value = '';
+      document.getElementById('acc-password-confirm').value = '';
       document.getElementById('acc-code').value = '';
       showAccountUser(res);
       setBanner(t('redeemInvite'), 'ok');
@@ -638,6 +925,12 @@ function wireEvents() {
   });
 
   document.getElementById('btn-recover-password').addEventListener('click', async () => {
+    const pw = document.getElementById('acc-password').value;
+    const confirm = document.getElementById('acc-password-confirm').value;
+    if (pw !== confirm) {
+      setBanner(t('passwordMismatch'), 'error');
+      return;
+    }
     try {
       const res = await api('/api/panel/account/password/recover', {
         method: 'POST',
@@ -645,10 +938,11 @@ function wireEvents() {
           server: document.getElementById('cfg-server').value.trim(),
           displayName: document.getElementById('acc-name').value.trim(),
           recoveryCode: document.getElementById('acc-code').value.trim(),
-          newPassword: document.getElementById('acc-password').value,
+          newPassword: pw,
         },
       });
       document.getElementById('acc-password').value = '';
+      document.getElementById('acc-password-confirm').value = '';
       document.getElementById('acc-code').value = '';
       showAccountUser(res);
       setBanner(t('recoverPassword'), 'ok');
@@ -696,18 +990,26 @@ function wireEvents() {
   });
 
   document.getElementById('btn-change-password').addEventListener('click', async () => {
+    const nextPw = document.getElementById('pw-next').value;
+    const confirmPw = document.getElementById('pw-next-confirm').value;
+    if (nextPw !== confirmPw) {
+      setBanner(t('passwordMismatch'), 'error');
+      return;
+    }
     try {
       await api('/api/panel/account/password/change', {
         method: 'POST',
         body: {
           server: document.getElementById('cfg-server').value.trim(),
           currentPassword: document.getElementById('pw-current').value,
-          newPassword: document.getElementById('pw-next').value,
+          newPassword: nextPw,
         },
       });
       document.getElementById('pw-current').value = '';
       document.getElementById('pw-next').value = '';
+      document.getElementById('pw-next-confirm').value = '';
       setBanner(t('changePassword'), 'ok');
+      void runHealthCheck();
     } catch (err) {
       setBanner(err.message, 'error');
     }
@@ -719,15 +1021,16 @@ function wireEvents() {
         method: 'POST',
         body: { server: document.getElementById('cfg-server').value.trim() },
       });
-      delete document.getElementById('account-summary').dataset.verified;
+      lastConfirmedAtIso = null;
       setBanner(t('logout'), 'ok');
       await refreshState(true);
+      await runHealthCheck();
     } catch (err) {
       setBanner(err.message, 'error');
     }
   });
 
-  // Git Sync
+  // Git Sync settings tab
   document.getElementById('btn-git-save').addEventListener('click', async () => {
     try {
       await api('/api/panel/git-sync/settings', {
@@ -749,31 +1052,8 @@ function wireEvents() {
     }
   });
 
-  document.getElementById('btn-git-check').addEventListener('click', async () => {
-    try {
-      await api('/api/panel/git-sync/action', {
-        method: 'POST',
-        body: { repo: document.getElementById('cfg-repo').value.trim(), action: 'check' },
-      });
-      setBanner(t('gitCheckNow'), 'ok');
-      setTimeout(() => refreshState(true), 800);
-    } catch (err) {
-      setBanner(err.message, 'error');
-    }
-  });
-
-  document.getElementById('btn-git-update').addEventListener('click', async () => {
-    try {
-      await api('/api/panel/git-sync/action', {
-        method: 'POST',
-        body: { repo: document.getElementById('cfg-repo').value.trim(), action: 'update' },
-      });
-      setBanner(t('gitUpdateNow'), 'ok');
-      setTimeout(() => refreshState(true), 1000);
-    } catch (err) {
-      setBanner(err.message, 'error');
-    }
-  });
+  document.getElementById('btn-git-check').addEventListener('click', () => triggerGitAction('check'));
+  document.getElementById('btn-git-update').addEventListener('click', () => triggerGitAction('update'));
 
   // CLI Access
   document.getElementById('btn-cli-apply-mode').addEventListener('click', async () => {
@@ -857,5 +1137,10 @@ function wireEvents() {
 wireEvents();
 refreshState(false).then(() => {
   if (currentState?.initialTab) selectTab(currentState.initialTab);
+  void runHealthCheck();
 });
-setInterval(() => void refreshState(true), 4000);
+// Poll local state every 3s (without overwriting edited inputs) and tick Git countdown every 1s.
+setInterval(() => void refreshState(true), 3000);
+setInterval(() => {
+  if (currentState) renderGitCard();
+}, 1000);

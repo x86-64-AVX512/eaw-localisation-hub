@@ -364,6 +364,141 @@ async fn owner_probe(
 
 // --- API handlers ---
 
+fn parse_display_version(raw: &str) -> Option<[u32; 4]> {
+    let trimmed = raw.trim();
+    let (base, rev) = trimmed
+        .split_once("-beta.")
+        .or_else(|| trimmed.split_once('F'))?;
+    let parts = base
+        .split('.')
+        .chain([rev])
+        .map(|s| {
+            if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                s.parse::<u32>().ok()
+            } else {
+                None
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    parts.try_into().ok()
+}
+
+fn compare_display_versions(installed: &str, remote: &str) -> Option<i8> {
+    let a = parse_display_version(installed)?;
+    let b = parse_display_version(remote)?;
+    Some(match a.cmp(&b) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    })
+}
+
+async fn health_check(
+    State(state): State<Arc<PanelState>>,
+    headers: HeaderMap,
+    Json(payload): Json<ServerOnlyPayload>,
+) -> Response {
+    if let Err(resp) = verify_request_auth(&state, &headers) {
+        return resp;
+    }
+    let server = payload.server.trim();
+    let checked_at = crate::format_utc_iso(std::time::SystemTime::now());
+    let health = match call_hub_api(server, Method::GET, "/health", None, None).await {
+        Ok((status, body)) if status.is_success() => body,
+        Ok((status, body)) => {
+            let detail = body
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| status.to_string());
+            return ok_json(json!({
+                "serverReachable": false,
+                "serverError": detail,
+                "clientVersion": DISPLAY_VERSION,
+                "clientProtocol": PROTOCOL_VERSION,
+                "tokenState": "unknown",
+                "checkedAt": checked_at,
+            }));
+        }
+        Err(err) => {
+            return ok_json(json!({
+                "serverReachable": false,
+                "serverError": err,
+                "clientVersion": DISPLAY_VERSION,
+                "clientProtocol": PROTOCOL_VERSION,
+                "tokenState": "unknown",
+                "checkedAt": checked_at,
+            }));
+        }
+    };
+
+    let server_version = health
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let server_protocol = health.get("protocol").and_then(Value::as_u64);
+    let version_comparison = compare_display_versions(DISPLAY_VERSION, &server_version);
+
+    let (token_state, display_name, roles, confirmed_at) = match read_stored_agent_token(server) {
+        Err(_) => ("missing", None, Value::Array(Vec::new()), None),
+        Ok(token) => match call_hub_api(
+            server,
+            Method::GET,
+            "/api/auth/me",
+            Some(token.as_str()),
+            None,
+        )
+        .await
+        {
+            Ok((status, body)) if status.is_success() => {
+                let user = body.get("user");
+                let name = user
+                    .and_then(|u| u.get("displayName"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let roles = user
+                    .and_then(|u| u.get("roles"))
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                let temp_pw = user
+                    .and_then(|u| u.get("temporaryPassword"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                let state_str = if temp_pw {
+                    "temporary-password"
+                } else {
+                    "valid"
+                };
+                (
+                    state_str,
+                    name,
+                    roles,
+                    Some(crate::format_utc_iso(std::time::SystemTime::now())),
+                )
+            }
+            Ok((StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _)) => {
+                ("expired", None, Value::Array(Vec::new()), None)
+            }
+            _ => ("unknown", None, Value::Array(Vec::new()), None),
+        },
+    };
+
+    ok_json(json!({
+        "serverReachable": true,
+        "serverVersion": server_version,
+        "serverProtocol": server_protocol,
+        "clientVersion": DISPLAY_VERSION,
+        "clientProtocol": PROTOCOL_VERSION,
+        "versionComparison": version_comparison,
+        "tokenState": token_state,
+        "displayName": display_name,
+        "roles": roles,
+        "checkedAt": checked_at,
+        "confirmedAt": confirmed_at,
+    }))
+}
+
 async fn get_state(State(state): State<Arc<PanelState>>, headers: HeaderMap) -> Response {
     if let Err(resp) = verify_request_auth(&state, &headers) {
         return resp;
@@ -1384,6 +1519,7 @@ fn build_router(state: Arc<PanelState>) -> Router {
         .route("/panel.js", get(serve_js))
         .route(OWNER_PROBE_PATH, head(owner_probe))
         .route("/api/panel/state", get(get_state))
+        .route("/api/panel/health-check", post(health_check))
         .route("/api/panel/config", post(save_config))
         .route("/api/panel/pick-repo", post(pick_repo))
         .route("/api/panel/language", post(set_language))
@@ -1443,11 +1579,13 @@ fn locate_root_and_host(exe: &Path, explicit_root: Option<&str>) -> Result<(Path
                 .to_owned()
         }
     };
+    let bin = exe.parent().ok_or("Missing executable directory")?;
     let host = [
         root.join("review/EaWReview.exe"),
+        bin.join("eaw-review.exe"),
         root.join("dist/EawReview/EaWReview.exe"),
-        root.join("rust/target/release/EaWReview.exe"),
-        root.join("rust/target/debug/EaWReview.exe"),
+        root.join("rust/target/release/eaw-review.exe"),
+        root.join("rust/target/debug/eaw-review.exe"),
     ]
     .into_iter()
     .find(|p| p.is_file())
@@ -1765,6 +1903,41 @@ mod tests {
         assert_eq!(upd["status"]["Stage"], "complete");
         assert_eq!(upd["operationError"]["Stage"], "error");
 
+        // Health check verifies remote /health and compares client vs server version & protocol.
+        let mock_listener =
+            TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_app = Router::new().route(
+            "/health",
+            get(|| async {
+                Json(json!({
+                    "ok": true,
+                    "version": DISPLAY_VERSION,
+                    "protocol": PROTOCOL_VERSION,
+                }))
+            }),
+        );
+        let mock_server = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+        let health: Value = http
+            .post(format!("{base}/api/panel/health-check"))
+            .bearer_auth(&token)
+            .json(&json!({ "server": format!("ws://127.0.0.1:{mock_port}") }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["serverReachable"], true);
+        assert_eq!(health["serverVersion"], DISPLAY_VERSION);
+        assert_eq!(health["serverProtocol"], PROTOCOL_VERSION);
+        assert_eq!(health["versionComparison"], 0);
+
+        mock_server.abort();
         server.abort();
         let _ = fs::remove_dir_all(&dir);
     }

@@ -401,6 +401,99 @@ button:disabled {
   margin: 0;
 }
 
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.inline-pair {
+  display: grid;
+  grid-template-columns: 1fr auto 160px;
+  gap: 10px;
+  align-items: center;
+}
+
+.inline-label {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.compact-color input[type="text"] {
+  width: 106px;
+}
+
+.inline-checks {
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 10px 22px;
+}
+
+.status-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 16px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 11px 13px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.status-cell {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.status-meta-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+  white-space: pre-line;
+}
+
+.git-summary {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 13px;
+  font-size: 13px;
+  white-space: pre-line;
+  line-height: 1.5;
+}
+
+.tone-ok {
+  color: #56d364;
+}
+
+.tone-warn {
+  color: #e3b341;
+}
+
+.tone-error {
+  color: #ff7b72;
+}
+
+.tone-info {
+  color: #79c0ff;
+}
+
+.tone-muted {
+  color: var(--muted);
+}
+
+.security-note {
+  margin: 0;
+  color: #ff948b;
+  font-size: 13px;
+  font-weight: 600;
+}
+
 .hidden {
   display: none !important;
 }

@@ -29,7 +29,7 @@
       <nav class="tabs" role="tablist">
         <button class="tab active" data-tab="agent" role="tab" data-i18n="tabAgent">Agent и настройки</button>
         <button class="tab" data-tab="account" role="tab" data-i18n="tabAccount">Аккаунт</button>
-        <button class="tab" data-tab="git" role="tab" data-i18n="tabGit">Git-синхронизация</button>
+        <button class="tab" data-tab="git" role="tab" data-i18n="tabGit">Настройки Git</button>
         <button class="tab" data-tab="cli" role="tab" data-i18n="tabCli">Доступ CLI</button>
         <button class="tab" data-tab="updates" role="tab" data-i18n="tabUpdates">Обновления</button>
       </nav>
@@ -37,12 +37,12 @@
       <div id="status-banner" class="banner hidden" role="status"></div>
 
       <main class="content">
-        <!-- TAB: AGENT & SETTINGS -->
+        <!-- TAB: AGENT & SETTINGS (main overview) -->
         <section class="panel active" id="tab-agent">
           <div class="card">
-            <h2 data-i18n="agentSettingsHeading">Настройки Desktop Agent</h2>
+            <h2 data-i18n="agentSettingsHeading">Настройка Desktop Agent</h2>
             <div class="form-grid">
-              <label for="cfg-server" data-i18n="serverUrl">Сервер Hub</label>
+              <label for="cfg-server" data-i18n="serverUrl">Сервер WebSocket</label>
               <input id="cfg-server" type="text" placeholder="wss://eawhub.mooo.com:10443" />
 
               <label for="cfg-repo" data-i18n="repoPath">Репозиторий EaW</label>
@@ -51,49 +51,72 @@
                 <button id="btn-pick-repo" type="button" class="btn-secondary" data-i18n="browse">Обзор…</button>
               </div>
 
-              <label for="cfg-user" data-i18n="displayName">Имя пользователя</label>
-              <input id="cfg-user" type="text" />
-
-              <label for="cfg-color" data-i18n="cursorColor">Цвет курсора</label>
-              <div class="input-row">
-                <input id="cfg-color-picker" type="color" value="#6aa9ff" class="color-swatch" />
-                <input id="cfg-color" type="text" value="#6aa9ff" />
+              <label for="cfg-user" data-i18n="displayName">Имя участника</label>
+              <div class="inline-pair">
+                <input id="cfg-user" type="text" />
+                <label class="inline-label" for="cfg-color" data-i18n="cursorColor">Цвет</label>
+                <div class="input-row compact-color">
+                  <input id="cfg-color" type="text" value="#6aa9ff" />
+                  <input id="cfg-color-picker" type="color" value="#6aa9ff" class="color-swatch" />
+                </div>
               </div>
             </div>
 
-            <div class="checks">
+            <div class="checks inline-checks">
               <label class="check-row">
                 <input id="cfg-autostart" type="checkbox" />
-                <span data-i18n="autostartLabel">Запускать Agent автоматически при входе в Windows</span>
+                <span data-i18n="autostartLabel">Запускать Agent вместе с Windows</span>
               </label>
               <label class="check-row">
                 <input id="cfg-keep-tray" type="checkbox" />
-                <span data-i18n="keepTrayLabel">Оставлять в области уведомлений (трее)</span>
+                <span data-i18n="keepTrayLabel">После закрытия оставлять в области уведомлений</span>
               </label>
             </div>
 
             <div class="actions">
-              <button id="btn-save-config" type="button" class="btn-secondary" data-i18n="saveConfig">Сохранить настройки</button>
               <button id="btn-agent-start" type="button" class="btn-primary" data-i18n="startAgent">Запустить Agent</button>
               <button id="btn-agent-stop" type="button" class="btn-danger" data-i18n="stopAgent">Остановить Agent</button>
-              <button id="btn-open-review" type="button" class="btn-secondary" data-i18n="openReview">Открыть Review</button>
+              <button id="btn-open-review" type="button" class="btn-secondary" data-i18n="openReview">Запустить Review</button>
+              <button id="btn-save-config" type="button" class="btn-secondary" data-i18n="saveConfig">Сохранить настройки</button>
             </div>
           </div>
 
+          <!-- LIVE STATUS OVERVIEW (mirrors legacy "Состояние" card) -->
           <div class="card">
-            <h2 data-i18n="diagnosticsHeading">Состояние и инструменты</h2>
-            <div class="kv-grid">
-              <span class="kv-label" data-i18n="agentStateLabel">Desktop Agent</span>
-              <span id="diag-agent">—</span>
-              <span class="kv-label" data-i18n="codexStateLabel">Codex CLI</span>
-              <span id="diag-codex">—</span>
+            <div class="card-head">
+              <h2 data-i18n="statusHeading">Состояние</h2>
+              <div class="actions">
+                <button id="btn-open-updates" type="button" class="btn-secondary" data-i18n="updateClientBtn">Обновить клиент…</button>
+                <button id="btn-check-now" type="button" class="btn-secondary" data-i18n="checkNow">Проверить сейчас</button>
+              </div>
+            </div>
+            <div class="status-grid">
+              <div id="st-server" class="status-cell tone-muted">—</div>
+              <div id="st-token" class="status-cell tone-muted">—</div>
+              <div id="st-version" class="status-cell tone-muted">—</div>
+              <div id="st-agent" class="status-cell tone-muted">—</div>
+            </div>
+            <div class="status-meta-row">
+              <div id="st-timestamps" class="muted"></div>
+              <div id="st-codex" class="muted"></div>
             </div>
             <div class="actions">
-              <button id="btn-refresh-state" type="button" class="btn-secondary" data-i18n="refresh">Обновить</button>
               <button id="btn-install-codex" type="button" class="btn-secondary" data-i18n="installCodex">Установить Codex CLI</button>
               <button id="btn-load-logs" type="button" class="btn-secondary" data-i18n="showLogs">Показать логи</button>
             </div>
             <pre id="agent-logs" class="log-box hidden"></pre>
+          </div>
+
+          <!-- LIVE GIT SYNC CARD ON HOME TAB (with per-second countdown timer) -->
+          <div class="card">
+            <h2 data-i18n="gitCardHeading">Git – текущая ветка репозитория (не обновление клиента)</h2>
+            <div id="home-git-summary" class="git-summary tone-muted">—</div>
+            <div id="home-git-timing" class="muted">—</div>
+            <div class="actions">
+              <button id="btn-home-git-check" type="button" class="btn-secondary" data-i18n="gitCheckAgain">Проверить снова</button>
+              <button id="btn-home-git-update" type="button" class="btn-primary" data-i18n="gitUpdateRepoNow">Обновить репозиторий сейчас</button>
+              <button id="btn-home-git-settings" type="button" class="btn-secondary" data-i18n="gitSettingsBtn">Настройки Git…</button>
+            </div>
           </div>
         </section>
 
@@ -101,25 +124,31 @@
         <section class="panel" id="tab-account">
           <div class="card">
             <h2 data-i18n="accountHeading">Учётная запись Hub</h2>
+            <p class="security-note" data-i18n="passwordWarning">
+              ВАЖНО: придумайте отдельный пароль только для этого сервера. Не используйте пароль от GitHub, Discord, почты, банка или любого другого сайта.
+            </p>
             <div id="account-summary" class="info-box"></div>
 
             <div class="form-grid">
-              <label for="acc-name" data-i18n="displayName">Имя пользователя</label>
+              <label for="acc-name" data-i18n="displayName">Имя участника</label>
               <input id="acc-name" type="text" autocomplete="username" />
+
+              <label for="acc-code" data-i18n="inviteOrRecovery">Приглашение / код восстановления</label>
+              <input id="acc-code" type="text" />
 
               <label for="acc-password" data-i18n="password">Пароль</label>
               <input id="acc-password" type="password" autocomplete="current-password" />
 
-              <label for="acc-code" data-i18n="inviteOrRecovery">Код приглашения / восстановления</label>
-              <input id="acc-code" type="text" />
+              <label for="acc-password-confirm" data-i18n="passwordConfirm">Повтор нового пароля</label>
+              <input id="acc-password-confirm" type="password" autocomplete="new-password" />
             </div>
 
             <div class="actions">
-              <button id="btn-login" type="button" class="btn-primary" data-i18n="login">Войти</button>
-              <button id="btn-redeem" type="button" class="btn-secondary" data-i18n="redeemInvite">Зарегистрироваться по приглашению</button>
-              <button id="btn-recover-password" type="button" class="btn-secondary" data-i18n="recoverPassword">Восстановить пароль</button>
+              <button id="btn-redeem" type="button" class="btn-secondary" data-i18n="redeemInvite">Регистрация по приглашению</button>
+              <button id="btn-login" type="button" class="btn-primary" data-i18n="login">Войти по паролю</button>
+              <button id="btn-recover-password" type="button" class="btn-secondary" data-i18n="recoverPassword">Восстановить по коду</button>
               <button id="btn-check-me" type="button" class="btn-secondary" data-i18n="checkAccount">Проверить вход</button>
-              <button id="btn-logout" type="button" class="btn-danger" data-i18n="logout">Выйти</button>
+              <button id="btn-logout" type="button" class="btn-danger" data-i18n="logout">Выйти и удалить токен</button>
             </div>
 
             <div id="recovery-box" class="recovery-box hidden">
@@ -141,26 +170,20 @@
 
               <label for="pw-next" data-i18n="newPassword">Новый пароль</label>
               <input id="pw-next" type="password" autocomplete="new-password" />
+
+              <label for="pw-next-confirm" data-i18n="passwordConfirm">Повтор нового пароля</label>
+              <input id="pw-next-confirm" type="password" autocomplete="new-password" />
             </div>
             <div class="actions">
-              <button id="btn-change-password" type="button" class="btn-secondary" data-i18n="changePassword">Сменить пароль</button>
+              <button id="btn-change-password" type="button" class="btn-secondary" data-i18n="changePassword">Изменить мой пароль</button>
             </div>
           </div>
         </section>
 
-        <!-- TAB: GIT SYNC -->
+        <!-- TAB: GIT SYNC SETTINGS -->
         <section class="panel" id="tab-git">
           <div class="card">
-            <h2 data-i18n="gitSyncHeading">Git-синхронизация репозитория</h2>
-            <div id="git-sync-status" class="info-box"></div>
-            <div class="actions">
-              <button id="btn-git-check" type="button" class="btn-secondary" data-i18n="gitCheckNow">Проверить коммиты</button>
-              <button id="btn-git-update" type="button" class="btn-primary" data-i18n="gitUpdateNow">Обновить ветку (fast-forward)</button>
-            </div>
-          </div>
-
-          <div class="card">
-            <h2 data-i18n="gitSyncSettingsHeading">Параметры автосинхронизации</h2>
+            <h2 data-i18n="gitSyncSettingsHeading">Git – настройки для выбранного репозитория</h2>
             <div class="checks">
               <label class="check-row">
                 <input id="git-autofetch" type="checkbox" />
@@ -198,6 +221,8 @@
             </p>
             <div class="actions">
               <button id="btn-git-save" type="button" class="btn-primary" data-i18n="save">Сохранить</button>
+              <button id="btn-git-check" type="button" class="btn-secondary" data-i18n="gitCheckAgain">Проверить снова</button>
+              <button id="btn-git-update" type="button" class="btn-secondary" data-i18n="gitUpdateRepoNow">Обновить репозиторий сейчас</button>
             </div>
           </div>
         </section>
