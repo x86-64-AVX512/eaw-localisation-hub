@@ -87,6 +87,7 @@ struct ProjectionPending {
 #[derive(Clone)]
 struct PendingProjection {
     target_text: String,
+    expected_personal: Option<String>,
     expected_shared: String,
     expected_disk: Option<String>,
     workspace: String,
@@ -100,6 +101,13 @@ struct PendingMaterialise {
     text: String,
     retry_at: tokio::time::Instant,
     attempts: u8,
+    generation: u64,
+}
+
+enum CheckoutMatch {
+    Current,
+    Changed,
+    TransientError(String),
 }
 
 const MAX_PROJECTION_RETRIES: u8 = 2;
@@ -153,6 +161,7 @@ struct Room {
     projection_retries: u8,
     projection_rerun: bool,
     projection_deferrals: u8,
+    projection_generation: u64,
     projection_refresh: tokio::sync::watch::Receiver<u64>,
     pending_projection: Option<PendingProjection>,
     pending_materialise: Option<PendingMaterialise>,
@@ -160,6 +169,7 @@ struct Room {
     projection_meta: Value,
     variant_requests: HashMap<String, (mpsc::Sender<Value>, PathBuf, String)>,
     disk_merge: Option<DiskMerge>,
+    disk_merge_retry_at: Option<tokio::time::Instant>,
     disk_merge_retries: u8,
     disk_resolution: Option<DiskResolution>,
     synced: bool,
@@ -252,6 +262,7 @@ pub(crate) fn start(
         projection_retries: 0,
         projection_rerun: false,
         projection_deferrals: 0,
+        projection_generation: 0,
         projection_refresh: projection_refresh_rx,
         pending_projection: None,
         pending_materialise: None,
@@ -259,6 +270,7 @@ pub(crate) fn start(
         projection_meta: Value::Null,
         variant_requests: HashMap::new(),
         disk_merge: None,
+        disk_merge_retry_at: None,
         disk_merge_retries: 0,
         disk_resolution: None,
         synced: false,
@@ -487,6 +499,7 @@ impl Room {
             }
             self.variant_requests.clear();
             self.disk_merge = None;
+            self.disk_merge_retry_at = None;
             self.disk_merge_retries = 0;
             self.disk_resolution = None;
             self.flush = None;
@@ -723,18 +736,39 @@ impl Room {
                     }
                 }
                 _ = async {
-                    if let Some(merge) = &self.disk_merge {
-                        sleep_until(merge.deadline).await;
+                    let deadline = self
+                        .disk_merge
+                        .as_ref()
+                        .map(|merge| merge.deadline)
+                        .or(self.disk_merge_retry_at);
+                    if let Some(deadline) = deadline {
+                        sleep_until(deadline).await;
                     } else {
                         std::future::pending::<()>().await;
                     }
                 } => {
                     self.disk_merge = None;
+                    self.disk_merge_retry_at = None;
                     if self.disk_changed {
                         if self.disk_merge_retries < MAX_DISK_MERGE_RETRIES {
                             self.disk_merge_retries += 1;
-                            if let Ok(disk) = self.disk.read().await {
-                                self.request_disk_merge(socket, disk).await?;
+                            match self.disk.read().await {
+                                Ok(disk) => {
+                                    self.request_disk_merge(socket, disk).await?;
+                                }
+                                Err(_) => {
+                                    self.disk_merge_retry_at =
+                                        Some(Instant::now() + self.hub.disk_merge_timeout());
+                                }
+                            }
+                            if self.disk_changed
+                                && self.disk_merge.is_none()
+                                && self.disk_merge_retry_at.is_none()
+                                && self.pending_projection.is_none()
+                                && !self.shared_pending
+                            {
+                                self.disk_merge_retry_at =
+                                    Some(Instant::now() + self.hub.disk_merge_timeout());
                             }
                         } else {
                             return Err("Истекло время ожидания сверки файла с Hub.".into());
@@ -787,12 +821,14 @@ impl Room {
         if external_changed {
             self.disk_resolution = None;
             self.disk_merge = None;
+            self.disk_merge_retry_at = None;
             self.disk_merge_retries = 0;
             self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
         }
         if changed && !self.disk_changed {
             self.disk_resolution = None;
             self.disk_merge = None;
+            self.disk_merge_retry_at = None;
             self.disk_merge_retries = 0;
             self.pending_materialise = None;
             self.send_all(json!({
@@ -801,6 +837,7 @@ impl Room {
         } else if !changed && self.disk_changed {
             self.disk_resolution = None;
             self.disk_merge = None;
+            self.disk_merge_retry_at = None;
             self.disk_merge_retries = 0;
             self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
         }
@@ -1151,6 +1188,7 @@ impl Room {
                     request.message["include"] == 1,
                 )?;
                 let expected_disk = self.baseline.clone();
+                let expected_personal = self.personal.clone();
                 self.disk.save_mode(false).await?;
                 self.git_mode = false;
                 self.projection = None;
@@ -1158,6 +1196,7 @@ impl Room {
                 self.awaiting_projection = true;
                 self.pending_projection = Some(PendingProjection {
                     target_text: next.clone(),
+                    expected_personal,
                     expected_shared: shared,
                     expected_disk,
                     workspace: self.workspace.clone(),
@@ -1193,6 +1232,7 @@ impl Room {
                 if external_changed {
                     self.disk_resolution = None;
                     self.disk_merge = None;
+                    self.disk_merge_retry_at = None;
                     self.disk_merge_retries = 0;
                     self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
                     self.request_disk_merge(socket, disk).await?;
@@ -1210,6 +1250,7 @@ impl Room {
                         .insert(key.to_owned(), request.message["choice"].clone());
                     // Supersede any in-flight merge check so stale responses are ignored.
                     self.disk_merge = None;
+                    self.disk_merge_retry_at = None;
                     self.disk_merge_retries = 0;
                     self.request_disk_merge(socket, disk).await?;
                 }
@@ -1407,6 +1448,9 @@ impl Room {
         if self.ticket || !self.synced || !self.writable {
             return Ok(());
         }
+        // Any newer projection trigger supersedes delayed materialisation of an older projection.
+        self.projection_generation = self.projection_generation.wrapping_add(1);
+        self.pending_materialise = None;
         if self.shared_pending
             || self
                 .pending_projection
@@ -1433,6 +1477,8 @@ impl Room {
         {
             return Ok(());
         }
+        self.projection_generation = self.projection_generation.wrapping_add(1);
+        self.pending_materialise = None;
         let id = Uuid::new_v4().to_string();
         self.projection = Some(ProjectionPending {
             id: id.clone(),
@@ -1460,16 +1506,24 @@ impl Room {
                 if !self.hub.can_edit(&self.relative) {
                     return Err("Нет разрешения на отправку сохранённых изменений.".into());
                 }
-                if self.checkout_matches_room().await {
-                    self.hub.edit_started(&permit);
-                    self.persist_pending().await?;
-                    let diff = self
-                        .doc
-                        .transact()
-                        .encode_state_as_update_v1(&self.server_image);
-                    drop(permit);
-                    send(socket, Message::Binary(diff.into())).await?;
-                    self.request_flush(socket).await?;
+                match self.checkout_matches_room().await {
+                    CheckoutMatch::Current => {
+                        self.hub.edit_started(&permit);
+                        self.persist_pending().await?;
+                        let diff = self
+                            .doc
+                            .transact()
+                            .encode_state_as_update_v1(&self.server_image);
+                        drop(permit);
+                        send(socket, Message::Binary(diff.into())).await?;
+                        self.request_flush(socket).await?;
+                    }
+                    CheckoutMatch::Changed => {}
+                    CheckoutMatch::TransientError(error) => {
+                        return Err(format!(
+                            "Временная ошибка проверки Git при восстановлении документа: {error}"
+                        ));
+                    }
                 }
             }
             return Ok(());
@@ -1482,54 +1536,67 @@ impl Room {
             && !base.is_empty()
             && let Some(permit) = self.hub.checkout_gate().document_write().await
             && self.hub.can_edit(&self.relative)
-            && self.checkout_matches_room().await
         {
-            self.can_seed = false;
-            let actual = self.disk.read().await.ok();
-            if actual.as_deref() == Some(base.as_str()) {
-                self.hub.edit_started(&permit);
-                let update = {
-                    let mut txn = self.doc.transact_mut();
-                    self.text.insert(&mut txn, 0, &base);
-                    txn.encode_update_v1()
-                };
-                self.shared_pending = true;
-                self.update_blocker();
-                self.persist_pending().await?;
-                drop(permit);
-                self.publish_update(&update, None);
-                send(socket, Message::Binary(update.into())).await?;
-                self.request_flush(socket).await?;
-            } else if actual.is_some() {
-                // Disk changed externally before the watcher event fired;
-                // do not seed a stale saved baseline.
-                self.disk_changed = true;
+            match self.checkout_matches_room().await {
+                CheckoutMatch::Current => {
+                    self.can_seed = false;
+                    let actual = self.disk.read().await.ok();
+                    if actual.as_deref() == Some(base.as_str()) {
+                        self.hub.edit_started(&permit);
+                        let update = {
+                            let mut txn = self.doc.transact_mut();
+                            self.text.insert(&mut txn, 0, &base);
+                            txn.encode_update_v1()
+                        };
+                        self.shared_pending = true;
+                        self.update_blocker();
+                        self.persist_pending().await?;
+                        drop(permit);
+                        self.publish_update(&update, None);
+                        send(socket, Message::Binary(update.into())).await?;
+                        self.request_flush(socket).await?;
+                    } else if actual.is_some() {
+                        // Disk changed externally before the watcher event fired;
+                        // do not seed a stale saved baseline.
+                        self.disk_changed = true;
+                    }
+                }
+                CheckoutMatch::Changed => {
+                    self.can_seed = false;
+                }
+                CheckoutMatch::TransientError(error) => {
+                    return Err(format!(
+                        "Временная ошибка проверки Git перед инициализацией документа: {error}"
+                    ));
+                }
             }
         }
         Ok(())
     }
 
-    async fn checkout_matches_room(&self) -> bool {
+    async fn checkout_matches_room(&self) -> CheckoutMatch {
         if self.hub.checkout_gate().is_closing()
             || !self.hub.workspace_ready()
             || self.hub.workspace() != self.workspace
             || self.hub.head() != self.head
             || self.hub.revision() != self.revision
         {
-            return false;
+            return CheckoutMatch::Changed;
         }
         if self.ticket {
-            return true;
+            return CheckoutMatch::Current;
         }
         let repo = self.hub.options().repo.clone();
         let workspace = self.workspace.clone();
         let head = self.head.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::repo_sync::repository_snapshot(&repo)
-                .is_ok_and(|snap| snap.branch == workspace && snap.head == head)
-        })
-        .await
-        .unwrap_or(false)
+        match tokio::task::spawn_blocking(move || crate::repo_sync::repository_snapshot(&repo))
+            .await
+        {
+            Ok(Ok(snap)) if snap.branch == workspace && snap.head == head => CheckoutMatch::Current,
+            Ok(Ok(_)) => CheckoutMatch::Changed,
+            Ok(Err(error)) => CheckoutMatch::TransientError(error),
+            Err(error) => CheckoutMatch::TransientError(error.to_string()),
+        }
     }
 
     async fn receive(&mut self, socket: &mut RoomSocket, message: Value) -> Result<(), String> {
@@ -1612,6 +1679,7 @@ impl Room {
                 }
                 self.projection_rerun = false;
                 self.update_blocker();
+                self.publish_document();
                 self.request_projection(socket).await?;
             }
             Some("personal-projection")
@@ -1646,36 +1714,52 @@ impl Room {
                             self.baseline = pending.expected_disk;
                             self.disk_changed = false;
                         }
-                    } else {
+                    } else if pending.expected_personal.as_deref() == Some(text.as_str()) {
+                        // Server still holds the exact pre-edit personal projection (no other
+                        // session updated it concurrently). Re-send only if local context still matches.
                         let current_shared = self.text.get_string(&self.doc.transact());
                         let current_disk = self.disk.read().await.ok();
-                        let still_current = pending.workspace == self.workspace
+                        let base_matches = pending.workspace == self.workspace
                             && pending.head == self.head
                             && pending.expected_shared == current_shared
                             && pending.expected_disk == current_disk
-                            && self.hub.can_edit(&self.relative)
-                            && self.checkout_matches_room().await;
-                        if still_current {
-                            let target = pending.target_text.clone();
-                            pending.sent_on_current_socket = true;
-                            pending.verified_needed_on_reconnect = false;
-                            self.pending_projection = Some(pending);
-                            self.awaiting_projection = true;
-                            self.update_blocker();
-                            send_json(
-                                socket,
-                                json!({
-                                    "type": "personal-projection-set", "text": target,
-                                    "author": self.hub.options().user, "color": self.hub.options().color,
-                                }),
-                            )
-                            .await?;
-                            self.request_flush(socket).await?;
-                            return Ok(());
+                            && self.hub.can_edit(&self.relative);
+                        if base_matches {
+                            match self.checkout_matches_room().await {
+                                CheckoutMatch::Current => {
+                                    let target = pending.target_text.clone();
+                                    pending.sent_on_current_socket = true;
+                                    pending.verified_needed_on_reconnect = false;
+                                    self.pending_projection = Some(pending);
+                                    self.awaiting_projection = true;
+                                    self.update_blocker();
+                                    send_json(
+                                        socket,
+                                        json!({
+                                            "type": "personal-projection-set", "text": target,
+                                            "author": self.hub.options().user, "color": self.hub.options().color,
+                                        }),
+                                    )
+                                    .await?;
+                                    self.request_flush(socket).await?;
+                                    return Ok(());
+                                }
+                                CheckoutMatch::TransientError(error) => {
+                                    self.pending_projection = Some(pending);
+                                    return Err(format!(
+                                        "Временная ошибка проверки Git при сверке проекции: {error}"
+                                    ));
+                                }
+                                CheckoutMatch::Changed => {}
+                            }
                         }
                         if pending.from_disk_merge {
                             self.disk_changed = true;
                         }
+                    } else if pending.from_disk_merge {
+                        // Another session independently changed the personal projection;
+                        // do not overwrite it with our stale pending choice.
+                        self.disk_changed = true;
                     }
                 }
                 self.personal = Some(text.clone());
@@ -2110,6 +2194,7 @@ impl Room {
             "resolutionRevision": resolution.map(|state| state.revision.as_str()).unwrap_or(""),
             "resolutions": resolution.map(|state| state.choices.clone()).unwrap_or_default(),
         });
+        self.disk_merge_retry_at = None;
         self.disk_merge = Some(DiskMerge {
             id,
             snapshot,
@@ -2182,11 +2267,17 @@ impl Room {
         let Some(permit) = self.hub.checkout_gate().document_write().await else {
             return Ok(());
         };
-        if !self.writable
-            || !self.hub.can_edit(&self.relative)
-            || !self.checkout_matches_room().await
-        {
+        if !self.writable || !self.hub.can_edit(&self.relative) {
             return Ok(());
+        }
+        match self.checkout_matches_room().await {
+            CheckoutMatch::Current => {}
+            CheckoutMatch::Changed => return Ok(()),
+            CheckoutMatch::TransientError(error) => {
+                return Err(format!(
+                    "Временная ошибка проверки Git при применении сверки файла: {error}"
+                ));
+            }
         }
         let update = if let Some(edit) = compute_single_replace(&merge.snapshot.shared, &shared) {
             let start = utf8_byte_offset_to_utf16_index(&merge.snapshot.shared, edit.position_byte)
@@ -2212,6 +2303,26 @@ impl Room {
             None
         };
         drop(permit);
+        // Record PendingProjection and blocking flags BEFORE the first network send
+        // so a transport failure between the binary CRDT update and personal-projection-set
+        // still preserves and recovers the user's chosen personal projection.
+        self.disk_resolution = None;
+        self.disk_merge_retry_at = None;
+        self.projection = None;
+        self.pending_materialise = None;
+        self.pending_projection = Some(PendingProjection {
+            target_text: personal.clone(),
+            expected_personal: Some(merge.snapshot.personal),
+            expected_shared: shared,
+            expected_disk: Some(merge.snapshot.external),
+            workspace: self.workspace.clone(),
+            head: self.head.clone(),
+            from_disk_merge: true,
+            sent_on_current_socket: true,
+            verified_needed_on_reconnect: false,
+        });
+        self.awaiting_projection = true;
+        self.update_blocker();
         if let Some(update) = update {
             self.publish_update(&update, None);
             send(socket, Message::Binary(update.into())).await?;
@@ -2224,25 +2335,16 @@ impl Room {
             }),
         )
         .await?;
-        self.disk_resolution = None;
-        self.projection = None;
-        self.pending_materialise = None;
-        // Keep baseline/disk_changed untouched until the server confirms
-        // personal-projection-set so a mid-flight disconnect cannot overwrite
-        // the accepted external file with a stale server projection.
-        self.pending_projection = Some(PendingProjection {
-            target_text: personal,
-            expected_shared: shared,
-            expected_disk: Some(merge.snapshot.external),
-            workspace: self.workspace.clone(),
-            head: self.head.clone(),
-            from_disk_merge: true,
-            sent_on_current_socket: true,
-            verified_needed_on_reconnect: false,
-        });
-        self.awaiting_projection = true;
-        self.update_blocker();
         self.request_flush(socket).await
+    }
+
+    fn materialise_retry_delay_for(&self, next_attempts: u8) -> Duration {
+        let base = self.hub.materialise_retry_delay();
+        if next_attempts < MAX_MATERIALISE_RETRIES {
+            base
+        } else {
+            (base.saturating_mul(4)).min(Duration::from_secs(5))
+        }
     }
 
     async fn retry_materialise(
@@ -2250,18 +2352,29 @@ impl Room {
         socket: &mut RoomSocket,
         pending: PendingMaterialise,
     ) -> Result<(), String> {
-        if self.ticket || !self.synced || !self.writable || self.shared_pending {
+        if self.ticket
+            || !self.synced
+            || !self.writable
+            || self.shared_pending
+            || self.projection.is_some()
+            || self.projection_rerun
+            || pending.generation != self.projection_generation
+        {
             return Ok(());
         }
         let Ok(disk) = self.disk.read().await else {
-            if pending.attempts < MAX_MATERIALISE_RETRIES {
-                self.pending_materialise = Some(PendingMaterialise {
-                    text: pending.text,
-                    retry_at: tokio::time::Instant::now() + self.hub.materialise_retry_delay(),
-                    attempts: pending.attempts + 1,
-                });
-                self.update_blocker();
-            }
+            let next_attempts = pending
+                .attempts
+                .saturating_add(1)
+                .min(MAX_MATERIALISE_RETRIES);
+            self.pending_materialise = Some(PendingMaterialise {
+                text: pending.text,
+                retry_at: tokio::time::Instant::now()
+                    + self.materialise_retry_delay_for(next_attempts),
+                attempts: next_attempts,
+                generation: pending.generation,
+            });
+            self.update_blocker();
             return Ok(());
         };
         if self.baseline.as_deref() != Some(disk.as_str()) {
@@ -2271,7 +2384,7 @@ impl Room {
             return Ok(());
         }
         if self
-            .materialise_with_attempt(pending.text, pending.attempts)
+            .materialise_with_attempt(pending.text, pending.attempts, pending.generation)
             .await
             && let Ok(latest_disk) = self.disk.read().await
         {
@@ -2281,10 +2394,16 @@ impl Room {
     }
 
     async fn materialise(&mut self, text: String) -> bool {
-        self.materialise_with_attempt(text, 0).await
+        let generation = self.projection_generation;
+        self.materialise_with_attempt(text, 0, generation).await
     }
 
-    async fn materialise_with_attempt(&mut self, text: String, attempts: u8) -> bool {
+    async fn materialise_with_attempt(
+        &mut self,
+        text: String,
+        attempts: u8,
+        generation: u64,
+    ) -> bool {
         if !self.writable || self.shared_pending {
             return false;
         }
@@ -2325,18 +2444,19 @@ impl Room {
             }
             Err(MaterialiseError::Other(error)) => {
                 // Keep disk_changed false when the file itself did not diverge so a
-                // transient I/O/lock failure can retry materialisation and reach
-                // documentReady once the handle clears.
-                if attempts == 0 || attempts + 1 >= MAX_MATERIALISE_RETRIES {
+                // transient I/O/lock failure can retry materialisation (fast retries
+                // followed by bounded slower backoff) until the lock clears.
+                if attempts == 0 || attempts + 1 == MAX_MATERIALISE_RETRIES {
                     self.send_all(json!({"type":"error", "message":error}));
                 }
-                if attempts + 1 < MAX_MATERIALISE_RETRIES {
-                    self.pending_materialise = Some(PendingMaterialise {
-                        text,
-                        retry_at: tokio::time::Instant::now() + self.hub.materialise_retry_delay(),
-                        attempts: attempts + 1,
-                    });
-                }
+                let next_attempts = attempts.saturating_add(1).min(MAX_MATERIALISE_RETRIES);
+                self.pending_materialise = Some(PendingMaterialise {
+                    text,
+                    retry_at: tokio::time::Instant::now()
+                        + self.materialise_retry_delay_for(next_attempts),
+                    attempts: next_attempts,
+                    generation,
+                });
             }
             Ok(()) => {
                 self.pending_materialise = None;
@@ -2472,6 +2592,7 @@ mod tests {
             projection_retries: 0,
             projection_rerun: false,
             projection_deferrals: 0,
+            projection_generation: 0,
             projection_refresh,
             pending_projection: None,
             pending_materialise: None,
@@ -2479,6 +2600,7 @@ mod tests {
             projection_meta: Value::Null,
             variant_requests: HashMap::new(),
             disk_merge: None,
+            disk_merge_retry_at: None,
             disk_merge_retries: 0,
             disk_resolution: None,
             synced: false,
