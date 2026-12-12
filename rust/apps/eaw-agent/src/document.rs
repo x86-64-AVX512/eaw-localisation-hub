@@ -127,6 +127,7 @@ struct DiskMergeSnapshot {
 struct DiskMerge {
     id: String,
     snapshot: DiskMergeSnapshot,
+    server_personal: Option<String>,
     deadline: tokio::time::Instant,
 }
 
@@ -813,11 +814,29 @@ impl Room {
         if self.ticket {
             return Ok(());
         }
-        let disk = self.disk.read().await.ok();
-        let changed = self.baseline.is_none() || disk != self.baseline;
-        let external_changed = self.disk_resolution.as_ref().is_some_and(|resolution| {
-            disk.as_deref() != Some(resolution.snapshot.external.as_str())
-        });
+        let disk = match self.disk.read().await {
+            Ok(disk) => disk,
+            Err(_) => {
+                // Transient read failure (e.g. exclusive file lock on Windows) is NOT
+                // a confirmed external edit: preserve pending materialisation / merge
+                // state and keep a retry timer armed instead of dropping them.
+                if self.disk_changed
+                    && self.disk_merge.is_none()
+                    && self.disk_merge_retry_at.is_none()
+                    && self.pending_projection.is_none()
+                    && !self.shared_pending
+                {
+                    self.disk_merge_retry_at =
+                        Some(tokio::time::Instant::now() + self.hub.disk_merge_timeout());
+                }
+                return Ok(());
+            }
+        };
+        let changed = self.baseline.as_deref() != Some(disk.as_str());
+        let external_changed = self
+            .disk_resolution
+            .as_ref()
+            .is_some_and(|resolution| resolution.snapshot.external != disk);
         if external_changed {
             self.disk_resolution = None;
             self.disk_merge = None;
@@ -847,10 +866,7 @@ impl Room {
             if self.pending_materialise.is_none() {
                 self.publish_document();
             }
-        } else if self.disk_resolution.is_none()
-            && self.pending_projection.is_none()
-            && let Some(disk) = disk
-        {
+        } else if self.disk_resolution.is_none() && self.pending_projection.is_none() {
             self.request_disk_merge(socket, disk).await?;
         }
         Ok(())
@@ -1518,7 +1534,20 @@ impl Room {
                         send(socket, Message::Binary(diff.into())).await?;
                         self.request_flush(socket).await?;
                     }
-                    CheckoutMatch::Changed => {}
+                    CheckoutMatch::Changed => {
+                        // If the room itself is stopping or switching workspace/session, exit quietly;
+                        // otherwise a brief external Git flip between AgentHub ticks must reconnect
+                        // and re-check rather than leaving shared_pending idle without a flush.
+                        if !self.hub.checkout_gate().is_closing()
+                            && self.hub.revision() == self.revision
+                            && self.hub.workspace() == self.workspace
+                        {
+                            return Err(
+                                "Состояние Git checkout временно не совпадает; переподключение для сверки."
+                                    .into(),
+                            );
+                        }
+                    }
                     CheckoutMatch::TransientError(error) => {
                         return Err(format!(
                             "Временная ошибка проверки Git при восстановлении документа: {error}"
@@ -1718,11 +1747,21 @@ impl Room {
                         // Server still holds the exact pre-edit personal projection (no other
                         // session updated it concurrently). Re-send only if local context still matches.
                         let current_shared = self.text.get_string(&self.doc.transact());
-                        let current_disk = self.disk.read().await.ok();
+                        let current_disk = match self.disk.read().await {
+                            Ok(disk) => disk,
+                            Err(error) => {
+                                // Preserve PendingProjection across transient disk-read locks
+                                // and trigger reconnect/re-verification.
+                                self.pending_projection = Some(pending);
+                                return Err(format!(
+                                    "Временная ошибка чтения диска при сверке проекции: {error}"
+                                ));
+                            }
+                        };
                         let base_matches = pending.workspace == self.workspace
                             && pending.head == self.head
                             && pending.expected_shared == current_shared
-                            && pending.expected_disk == current_disk
+                            && pending.expected_disk.as_deref() == Some(current_disk.as_str())
                             && self.hub.can_edit(&self.relative);
                         if base_matches {
                             match self.checkout_matches_room().await {
@@ -2198,6 +2237,7 @@ impl Room {
         self.disk_merge = Some(DiskMerge {
             id,
             snapshot,
+            server_personal: self.personal.clone(),
             deadline: tokio::time::Instant::now() + self.hub.disk_merge_timeout(),
         });
         send_json(socket, request).await
@@ -2312,7 +2352,7 @@ impl Room {
         self.pending_materialise = None;
         self.pending_projection = Some(PendingProjection {
             target_text: personal.clone(),
-            expected_personal: Some(merge.snapshot.personal),
+            expected_personal: merge.server_personal,
             expected_shared: shared,
             expected_disk: Some(merge.snapshot.external),
             workspace: self.workspace.clone(),
