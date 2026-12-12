@@ -28,6 +28,7 @@ pub mod instance_registry;
 pub mod localisation;
 pub mod repo_sync;
 pub mod review_host;
+pub mod review_launcher;
 pub mod review_server;
 pub mod session;
 mod ticket_workflow;

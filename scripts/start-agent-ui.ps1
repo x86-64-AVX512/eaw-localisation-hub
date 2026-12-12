@@ -789,20 +789,13 @@ function Stop-AgentProcess {
     if ($agentStartCheckTimer) { $agentStartCheckTimer.Stop() }
     $script:startedAgentProcess=$null
     [void](Sync-AgentProcessReference)
-    $forced = $false
     if ($script:agentProcess -and -not $script:agentProcess.HasExited) {
         if (-not (Request-AgentGracefulShutdown -Process $script:agentProcess -TimeoutMilliseconds 10000)) {
-            $forced = $true
-            Stop-Process -Id $script:agentProcess.Id -ErrorAction Stop
-            [void]$script:agentProcess.WaitForExit(2000)
+            throw (Get-EawUiText -Text 'Agent ещё работает. Дождитесь завершения операций и повторите остановку.')
         }
     }
     $script:agentProcess = $null
-    $status.Text = if ($forced) {
-        (Get-EawUiText -Text 'Desktop Agent остановлен принудительно (аварийное завершение).')
-    } else {
-        (Get-EawUiText -Text 'Desktop Agent остановлен.')
-    }
+    $status.Text = (Get-EawUiText -Text 'Desktop Agent остановлен.')
     Update-AgentStateView -LocalOnly
 }
 
@@ -1013,10 +1006,17 @@ $reviewButton.Add_Click({
         $reviewButton.Enabled = $false
         $status.Text = (Get-EawUiText -Text 'Открытие Review…')
         $form.Refresh()
-        $arguments='-NoProfile -ExecutionPolicy Bypass -File '+(Quote-AgentArgument (Join-Path $PSScriptRoot 'start-hub.ps1'))
+        $launcher = Get-AgentLaunchSpec
+        if ($launcher.Native) {
+            $executable = $launcher.Executable
+            $arguments = 'review'
+        } else {
+            $executable = (Get-Command powershell.exe).Source
+            $arguments='-NoProfile -ExecutionPolicy Bypass -File '+(Quote-AgentArgument (Join-Path $PSScriptRoot 'start-hub.ps1'))
+        }
         New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
         $errorLog = Join-Path $logDirectory 'review-launch.err.log'
-        $process = Start-Process -FilePath (Get-Command powershell.exe).Source -ArgumentList $arguments -WorkingDirectory $projectRoot `
+        $process = Start-Process -FilePath $executable -ArgumentList $arguments -WorkingDirectory $projectRoot `
             -WindowStyle Hidden -RedirectStandardError $errorLog -PassThru
         # Windows PowerShell reports no ExitCode unless the handle is opened before exit.
         [void]$process.Handle
@@ -1070,10 +1070,10 @@ $updateClientButton.Add_Click({
 $showTrayItem.Add_Click({ $form.Show(); $form.WindowState = 'Normal'; $form.Activate() })
 $tray.Add_DoubleClick({ $form.Show(); $form.WindowState = 'Normal'; $form.Activate() })
 $startTrayItem.Add_Click({ try { Start-AgentProcess } catch { $tray.ShowBalloonTip(4000, 'EaW Hub', $_.Exception.Message, 'Error') } })
-$stopTrayItem.Add_Click({ try { Stop-AgentProcess } catch {} })
+$stopTrayItem.Add_Click({ try { Stop-AgentProcess } catch { $tray.ShowBalloonTip(4000, 'EaW Hub', $_.Exception.Message, 'Error') } })
 $exitTrayItem.Add_Click({
+    try { Stop-AgentProcess } catch { $tray.ShowBalloonTip(4000, 'EaW Hub', $_.Exception.Message, 'Error'); return }
     $script:allowExit = $true
-    try { Stop-AgentProcess } catch {}
     $tray.Visible = $false
     $form.Close()
 })
@@ -1084,8 +1084,12 @@ $form.Add_FormClosing({
         $form.Hide()
         $tray.ShowBalloonTip(2500, 'EaW Hub', (Get-EawUiText -Text 'Desktop Agent продолжает работать в области уведомлений.'), 'Info')
     } elseif (-not $script:allowExit) {
+        try { Stop-AgentProcess } catch {
+            $eventArgs.Cancel = $true
+            $status.Text = $_.Exception.Message
+            return
+        }
         $script:allowExit = $true
-        try { Stop-AgentProcess } catch {}
         $tray.Visible = $false
     }
 })

@@ -133,7 +133,7 @@ pub fn is_valid_hex_nonce_32(nonce: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-async fn running_review_owns_port(endpoint: &ReviewEndpoint) -> bool {
+pub(crate) async fn running_review_owns_port(endpoint: &ReviewEndpoint) -> bool {
     let Ok(nonce) = random_hex_nonce_32() else {
         return false;
     };
@@ -265,6 +265,24 @@ pub fn publish_review_host_endpoint(
 
 type PendingLaunches = Arc<Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>>;
 
+pub(crate) fn host_command(executable: &Path, url_arg: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(executable);
+    cmd.arg(url_arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("WEBVIEW2_")
+        {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd
+}
+
 /// Tracks pending `EaWReview.exe` launch handshakes (`POST /api/review-open-result`).
 #[derive(Clone)]
 pub struct ReviewHostLauncher {
@@ -367,20 +385,7 @@ impl ReviewHostLauncher {
             format!("{origin}/#{}", serializer.finish())
         };
 
-        let mut cmd = tokio::process::Command::new(executable);
-        cmd.arg(&url_arg)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        for (key, _) in std::env::vars_os() {
-            if key
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("WEBVIEW2_")
-            {
-                cmd.env_remove(&key);
-            }
-        }
+        let mut cmd = host_command(executable, &url_arg);
 
         let mut child = cmd
             .spawn()

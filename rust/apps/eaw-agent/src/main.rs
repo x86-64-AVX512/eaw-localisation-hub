@@ -46,6 +46,15 @@ async fn main() -> ExitCode {
                     }
                 };
             }
+            "review" => {
+                return match eaw_agent::review_launcher::launch(&argv[1..]).await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("{err}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             "backup" => {
                 return match run_backup_command(&argv[1..]).await {
                     Ok(()) => ExitCode::SUCCESS,

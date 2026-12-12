@@ -821,6 +821,7 @@
   "Desktop Agent завершился с кодом {0}. Проверьте журнал: {1}": "Desktop Agent exited with code {0}. Check the log: {1}",
   "Desktop Agent запущен (PID {0}). Токен получен из Windows Credential Manager.": "Desktop Agent started (PID {0}). Token retrieved from Windows Credential Manager.",
   "Desktop Agent остановлен.": "Desktop Agent stopped.",
+  "Agent ещё работает. Дождитесь завершения операций и повторите остановку.": "Agent is still running. Wait for operations to finish and try stopping it again.",
   "Desktop Agent продолжает работать в области уведомлений.": "Desktop Agent is still running in the notification area.",
   "Desktop Agent уже запущен (PID {0}).": "Desktop Agent is already running (PID {0}).",
   "EaW Hub – ошибка запуска": "EaW Hub – startup error",

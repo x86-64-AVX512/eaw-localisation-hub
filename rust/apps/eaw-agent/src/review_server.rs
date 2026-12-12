@@ -714,7 +714,7 @@ async fn handle_request(
         if headers.contains_key(header::ORIGIN) || !token_matches(bearer, &state.token) {
             return status_only(StatusCode::FORBIDDEN);
         }
-        let _ = state.graceful_shutdown_tx.send(true);
+        state.graceful_shutdown_tx.send_replace(true);
         return json_response(
             StatusCode::OK,
             port,

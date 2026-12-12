@@ -137,7 +137,7 @@ fn remote_deployment_script_preserves_state_and_enforces_security_baseline() {
         "trying the existing server image as an offline base.",
         "Dockerfile.incremental",
         "docker tag \"$PREVIOUS_IMAGE\" \"$ROLLBACK_IMAGE\"",
-        "docker tag \"$ROLLBACK_IMAGE\" \"$TARGET_IMAGE\"",
+        "docker tag \"$ROLLBACK_IMAGE\" \"$RESTORE_IMAGE\"",
         "docker compose port server 3210",
         "rm -rf -- \"$STAGE\" \"${STAGE}.rollback\"",
         "trap on_exit EXIT",
@@ -622,7 +622,14 @@ fn remote_deployment_script_executes_custom_port_image_rollback_and_exit_trap_cl
         return;
     };
 
-    for scenario in ["custom-port-ok", "health-fail-rollback", "cp-fail-rollback"] {
+    for scenario in [
+        "custom-port-ok",
+        "health-fail-rollback",
+        "cp-fail-rollback",
+        "bad-archive",
+        "tag-fail",
+        "restore-fail",
+    ] {
         let temp = std::env::temp_dir().join(format!(
             "eaw-rust-deploy-{scenario}-{}",
             Uuid::new_v4().simple()
@@ -672,10 +679,14 @@ if [ "$1" = compose ]; then
     config) echo eaw-hub:latest; exit 0 ;;
     build) exit 0 ;;
     up|logs) exit 0 ;;
-    port) echo "127.0.0.1:4321"; exit 0 ;;
+    port) echo "192.0.2.1:4321"; exit 0 ;;
   esac
 fi
-if [ "$1" = tag ]; then exit 0; fi
+if [ "$1" = tag ]; then
+  if [ "$SCENARIO" = tag-fail ] && [ "$2" = previous-img-sha ]; then exit 1; fi
+  if [ "$SCENARIO" = restore-fail ] && [ "$2" != previous-img-sha ]; then exit 1; fi
+  exit 0
+fi
 if [ "$1" = image ] && [ "$2" = rm ]; then exit 0; fi
 echo "Unexpected docker invocation: $*" >&2
 exit 90
@@ -711,13 +722,20 @@ exit 90
             );
         }
 
-        let curl_stub = if scenario == "health-fail-rollback" {
+        if scenario == "bad-archive" {
+            command = command.replace(r#"tar -xzf "$ROLLBACK" -C "$ROLLBACK_STAGE""#, "false");
+        }
+        let curl_stub = if matches!(
+            scenario,
+            "health-fail-rollback" | "bad-archive" | "restore-fail"
+        ) {
             "curl() { printf '%s\\n' \"$*\" >> \"$FAKE_CURL\"; return 1; }\nsleep() { :; }\n"
         } else {
             "curl() { printf '%s\\n' \"$*\" >> \"$FAKE_CURL\"; printf '%s\\n' '{\"ok\":true}'; }\nsleep() { :; }\n"
         };
-        let prelude =
-            format!("export PATH=\"$FAKE_BIN:$PATH\"\nchmod +x \"$FAKE_BIN/docker\"\n{curl_stub}");
+        let prelude = format!(
+            "export PATH=\"$FAKE_BIN:$PATH\"\nchmod +x \"$FAKE_BIN/docker\"\nwget() {{ return 1; }}\n{curl_stub}"
+        );
 
         let out = std::process::Command::new(&bash)
             .args([
@@ -727,6 +745,7 @@ exit 90
                 &format!("{prelude}{command}"),
             ])
             .current_dir(&temp)
+            .env("SCENARIO", scenario)
             .env("FAKE_BIN", format!("{dir}/bin"))
             .env("FAKE_AUDIT", format!("{dir}/docker.log"))
             .env("FAKE_CURL", format!("{dir}/curl.log"))
@@ -751,7 +770,7 @@ exit 90
                 );
                 assert_eq!(version_after, "new");
                 assert!(
-                    curl_log.contains("http://127.0.0.1:4321/health"),
+                    curl_log.contains("http://192.0.2.1:4321/health"),
                     "expected custom port health check, got: {curl_log}"
                 );
                 assert!(audit.contains("tag previous-img-sha eaw-hub-rollback:rel-1"));
@@ -764,6 +783,18 @@ exit 90
                     audit.contains("tag eaw-hub-rollback:rel-1 eaw-hub:latest"),
                     "rollback must restore previous docker image tag; audit:\n{audit}"
                 );
+            }
+            "bad-archive" | "restore-fail" => {
+                assert_eq!(out.status.code(), Some(32));
+                assert!(!audit.contains("image rm"));
+                if scenario == "bad-archive" {
+                    assert_eq!(version_after, "new");
+                }
+            }
+            "tag-fail" => {
+                assert_eq!(out.status.code(), Some(29));
+                assert_eq!(version_after, "old");
+                assert!(!audit.contains("compose build"));
             }
             "cp-fail-rollback" => {
                 assert!(!out.status.success());

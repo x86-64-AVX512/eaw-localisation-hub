@@ -215,7 +215,7 @@ impl SshConnection {
                 Ok(Some(msg)) => msg,
                 Ok(None) => break,
                 Err(_) => {
-                    let _ = channel.close().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), channel.close()).await;
                     return Err(format!(
                         "Превышен таймаут выполнения удалённой команды ({} с).",
                         timeout.as_secs()
@@ -338,9 +338,10 @@ impl SshConnection {
     }
 
     pub async fn close(self) {
-        let _ = self
-            .handle
-            .disconnect(Disconnect::ByApplication, "", "en")
-            .await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.handle.disconnect(Disconnect::ByApplication, "", "en"),
+        )
+        .await;
     }
 }

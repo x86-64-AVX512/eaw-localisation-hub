@@ -165,57 +165,91 @@ async fn read_bounded(response: reqwest::Response, limit: usize) -> Result<Vec<u
 }
 
 fn validate_backup_content_type(content_type: Option<&str>) -> Result<(), String> {
-    let Some(raw) = content_type else {
-        return Ok(());
-    };
-    let mime = raw
+    let mime = content_type
+        .unwrap_or_default()
         .split(';')
         .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if matches!(
-        mime.as_str(),
-        "" | "application/gzip" | "application/x-gzip" | "application/octet-stream"
-    ) {
+        .unwrap_or_default()
+        .trim();
+    if mime.eq_ignore_ascii_case("application/gzip") {
         return Ok(());
     }
     Err(format!(
-        "Unexpected backup Content-Type '{mime}'; expected application/gzip"
+        "Unexpected backup Content-Type '{mime}', expected application/gzip"
     ))
 }
 
+// Check one file at a time so validation never retains the entire expanded bundle.
+#[derive(serde::Deserialize)]
+struct BackupManifest {
+    schema: u32,
+    #[serde(deserialize_with = "validate_files", rename = "files")]
+    _files: (),
+}
+
+fn validate_files<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
+    use base64::Engine;
+    use serde::de::{Error, SeqAccess, Visitor};
+
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        path: String,
+        #[serde(rename = "dataBase64")]
+        data: String,
+    }
+
+    struct Files;
+    impl<'de> Visitor<'de> for Files {
+        type Value = ();
+
+        fn expecting(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
+            fmt.write_str("an array of backup files")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut files: A) -> Result<(), A::Error> {
+            while let Some(file) = files.next_element::<Entry>()? {
+                let path = file.path.replace('\\', "/");
+                let supported = matches!(
+                    path.as_str(),
+                    "auth.json"
+                        | "tickets.json"
+                        | "branch-merges.json"
+                        | "room-index.json"
+                        | "recovery-pepper.key"
+                        | "events.json"
+                ) || path.starts_with("documents/")
+                    || path.starts_with("audit/");
+                if !supported || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+                    return Err(A::Error::custom("invalid backup path"));
+                }
+                let mut buf = [0; 3072];
+                let mut chunks = file.data.as_bytes().chunks(4096).peekable();
+                while let Some(chunk) = chunks.next() {
+                    if chunks.peek().is_some() && chunk.ends_with(b"=") {
+                        return Err(A::Error::custom("unexpected base64 padding"));
+                    }
+                    base64::engine::general_purpose::STANDARD
+                        .decode_slice(chunk, &mut buf)
+                        .map_err(A::Error::custom)?;
+                }
+            }
+            Ok(())
+        }
+    }
+    input.deserialize_seq(Files)
+}
+
 pub fn validate_gzip_backup_payload(compressed: &[u8]) -> Result<(), String> {
-    if compressed.len() < 18 || compressed[0] != 0x1f || compressed[1] != 0x8b {
-        return Err("Downloaded backup is not a valid gzip archive".into());
+    let decoder = MultiGzDecoder::new(compressed);
+    let mut bounded = decoder.take(MAX_UNCOMPRESSED_BACKUP_BYTES as u64 + 1);
+    let parsed =
+        serde_json::from_reader::<_, BackupManifest>(std::io::BufReader::new(&mut bounded));
+    if bounded.limit() == 0 {
+        return Err("Downloaded backup exceeds uncompressed size limit".into());
     }
-    let mut decoder = MultiGzDecoder::new(compressed);
-    let mut buf = [0u8; 64 * 1024];
-    let mut prefix = Vec::with_capacity(128);
-    let mut total_uncompressed: usize = 0;
-    loop {
-        let n = decoder
-            .read(&mut buf)
-            .map_err(|err| format!("Downloaded backup gzip integrity check failed: {err}"))?;
-        if n == 0 {
-            break;
-        }
-        total_uncompressed = total_uncompressed.saturating_add(n);
-        if total_uncompressed > MAX_UNCOMPRESSED_BACKUP_BYTES {
-            return Err("Downloaded backup exceeds uncompressed size limit".into());
-        }
-        if prefix.len() < 128 {
-            let take = (128 - prefix.len()).min(n);
-            prefix.extend_from_slice(&buf[..take]);
-        }
-    }
-    if total_uncompressed == 0 {
-        return Err("Downloaded backup archive is empty".into());
-    }
-    let header_text = String::from_utf8_lossy(&prefix);
-    let trimmed = header_text.trim_start();
-    if !trimmed.starts_with('{') || !trimmed.contains("\"schema\"") {
-        return Err("Downloaded backup archive does not contain an EaW Hub backup manifest".into());
+    let manifest = parsed.map_err(|err| format!("Invalid gzip backup or manifest: {err}"))?;
+    if manifest.schema != 1 {
+        return Err("Unsupported backup schema".into());
     }
     Ok(())
 }
@@ -378,11 +412,21 @@ mod tests {
         use std::io::Write;
 
         assert!(validate_backup_content_type(Some("application/gzip")).is_ok());
-        assert!(validate_backup_content_type(Some("application/octet-stream")).is_ok());
-        assert!(validate_backup_content_type(None).is_ok());
+        assert!(validate_backup_content_type(Some("application/octet-stream")).is_err());
+        assert!(validate_backup_content_type(None).is_err());
         assert!(validate_backup_content_type(Some("text/html; charset=utf-8")).is_err());
         assert!(validate_backup_content_type(Some("application/json")).is_err());
 
+        for invalid in [
+            r#"{"schema":2,"files":[]}"#,
+            r#"{"schema":1}"#,
+            r#"{"schema":1,"files":["#,
+            r#"{"schema":1,"files":[{}]}"#,
+        ] {
+            let mut writer = GzEncoder::new(Vec::new(), Compression::default());
+            writer.write_all(invalid.as_bytes()).unwrap();
+            assert!(validate_gzip_backup_payload(&writer.finish().unwrap()).is_err());
+        }
         // Plain HTML with HTTP 200 must be rejected before encryption.
         assert!(validate_gzip_backup_payload(b"<html><body>Proxy error</body></html>").is_err());
 

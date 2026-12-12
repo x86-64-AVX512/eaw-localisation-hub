@@ -38,6 +38,20 @@ try {
         throw 'Backup script did not create an encrypted file.'
     }
 
+    $originalBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($result.Backup))
+    foreach ($case in @('bad_manifest', 'no_type')) {
+        $rejected = $false
+        try {
+            [void](& (Join-Path $PSScriptRoot 'backup-server.ps1') -Server $server `
+                -Destination $destination -Keep 1 -AdminToken "eaw_backup_$case" -PassphraseCredentialTarget $credentialTarget)
+        } catch {
+            $rejected = $_.Exception.Message -match 'Content-Type|manifest'
+        }
+        if (-not $rejected -or [Convert]::ToBase64String([IO.File]::ReadAllBytes($result.Backup)) -cne $originalBytes) {
+            throw "Backup validation or retention failed for $case."
+        }
+    }
+
     $unauthorizedRejected = $false
     try {
         [void](& (Join-Path $PSScriptRoot 'backup-server.ps1') -Server $server `

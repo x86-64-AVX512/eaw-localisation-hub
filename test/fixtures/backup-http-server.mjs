@@ -32,6 +32,16 @@ const server = http.createServer((request, response) => {
     response.end('<html><body>Proxy login page</body></html>');
     return;
   }
+  if (request.headers.authorization === 'Bearer eaw_backup_bad_manifest') {
+    response.writeHead(200, { 'content-type': 'application/gzip' });
+    response.end(gzipSync('{"schema":1,"files":['));
+    return;
+  }
+  if (request.headers.authorization === 'Bearer eaw_backup_no_type') {
+    response.writeHead(200);
+    response.end(validGzipBackup);
+    return;
+  }
   if (request.headers.authorization !== 'Bearer eaw_backup_test') {
     response.writeHead(401, { 'content-type': 'application/json' });
     response.end(JSON.stringify({ error: 'Backup token required' }));

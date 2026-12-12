@@ -114,6 +114,7 @@ function Stop-CurrentClient {
         } catch { Write-UpdateStatus -Stage 'switching' -Message (Get-EawUiText -Text 'Не удалось закрыть Review: {0}' -Values @($($_.Exception.Message))) }
     }
     $instancePath = Join-Path $stateRoot 'agent-instance.json'
+    $agent = $null
     if (Test-Path -LiteralPath $instancePath -PathType Leaf) {
         try {
             $instance = Get-Content -LiteralPath $instancePath -Raw -Encoding utf8 | ConvertFrom-Json
@@ -127,28 +128,28 @@ function Stop-CurrentClient {
             }).Count -gt 0
             if ([Math]::Abs(($agent.StartTime.ToUniversalTime() - [DateTime]::Parse([string]$instance.startedAt).ToUniversalTime()).TotalSeconds) -le 10 -and
                 $matchesAgent) {
-                $stoppedGracefully = $false
-                $sessionPath = Join-Path $stateRoot 'review-session.json'
-                if (Test-Path -LiteralPath $sessionPath -PathType Leaf) {
-                    try {
-                        $session = Get-Content -LiteralPath $sessionPath -Raw -Encoding utf8 | ConvertFrom-Json
-                        if ($session.schema -eq 1 -and [int]$session.pid -eq $agent.Id -and
-                            $session.origin -cmatch '^http://127\.0\.0\.1:\d+$' -and
-                            -not [string]::IsNullOrWhiteSpace([string]$session.token)) {
-                            [void](Invoke-RestMethod -Method Post -Uri ($session.origin + '/api/shutdown') -Headers @{
-                                Authorization = 'Bearer ' + [string]$session.token
-                            } -TimeoutSec 3)
-                            $stoppedGracefully = $agent.WaitForExit(10000)
-                        }
-                    } catch {}
-                }
-                if (-not $stoppedGracefully -and -not $agent.HasExited) {
-                    Write-UpdateStatus -Stage 'switching' -Message (Get-EawUiText -Text 'Agent не завершился штатно; выполняется аварийная остановка процесса…')
+                if ($agent.ProcessName -eq 'node') {
+                    # Legacy Node clients have no shutdown endpoint.
                     Stop-Process -Id $agent.Id -ErrorAction Stop
-                    [void]$agent.WaitForExit(5000)
+                } else {
+                    $sessionPath = Join-Path $stateRoot 'review-session.json'
+                    $session = Get-Content -LiteralPath $sessionPath -Raw -Encoding utf8 | ConvertFrom-Json
+                    if ($session.schema -ne 1 -or [int]$session.pid -ne $agent.Id -or
+                        $session.origin -cnotmatch '^http://127\.0\.0\.1:\d+$' -or
+                        [string]::IsNullOrWhiteSpace([string]$session.token)) {
+                        throw 'Cannot confirm the active Desktop Agent session.'
+                    }
+                    [void](Invoke-RestMethod -Method Post -Uri ($session.origin + '/api/shutdown') -Headers @{
+                        Authorization = 'Bearer ' + [string]$session.token
+                    } -TimeoutSec 3)
+                }
+                if (-not $agent.WaitForExit(10000)) {
+                    throw 'Desktop Agent is still finishing its work. Retry the update after it exits.'
                 }
             }
-        } catch { Write-UpdateStatus -Stage 'switching' -Message (Get-EawUiText -Text 'Не удалось остановить старый Agent: {0}' -Values @($($_.Exception.Message))) }
+        } catch {
+            if ($agent -and -not $agent.HasExited) { throw }
+        }
     }
     $owner = Get-OwnerProcess
     if ($owner) {
@@ -259,8 +260,8 @@ try {
     Write-UpdateStatus -Stage 'installing' -Message (Get-EawUiText -Text 'Устанавливается клиент {0}; Windows может запросить права администратора…' -Values @($($release.Version))) -Version $release.Version
     $cancelUpdate.Token.ThrowIfCancellationRequested()
     Hide-ClientUpdateWindow
-    $clientStopped = $true
     Stop-CurrentClient
+    $clientStopped = $true
     if (-not (Invoke-ClientInstaller -InstallerPath $installerPath -InstallRoot $projectRoot)) {
         Write-UpdateStatus -Stage 'cancelled' -Message (Get-EawUiText -Text 'Обновление отменено.')
         return

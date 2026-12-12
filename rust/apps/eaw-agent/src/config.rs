@@ -13,6 +13,7 @@ Usage: eaw-agent --repo PATH [--server ws://127.0.0.1:3210]
        [--token TOKEN | --token-file PATH] [--windows-credentials]
        eaw-agent backup --server URL [--output FILE] [--token-file PATH]
        [--passphrase-file PATH] [--unencrypted]
+       eaw-agent review [FILE]
        eaw-agent --check-codex | --client-metadata
 ";
 
