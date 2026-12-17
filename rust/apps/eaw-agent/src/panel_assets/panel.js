@@ -693,7 +693,7 @@ function renderState(state) {
 
   renderHealth();
   renderGitCard();
-  if (state.update) renderUpdate(state.update);
+  if (state.update && !activeUpdateOpId) renderUpdate(state.update);
 }
 
 function renderUpdate(record) {
@@ -732,9 +732,14 @@ function renderUpdate(record) {
     ['starting', 'checking', 'downloading', 'verifying'].includes(record.Stage);
   cancelBtn.classList.toggle('hidden', !cancellable);
 
-  if (!inProgress && updatePollTimer) {
-    clearInterval(updatePollTimer);
-    updatePollTimer = null;
+  if (!inProgress) {
+    if (updatePollTimer) {
+      clearInterval(updatePollTimer);
+      updatePollTimer = null;
+    }
+    if (!activeUpdateOpId || record.OperationId === activeUpdateOpId) {
+      activeUpdateOpId = '';
+    }
   }
 }
 
@@ -808,6 +813,16 @@ async function refreshUpdateStatus() {
   try {
     const query = activeUpdateOpId ? `?operationId=${encodeURIComponent(activeUpdateOpId)}` : '';
     const res = await api(`/api/panel/update/status${query}`);
+    if (activeUpdateOpId) {
+      if (res.operationError) {
+        renderUpdate(res.operationError);
+        return;
+      }
+      if (res.status && res.status.OperationId === activeUpdateOpId) {
+        renderUpdate(res.status);
+      }
+      return;
+    }
     renderUpdate(res.status || res.operationError || null);
   } catch (err) {
     setBanner(err.message, 'error');

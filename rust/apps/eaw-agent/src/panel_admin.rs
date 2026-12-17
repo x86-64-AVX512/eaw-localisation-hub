@@ -1047,6 +1047,27 @@ mod tests {
         );
         assert!(state.admin_session.lock().await.is_none());
 
+        // Account logout also revokes and clears any active admin session.
+        revoked.store(false, Ordering::SeqCst);
+        *state.admin_session.lock().await = Some(AdminSession {
+            token: Zeroizing::new("admin-secret".to_owned()),
+            server: mock_server_url.clone(),
+            issued_at: Instant::now(),
+            user: json!({ "displayName": "Admin", "roles": ["admin"] }),
+        });
+        assert_eq!(
+            http.post(format!("{base}/api/panel/account/logout"))
+                .bearer_auth(&token)
+                .json(&json!({ "server": mock_server_url }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(revoked.load(Ordering::SeqCst));
+        assert!(state.admin_session.lock().await.is_none());
+
         mock_task.abort();
         panel_task.abort();
         let _ = std::fs::remove_dir_all(&dir);

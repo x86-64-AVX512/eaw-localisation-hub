@@ -26,6 +26,7 @@ use eaw_win::desktop::{self, MutexGuard, Process};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -94,33 +95,43 @@ impl Drop for FileCleanupGuard {
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 pub(crate) fn verify_request_auth(
     state: &PanelState,
     headers: &HeaderMap,
 ) -> std::result::Result<(), Response> {
     let expected_origin = format!("http://127.0.0.1:{}", state.port);
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-        && !origin.eq_ignore_ascii_case(&expected_origin)
-    {
-        return Err(err_json(StatusCode::FORBIDDEN, "Invalid request origin"));
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let Ok(origin_str) = origin.to_str() else {
+            return Err(err_json(StatusCode::FORBIDDEN, "Invalid request origin"));
+        };
+        if !origin_str.eq_ignore_ascii_case(&expected_origin) {
+            return Err(err_json(StatusCode::FORBIDDEN, "Invalid request origin"));
+        }
     }
-    let provided = headers
+    if let Some(site) = headers.get("sec-fetch-site") {
+        let Ok(site_str) = site.to_str() else {
+            return Err(err_json(StatusCode::FORBIDDEN, "Invalid Sec-Fetch-Site"));
+        };
+        if !matches!(site_str, "same-origin" | "none") {
+            return Err(err_json(
+                StatusCode::FORBIDDEN,
+                "Cross-site request blocked",
+            ));
+        }
+    }
+    let Some(provided) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or_default();
-    if !constant_time_eq(provided.as_bytes(), state.token.as_bytes()) {
+    else {
+        return Err(err_json(
+            StatusCode::UNAUTHORIZED,
+            "Control Panel authorization required",
+        ));
+    };
+    let a = provided.as_bytes();
+    let b = state.token.as_bytes();
+    if a.len() != b.len() || !bool::from(a.ct_eq(b)) {
         return Err(err_json(
             StatusCode::UNAUTHORIZED,
             "Control Panel authorization required",
@@ -170,22 +181,24 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    if let Err(err) = fs::rename(&tmp, path) {
-        if matches!(
-            err.kind(),
-            std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-        ) {
-            let _ = fs::remove_file(path);
-            if let Err(err2) = fs::rename(&tmp, path) {
-                let _ = fs::remove_file(&tmp);
-                return Err(err2);
+    // Never delete the live target before renaming; std::fs::rename uses MOVEFILE_REPLACE_EXISTING
+    // on Windows and a brief retry handles transient antivirus/indexer read locks safely.
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 => {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(25 * (attempt + 1)));
             }
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
         }
     }
-    Ok(())
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
 fn read_json_bom<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
@@ -253,7 +266,7 @@ fn build_http_client(loopback: bool) -> std::result::Result<reqwest::Client, Str
 }
 
 async fn read_bounded_json(
-    response: reqwest::Response,
+    mut response: reqwest::Response,
 ) -> std::result::Result<(StatusCode, Value), String> {
     let status = response.status();
     if let Some(len) = response.content_length()
@@ -261,12 +274,16 @@ async fn read_bounded_json(
     {
         return Err("Server response is too large".into());
     }
-    let bytes = response
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|err| format!("Failed to read response: {err}"))?;
-    if bytes.len() > MAX_REMOTE_JSON_BYTES {
-        return Err("Server response is too large".into());
+        .map_err(|err| format!("Failed to read response: {err}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_JSON_BYTES {
+            return Err("Server response is too large".into());
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
         let text = String::from_utf8_lossy(&bytes).trim().to_owned();
@@ -621,6 +638,8 @@ async fn save_config(
 struct PickRepoPayload {
     #[serde(default)]
     initial: String,
+    #[serde(default)]
+    purpose: String,
 }
 
 async fn pick_repo(
@@ -633,9 +652,14 @@ async fn pick_repo(
     }
     let initial =
         (!payload.initial.trim().is_empty()).then(|| PathBuf::from(payload.initial.trim()));
-    let title = match eaw_win::UiLanguage::load(Some(&state.state_dir)) {
-        eaw_win::UiLanguage::Russian => "Выберите каталог репозитория EaW",
-        eaw_win::UiLanguage::English => "Select EaW Repository Folder",
+    let title = match (
+        payload.purpose.as_str(),
+        eaw_win::UiLanguage::load(Some(&state.state_dir)),
+    ) {
+        ("backup", eaw_win::UiLanguage::Russian) => "Выберите каталог резервных копий",
+        ("backup", eaw_win::UiLanguage::English) => "Select Backup Directory",
+        (_, eaw_win::UiLanguage::Russian) => "Выберите каталог репозитория EaW",
+        (_, eaw_win::UiLanguage::English) => "Select EaW Repository Folder",
     };
     match tokio::task::spawn_blocking(move || eaw_win::pick_folder(initial.as_deref(), title)).await
     {
@@ -964,6 +988,7 @@ async fn account_login(
     .await
     {
         Ok((status, body)) if status.is_success() => {
+            panel_admin::close_admin_session(&state).await;
             match save_auth_token_and_sanitize(&state.state_dir, &payload.server, body).await {
                 Ok(sanitized) => ok_json(sanitized),
                 Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err),
@@ -997,6 +1022,7 @@ async fn account_redeem(
     .await
     {
         Ok((status, body)) if status.is_success() => {
+            panel_admin::close_admin_session(&state).await;
             match save_auth_token_and_sanitize(&state.state_dir, &payload.server, body).await {
                 Ok(sanitized) => ok_json(sanitized),
                 Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err),
@@ -1030,6 +1056,7 @@ async fn account_recover_password(
     .await
     {
         Ok((status, body)) if status.is_success() => {
+            panel_admin::close_admin_session(&state).await;
             match save_auth_token_and_sanitize(&state.state_dir, &payload.server, body).await {
                 Ok(sanitized) => ok_json(sanitized),
                 Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err),
@@ -1150,6 +1177,7 @@ async fn account_logout(
         .await;
     }
     let _ = credentials::remove(&target);
+    panel_admin::close_admin_session(&state).await;
     notify_running_agent_credential_changed(&state.state_dir).await;
     ok_json(json!({ "ok": true }))
 }
@@ -1849,6 +1877,32 @@ mod tests {
             .unwrap();
         assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
 
+        let cross_site = http
+            .get(format!("{base}/api/panel/state"))
+            .bearer_auth(&token)
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross_site.status(), StatusCode::FORBIDDEN);
+
+        // Non-UTF-8 Origin header is also rejected (regression test).
+        let mut raw_headers = HeaderMap::new();
+        raw_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+        );
+        raw_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        assert_eq!(
+            verify_request_auth(&_state, &raw_headers)
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
         // Authorized state request returns expected structure without leaking secrets.
         let st: Value = http
             .get(format!("{base}/api/panel/state"))
@@ -2047,5 +2101,37 @@ mod tests {
         mock_server.abort();
         server.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_json_aborts_oversized_chunked_response() {
+        let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/big",
+            get(|| async {
+                let chunk = vec![b'a'; 64 * 1024];
+                let stream = futures_util::stream::iter(
+                    (0..40).map(move |_| Ok::<Vec<u8>, std::io::Error>(chunk.clone())),
+                );
+                axum::body::Body::from_stream(stream)
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = build_http_client(true).unwrap();
+        let resp = client
+            .get(format!("http://127.0.0.1:{port}/big"))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.content_length().is_none());
+        let err = read_bounded_json(resp).await.unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        srv.abort();
     }
 }

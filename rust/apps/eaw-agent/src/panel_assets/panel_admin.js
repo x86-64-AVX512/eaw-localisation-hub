@@ -127,7 +127,7 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
 
   function handleAdminError(err) {
     setBanner(err.message, 'error');
-    if (err.reauthRequired || /password|парол|session|сесси/i.test(err.message)) {
+    if (err.reauthRequired === true) {
       selectTab('admin');
       document.getElementById('admin-password').focus();
     }
@@ -526,7 +526,7 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
     try {
       const res = await api('/api/panel/pick-repo', {
         method: 'POST',
-        body: { initial: document.getElementById('backup-dest').value.trim() },
+        body: { initial: document.getElementById('backup-dest').value.trim(), purpose: 'backup' },
       });
       if (res.path) document.getElementById('backup-dest').value = res.path;
     } catch (err) {

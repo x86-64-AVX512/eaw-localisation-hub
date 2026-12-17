@@ -178,11 +178,30 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let tmp = path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
     fs::write(&tmp, bytes).map_err(|err| format!("Could not write {}: {err}", tmp.display()))?;
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Could not update {}: {err}", path.display()));
+    // Never delete the live target before renaming; std::fs::rename uses MOVEFILE_REPLACE_EXISTING
+    // on Windows and a brief retry handles transient antivirus/indexer read locks safely.
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 => {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(25 * (attempt + 1)));
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
     }
-    Ok(())
+    let _ = fs::remove_file(&tmp);
+    Err(format!(
+        "Could not update {}: {}",
+        path.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_owned())
+    ))
 }
 
 fn read_json_bom<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
@@ -219,7 +238,7 @@ fn read_language_preference(state_dir: &Path) -> String {
     let raw: Option<Value> = read_json_bom(&state_dir.join("ui-language.json"));
     match raw
         .as_ref()
-        .and_then(|v| v.get("language"))
+        .and_then(|v| v.get("preference"))
         .and_then(Value::as_str)
     {
         Some("ru") => "ru".to_owned(),
@@ -380,7 +399,7 @@ async fn set_language(
         "ru" | "en" | "auto" => payload.preference,
         _ => return err_json(StatusCode::BAD_REQUEST, "Unsupported language preference"),
     };
-    let bytes = json!({ "language": normalized }).to_string().into_bytes();
+    let bytes = json!({ "preference": normalized }).to_string().into_bytes();
     if let Err(err) = write_atomic_bytes(&state.state_dir.join("ui-language.json"), &bytes) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
@@ -910,17 +929,31 @@ mod tests {
                 .status(),
             StatusCode::BAD_REQUEST
         );
-        assert_eq!(
-            http.post(format!("{base}/api/deployer/language"))
-                .bearer_auth(&token)
-                .json(&json!({ "preference": "en" }))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
+        let lang_resp: Value = http
+            .post(format!("{base}/api/deployer/language"))
+            .bearer_auth(&token)
+            .json(&json!({ "preference": "en" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lang_resp["language"], "en");
         assert_eq!(read_language_preference(&dir), "en");
+        assert_eq!(effective_language(&dir), "en");
+        let lang_ru: Value = http
+            .post(format!("{base}/api/deployer/language"))
+            .bearer_auth(&token)
+            .json(&json!({ "preference": "ru" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lang_ru["language"], "ru");
+        assert_eq!(effective_language(&dir), "ru");
 
         // Deploy without trusted fingerprint is rejected before touching SSH.
         assert_eq!(

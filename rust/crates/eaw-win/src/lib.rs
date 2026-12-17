@@ -66,6 +66,20 @@ fn pick_shell_item(
     title: &str,
     folders_only: bool,
 ) -> std::io::Result<Option<std::path::PathBuf>> {
+    let initial = initial.map(std::path::Path::to_path_buf);
+    let title = title.to_owned();
+    // Run the STA COM dialog on a dedicated thread so a reused worker thread that previously
+    // initialized MTA never fails with RPC_E_CHANGED_MODE.
+    std::thread::spawn(move || pick_shell_item_sta(initial.as_deref(), &title, folders_only))
+        .join()
+        .map_err(|_| std::io::Error::other("File dialog thread panicked"))?
+}
+
+fn pick_shell_item_sta(
+    initial: Option<&std::path::Path>,
+    title: &str,
+    folders_only: bool,
+) -> std::io::Result<Option<std::path::PathBuf>> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::Foundation::ERROR_CANCELLED;
@@ -77,18 +91,28 @@ fn pick_shell_item(
         FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog,
         IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
     };
-    use windows::core::HSTRING;
+    use windows::core::{HSTRING, PWSTR};
 
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
-            // SAFETY: created only after a successful CoInitializeEx on this thread.
+            // SAFETY: created only after a successful CoInitializeEx on this dedicated thread.
             unsafe { CoUninitialize() };
         }
     }
 
+    struct CoMemGuard(PWSTR);
+    impl Drop for CoMemGuard {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                // SAFETY: pointer was allocated by Shell COM (GetDisplayName) and owned by caller.
+                unsafe { CoTaskMemFree(Some(self.0.0.cast())) };
+            }
+        }
+    }
+
     let io_err = |err: windows::core::Error| std::io::Error::other(err.to_string());
-    // SAFETY: STA apartment is initialized and balanced on this thread. All COM objects
+    // SAFETY: STA apartment is initialized and balanced on this dedicated thread. All COM objects
     // and shell strings are released before CoUninitialize runs in Drop.
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED)
@@ -121,9 +145,13 @@ fn pick_shell_item(
             Err(err) => return Err(io_err(err)),
         }
         let item = dialog.GetResult().map_err(io_err)?;
-        let ptr = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(io_err)?;
-        let path = OsString::from_wide(ptr.as_wide());
-        CoTaskMemFree(Some(ptr.0.cast()));
+        let ptr = CoMemGuard(item.GetDisplayName(SIGDN_FILESYSPATH).map_err(io_err)?);
+        if ptr.0.0.is_null() {
+            return Err(std::io::Error::other(
+                "Shell dialog returned an empty path pointer",
+            ));
+        }
+        let path = OsString::from_wide(ptr.0.as_wide());
         Ok(Some(path.into()))
     }
 }

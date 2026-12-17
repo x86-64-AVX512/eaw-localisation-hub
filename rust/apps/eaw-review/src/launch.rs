@@ -93,7 +93,7 @@ impl Launch {
     }
 
     pub(crate) fn english(&self) -> bool {
-        english(&self.fragment)
+        parameter(&self.fragment, "panel").is_none() && english(&self.fragment)
     }
 
     pub(crate) fn kind(&self) -> WindowKind {
@@ -261,12 +261,10 @@ mod tests {
                 "{fragment}"
             );
         }
-        assert_eq!(
-            Launch::parse(&input(LOOPBACK, "panel=control"))
-                .unwrap()
-                .kind(),
-            WindowKind::ControlPanel
-        );
+        let control_english =
+            Launch::parse(&input(LOOPBACK, "panel=control&readOnly=english")).unwrap();
+        assert_eq!(control_english.kind(), WindowKind::ControlPanel);
+        assert!(!control_english.english());
         assert_eq!(
             Launch::parse(&input(LOOPBACK, "panel=deployer"))
                 .unwrap()
