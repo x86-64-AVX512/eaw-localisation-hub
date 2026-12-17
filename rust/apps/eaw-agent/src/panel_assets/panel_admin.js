@@ -71,6 +71,7 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
   let selectedUserId = null;
   let auditCursor = '';
   let auditQueryBase = '';
+  let adminViewEpoch = 0;
 
   function serverUrl() {
     return getServer().trim();
@@ -126,6 +127,7 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
   }
 
   function clearSensitiveState() {
+    adminViewEpoch += 1;
     adminSession = { active: false, isAdmin: false };
     users = [];
     selectedUserId = null;
@@ -133,6 +135,10 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
     auditQueryBase = '';
     document.getElementById('admin-password').value = '';
     document.getElementById('admin-temp-pw').value = '';
+    document.getElementById('backup-pass-1').value = '';
+    document.getElementById('backup-pass-2').value = '';
+    document.getElementById('backup-result').textContent = '';
+    document.getElementById('backup-result').classList.add('hidden');
     document.getElementById('admin-users-body').replaceChildren();
     document.getElementById('admin-invites-body').replaceChildren();
     document.getElementById('admin-user-actions').classList.add('hidden');
@@ -187,8 +193,10 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
   }
 
   async function loadUsers() {
+    const epoch = adminViewEpoch;
     try {
       const res = await api(`/api/panel/admin/users?server=${encodeURIComponent(serverUrl())}`);
+      if (epoch !== adminViewEpoch) return;
       users = Array.isArray(res.users) ? res.users : [];
       const tbody = document.getElementById('admin-users-body');
       tbody.replaceChildren();
@@ -234,8 +242,10 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
   }
 
   async function loadInvites() {
+    const epoch = adminViewEpoch;
     try {
       const res = await api(`/api/panel/admin/invites?server=${encodeURIComponent(serverUrl())}`);
+      if (epoch !== adminViewEpoch) return;
       const invites = Array.isArray(res.invites) ? res.invites : [];
       const tbody = document.getElementById('admin-invites-body');
       tbody.replaceChildren();
@@ -290,6 +300,7 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
   }
 
   async function loadAudit(reset) {
+    const epoch = adminViewEpoch;
     try {
       if (reset) {
         auditCursor = '';
@@ -308,6 +319,7 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
         ? `${auditQueryBase}&before=${encodeURIComponent(auditCursor)}`
         : auditQueryBase;
       const res = await api(`/api/panel/admin/audit?${query}`);
+      if (epoch !== adminViewEpoch) return;
       const records = Array.isArray(res.records) ? res.records : [];
       const tbody = document.getElementById('audit-body');
       const detailsBox = document.getElementById('audit-details');
@@ -380,12 +392,15 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
 
   // Wire buttons
   document.getElementById('btn-admin-open').addEventListener('click', async () => {
+    const epoch = adminViewEpoch;
     const pwInput = document.getElementById('admin-password');
     try {
-      adminSession = await api('/api/panel/admin/session/open', {
+      const opened = await api('/api/panel/admin/session/open', {
         method: 'POST',
         body: { server: serverUrl(), password: pwInput.value },
       });
+      if (epoch !== adminViewEpoch) return;
+      adminSession = opened;
       pwInput.value = '';
       renderSessionPill();
       setBanner(
@@ -393,9 +408,10 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
         'ok',
       );
       await loadUsers();
+      if (epoch !== adminViewEpoch) return;
       await loadInvites();
     } catch (err) {
-      setBanner(err.message, 'error');
+      if (epoch === adminViewEpoch) setBanner(err.message, 'error');
     }
   });
 
@@ -514,6 +530,7 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
   });
 
   document.getElementById('btn-invite-create').addEventListener('click', async () => {
+    const epoch = adminViewEpoch;
     const roles = checkedValues('admin-invite-roles');
     const maxUses = Number(document.getElementById('invite-max-uses').value) || 1;
     const expiresInHours = Number(document.getElementById('invite-hours').value) || 72;
@@ -522,13 +539,14 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
         method: 'POST',
         body: { server: serverUrl(), roles, maxUses, expiresInHours },
       });
+      if (epoch !== adminViewEpoch) return;
       if (res.code) {
         document.getElementById('invite-code-value').textContent = res.code;
         document.getElementById('invite-code-box').classList.remove('hidden');
       }
       await loadInvites();
     } catch (err) {
-      handleAdminError(err);
+      if (epoch === adminViewEpoch) handleAdminError(err);
     }
   });
 

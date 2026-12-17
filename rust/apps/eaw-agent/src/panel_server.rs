@@ -63,6 +63,7 @@ pub(crate) struct PanelState {
     after_update: bool,
     native_tray: bool,
     initial_tab: Option<String>,
+    pub(crate) credential_lock: tokio::sync::Mutex<()>,
     pub(crate) auth_epoch: AtomicU64,
     pub(crate) admin_session: tokio::sync::Mutex<Option<AdminSession>>,
 }
@@ -589,9 +590,9 @@ async fn get_state(State(state): State<Arc<PanelState>>, headers: HeaderMap) -> 
                 "remoteRef": st.get("remoteRef").and_then(Value::as_str).unwrap_or_default(),
             }))
         });
-        json!({ "settings": settings, "status": status, "checkout": checkout })
+        json!({ "repo": cfg.repo.trim(), "settings": settings, "status": status, "checkout": checkout })
     } else {
-        json!({ "settings": RepositorySyncSettings::default(), "status": null, "checkout": null })
+        json!({ "repo": "", "settings": RepositorySyncSettings::default(), "status": null, "checkout": null })
     };
 
     let update_status: Option<Value> = read_json_bom(&state.state_dir.join("update-status.json"));
@@ -939,7 +940,7 @@ pub(crate) fn read_stored_agent_token(
 }
 
 async fn save_auth_token_and_sanitize(
-    state_dir: &Path,
+    state: &PanelState,
     server: &str,
     mut body: Value,
 ) -> std::result::Result<Value, String> {
@@ -956,11 +957,20 @@ async fn save_auth_token_and_sanitize(
         .unwrap_or("EaW Hub user")
         .to_owned();
     let target = credentials::target(server.trim(), "AgentToken").map_err(|e| e.to_string())?;
-    credentials::write(&target, &user_name, token.as_str()).map_err(|e| e.to_string())?;
+    let displaced_admin = {
+        // Hold credential_lock while swapping AgentToken and advancing auth_epoch so a
+        // concurrent admin_session_open can never pair the old token with the new epoch.
+        let _cred_guard = state.credential_lock.lock().await;
+        credentials::write(&target, &user_name, token.as_str()).map_err(|e| e.to_string())?;
+        panel_admin::take_admin_session_and_bump_epoch(state).await
+    };
+    if let Some(old_admin) = displaced_admin {
+        panel_admin::revoke_displaced_admin_session(old_admin).await;
+    }
     if let Some(obj) = body.as_object_mut() {
         obj.remove("token");
     }
-    notify_running_agent_credential_changed(state_dir).await;
+    notify_running_agent_credential_changed(&state.state_dir).await;
     Ok(body)
 }
 
@@ -1013,8 +1023,7 @@ async fn account_login(
     .await
     {
         Ok((status, body)) if status.is_success() => {
-            panel_admin::close_admin_session(&state).await;
-            match save_auth_token_and_sanitize(&state.state_dir, &payload.server, body).await {
+            match save_auth_token_and_sanitize(&state, &payload.server, body).await {
                 Ok(sanitized) => ok_json(sanitized),
                 Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err),
             }
@@ -1047,8 +1056,7 @@ async fn account_redeem(
     .await
     {
         Ok((status, body)) if status.is_success() => {
-            panel_admin::close_admin_session(&state).await;
-            match save_auth_token_and_sanitize(&state.state_dir, &payload.server, body).await {
+            match save_auth_token_and_sanitize(&state, &payload.server, body).await {
                 Ok(sanitized) => ok_json(sanitized),
                 Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err),
             }
@@ -1081,8 +1089,7 @@ async fn account_recover_password(
     .await
     {
         Ok((status, body)) if status.is_success() => {
-            panel_admin::close_admin_session(&state).await;
-            match save_auth_token_and_sanitize(&state.state_dir, &payload.server, body).await {
+            match save_auth_token_and_sanitize(&state, &payload.server, body).await {
                 Ok(sanitized) => ok_json(sanitized),
                 Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err),
             }
@@ -1188,21 +1195,31 @@ async fn account_logout(
         Ok(t) => t,
         Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
     };
-    if let Ok(Some(cred)) = credentials::read(&target)
-        && !cred.secret.is_empty()
-    {
+    let (old_agent_token, displaced_admin) = {
+        let _cred_guard = state.credential_lock.lock().await;
+        let old_token = credentials::read(&target)
+            .ok()
+            .flatten()
+            .filter(|c| !c.secret.is_empty())
+            .map(|c| c.secret);
+        let _ = credentials::remove(&target);
+        let old_admin = panel_admin::take_admin_session_and_bump_epoch(&state).await;
+        (old_token, old_admin)
+    };
+    if let Some(secret) = old_agent_token {
         let body = json!({});
         let _ = call_hub_api(
             &payload.server,
             Method::POST,
             "/api/auth/logout",
-            Some(cred.secret.as_str()),
+            Some(secret.as_str()),
             Some(&body),
         )
         .await;
     }
-    let _ = credentials::remove(&target);
-    panel_admin::close_admin_session(&state).await;
+    if let Some(old_admin) = displaced_admin {
+        panel_admin::revoke_displaced_admin_session(old_admin).await;
+    }
     notify_running_agent_credential_changed(&state.state_dir).await;
     ok_json(json!({ "ok": true }))
 }
@@ -1774,6 +1791,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         after_update,
         native_tray,
         initial_tab,
+        credential_lock: tokio::sync::Mutex::new(()),
         auth_epoch: AtomicU64::new(0),
         admin_session: tokio::sync::Mutex::new(None),
     });
@@ -1839,6 +1857,7 @@ pub(crate) mod test_support {
             after_update: false,
             native_tray: true,
             initial_tab: Some("git".into()),
+            credential_lock: tokio::sync::Mutex::new(()),
             auth_epoch: AtomicU64::new(0),
             admin_session: tokio::sync::Mutex::new(None),
         });

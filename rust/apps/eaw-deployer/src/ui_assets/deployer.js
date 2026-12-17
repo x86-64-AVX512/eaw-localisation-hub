@@ -109,6 +109,7 @@ let lastSeq = 0;
 let pollTimer = null;
 let pollEpoch = 0;
 let pollInFlight = false;
+let pollPending = false;
 
 function t(key, vars = {}) {
   let raw = (I18N[lang] && I18N[lang][key]) || I18N.ru[key] || key;
@@ -292,14 +293,17 @@ function handleEvent(rec) {
 }
 
 async function pollOnce(epoch) {
-  if (pollInFlight) return;
+  if (pollInFlight) {
+    pollPending = true;
+    return;
+  }
   pollInFlight = true;
   try {
     const res = await api(`/api/deployer/events?since=${lastSeq}`);
-    if (epoch !== undefined && epoch !== pollEpoch) return;
+    if (epoch !== pollEpoch) return;
     running = Boolean(res.running);
     pendingInspection = res.pendingInspection || null;
-    if (lastSeq > 0 && typeof res.oldestSeq === 'number' && res.oldestSeq > lastSeq + 1) {
+    if (typeof res.oldestSeq === 'number' && res.oldestSeq > lastSeq + 1) {
       const skipped = res.oldestSeq - lastSeq - 1;
       appendLog(t('skippedEvents', { count: skipped }));
     }
@@ -312,10 +316,13 @@ async function pollOnce(epoch) {
     }
     renderButtonsAndFingerprint();
   } catch (err) {
-    setBanner(err.message, 'error');
+    if (epoch === pollEpoch) setBanner(err.message, 'error');
   } finally {
     pollInFlight = false;
-    if (running && (epoch === undefined || epoch === pollEpoch)) {
+    if (pollPending) {
+      pollPending = false;
+      void pollOnce(pollEpoch);
+    } else if (running && epoch === pollEpoch) {
       schedulePoll(pollEpoch);
     }
   }
@@ -338,6 +345,10 @@ function startPolling() {
   if (pollTimer) {
     clearTimeout(pollTimer);
     pollTimer = null;
+  }
+  if (pollInFlight) {
+    pollPending = true;
+    return;
   }
   void pollOnce(pollEpoch);
 }
@@ -421,7 +432,7 @@ document.getElementById('btn-trust-accept').addEventListener('click', async () =
     trustedHost = cfg.Host || '';
     trustedPort = Number(cfg.Port || 22);
     pendingInspection = null;
-    await pollOnce();
+    startPolling();
     renderButtonsAndFingerprint();
   } catch (err) {
     setBanner(err.message, 'error');

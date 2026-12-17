@@ -356,6 +356,7 @@ let pendingRecoveryCode = '';
 let activeUpdateOpId = '';
 let updatePollTimer = null;
 let formHydrated = false;
+let sensitiveEpoch = 0;
 
 function t(key) {
   return (I18N[lang] && I18N[lang][key]) || I18N.ru[key] || key;
@@ -697,6 +698,9 @@ function renderState(state) {
 }
 
 function renderUpdate(record) {
+  if (activeUpdateOpId && record && record.OperationId !== activeUpdateOpId) {
+    return;
+  }
   const box = document.getElementById('update-summary');
   const progressWrap = document.getElementById('update-progress-wrap');
   const progressFill = document.getElementById('update-progress-fill');
@@ -704,6 +708,7 @@ function renderUpdate(record) {
   const cancelBtn = document.getElementById('btn-update-cancel');
 
   if (!record || !record.Stage) {
+    if (activeUpdateOpId) return;
     box.textContent = t('updateIdle');
     progressWrap.classList.add('hidden');
     cancelBtn.classList.add('hidden');
@@ -818,7 +823,7 @@ async function refreshUpdateStatus() {
   try {
     const query = opId ? `?operationId=${encodeURIComponent(opId)}` : '';
     const res = await api(`/api/panel/update/status${query}`);
-    if (opId && opId !== activeUpdateOpId) return;
+    if (opId !== activeUpdateOpId) return;
     if (opId) {
       if (res.operationError) {
         renderUpdate(res.operationError);
@@ -862,9 +867,13 @@ function currentConfigPayload() {
 
 async function triggerGitAction(action) {
   try {
-    const body = { repo: document.getElementById('cfg-repo').value.trim(), action };
+    const repo = document.getElementById('cfg-repo').value.trim();
+    const body = { repo, action };
     if (action === 'update') {
-      body.checkout = currentState?.gitSync?.checkout || null;
+      const stateRepo = (currentState?.gitSync?.repo || '').trim();
+      const repoMatches =
+        repo.length > 0 && stateRepo.toLowerCase() === repo.toLowerCase();
+      body.checkout = repoMatches ? currentState?.gitSync?.checkout || null : null;
     }
     await api('/api/panel/git-sync/action', {
       method: 'POST',
@@ -980,9 +989,10 @@ function wireEvents() {
 
   document.getElementById('btn-open-updates').addEventListener('click', async () => {
     selectTab('updates');
+    if (activeUpdateOpId) return;
     try {
       const res = await api('/api/panel/update/check', { method: 'POST' });
-      renderUpdate(res.status);
+      if (!activeUpdateOpId) renderUpdate(res.status);
     } catch (err) {
       setBanner(err.message, 'error');
     }
@@ -1014,6 +1024,7 @@ function wireEvents() {
 
   // Account actions
   function clearSensitiveAccountState() {
+    sensitiveEpoch += 1;
     pendingRecoveryCode = '';
     document.getElementById('recovery-code-value').textContent = '';
     document.getElementById('recovery-box').classList.add('hidden');
@@ -1046,6 +1057,7 @@ function wireEvents() {
   document.getElementById('btn-check-me').addEventListener('click', () => void runHealthCheck());
 
   document.getElementById('btn-login').addEventListener('click', async () => {
+    const epoch = sensitiveEpoch;
     try {
       const res = await api('/api/panel/account/login', {
         method: 'POST',
@@ -1055,12 +1067,13 @@ function wireEvents() {
           password: document.getElementById('acc-password').value,
         },
       });
+      if (epoch !== sensitiveEpoch) return;
       document.getElementById('acc-password').value = '';
       showAccountUser(res);
       setBanner(t('login'), 'ok');
       await refreshState(true);
     } catch (err) {
-      setBanner(err.message, 'error');
+      if (epoch === sensitiveEpoch) setBanner(err.message, 'error');
     }
   });
 
@@ -1071,6 +1084,7 @@ function wireEvents() {
       setBanner(t('passwordMismatch'), 'error');
       return;
     }
+    const epoch = sensitiveEpoch;
     try {
       const res = await api('/api/panel/account/redeem', {
         method: 'POST',
@@ -1081,6 +1095,7 @@ function wireEvents() {
           password: pw,
         },
       });
+      if (epoch !== sensitiveEpoch) return;
       document.getElementById('acc-password').value = '';
       document.getElementById('acc-password-confirm').value = '';
       document.getElementById('acc-code').value = '';
@@ -1088,7 +1103,7 @@ function wireEvents() {
       setBanner(t('redeemInvite'), 'ok');
       await refreshState(true);
     } catch (err) {
-      setBanner(err.message, 'error');
+      if (epoch === sensitiveEpoch) setBanner(err.message, 'error');
     }
   });
 
@@ -1099,6 +1114,7 @@ function wireEvents() {
       setBanner(t('passwordMismatch'), 'error');
       return;
     }
+    const epoch = sensitiveEpoch;
     try {
       const res = await api('/api/panel/account/password/recover', {
         method: 'POST',
@@ -1109,6 +1125,7 @@ function wireEvents() {
           newPassword: pw,
         },
       });
+      if (epoch !== sensitiveEpoch) return;
       document.getElementById('acc-password').value = '';
       document.getElementById('acc-password-confirm').value = '';
       document.getElementById('acc-code').value = '';
@@ -1116,7 +1133,7 @@ function wireEvents() {
       setBanner(t('recoverPassword'), 'ok');
       await refreshState(true);
     } catch (err) {
-      setBanner(err.message, 'error');
+      if (epoch === sensitiveEpoch) setBanner(err.message, 'error');
     }
   });
 
@@ -1241,6 +1258,7 @@ function wireEvents() {
   });
 
   document.getElementById('btn-cli-issue').addEventListener('click', async () => {
+    const epoch = sensitiveEpoch;
     try {
       const res = await api('/api/panel/cli/grants', {
         method: 'POST',
@@ -1249,6 +1267,7 @@ function wireEvents() {
           minutes: Number(document.getElementById('cli-ttl').value),
         },
       });
+      if (epoch !== sensitiveEpoch) return;
       const token = res.data?.token || '';
       if (token) {
         document.getElementById('cli-token-value').textContent = token;
@@ -1256,7 +1275,7 @@ function wireEvents() {
       }
       await loadCliSettings();
     } catch (err) {
-      setBanner(err.message, 'error');
+      if (epoch === sensitiveEpoch) setBanner(err.message, 'error');
     }
   });
 
@@ -1271,9 +1290,10 @@ function wireEvents() {
 
   // Updates
   document.getElementById('btn-update-check').addEventListener('click', async () => {
+    if (activeUpdateOpId) return;
     try {
       const res = await api('/api/panel/update/check', { method: 'POST' });
-      renderUpdate(res.status);
+      if (!activeUpdateOpId) renderUpdate(res.status);
     } catch (err) {
       setBanner(err.message, 'error');
     }

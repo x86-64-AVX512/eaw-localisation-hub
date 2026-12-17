@@ -71,13 +71,24 @@ async fn revoke_management_token(server: &str, token: &str) {
     .await;
 }
 
-pub(crate) async fn close_admin_session(state: &PanelState) {
-    // Advance auth_epoch before clearing so any concurrent in-flight admin_session_open
+pub(crate) async fn take_admin_session_and_bump_epoch(state: &PanelState) -> Option<AdminSession> {
+    // Advance auth_epoch before taking the session so any concurrent admin_session_open
     // sees the change and revokes its late token instead of reviving a stale session.
     state.auth_epoch.fetch_add(1, Ordering::SeqCst);
-    let existing = state.admin_session.lock().await.take();
+    state.admin_session.lock().await.take()
+}
+
+pub(crate) async fn revoke_displaced_admin_session(session: AdminSession) {
+    revoke_management_token(&session.server, session.token.as_str()).await;
+}
+
+pub(crate) async fn close_admin_session(state: &PanelState) {
+    let existing = {
+        let _cred_guard = state.credential_lock.lock().await;
+        take_admin_session_and_bump_epoch(state).await
+    };
     if let Some(session) = existing {
-        revoke_management_token(&session.server, session.token.as_str()).await;
+        revoke_displaced_admin_session(session).await;
     }
 }
 
@@ -185,9 +196,8 @@ async fn open_admin_session_with_agent_token(
     server: String,
     agent_token: Zeroizing<String>,
     password: Zeroizing<String>,
+    open_epoch: u64,
 ) -> Response {
-    let open_epoch = state.auth_epoch.load(Ordering::SeqCst);
-
     // Verify the saved account actually holds a management role before opening a session.
     match call_hub_api(
         &server,
@@ -287,11 +297,18 @@ async fn admin_session_open(
     if password.is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "Password is required");
     }
-    let agent_token = match read_stored_agent_token(&server) {
-        Ok(t) => t,
-        Err(err) => return err_json(StatusCode::UNAUTHORIZED, err),
+    let (agent_token, open_epoch) = {
+        // Pair the stored AgentToken with auth_epoch atomically under credential_lock so a
+        // concurrent credential write/logout can never split them across different accounts.
+        let _cred_guard = state.credential_lock.lock().await;
+        let token = match read_stored_agent_token(&server) {
+            Ok(t) => t,
+            Err(err) => return err_json(StatusCode::UNAUTHORIZED, err),
+        };
+        let epoch = state.auth_epoch.load(Ordering::SeqCst);
+        (token, epoch)
     };
-    open_admin_session_with_agent_token(&state, server, agent_token, password).await
+    open_admin_session_with_agent_token(&state, server, agent_token, password, open_epoch).await
 }
 
 async fn admin_session_close(State(state): State<Arc<PanelState>>, headers: HeaderMap) -> Response {
@@ -1172,12 +1189,14 @@ mod tests {
         let (_base, _token, state, panel_task, dir) = spawn_test_panel_with_state().await;
         let state_open = Arc::clone(&state);
         let url_open = mock_server_url.clone();
+        let open_epoch = state.auth_epoch.load(Ordering::SeqCst);
         let open_task = tokio::spawn(async move {
             open_admin_session_with_agent_token(
                 &state_open,
                 url_open,
                 Zeroizing::new("agent-token-a".to_owned()),
                 Zeroizing::new("password-a".to_owned()),
+                open_epoch,
             )
             .await
         });
