@@ -13,10 +13,13 @@ name = "eaw-deployer"
 path = "src/main.rs"
 
 [dependencies]
+axum = "0.8"
 base64 = "0.22"
 eaw-core = { path = "../../crates/eaw-core" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+getrandom = "0.4"
 hex = "0.4"
+hmac = "0.12"
 russh = { version = "0.66.1", default-features = false, features = [
     "flate2",
     "ring",
@@ -36,12 +39,16 @@ serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
 tar = "0.4"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 
+[target.'cfg(windows)'.dependencies]
+eaw-win = { path = "../../crates/eaw-win" }
+
 [dev-dependencies]
 rand = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 
 [lints]
 workspace = true

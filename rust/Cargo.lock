@@ -710,11 +710,16 @@ dependencies = [
 name = "eaw-deployer"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "eaw-core",
+ "eaw-win",
  "flate2",
+ "getrandom 0.4.4",
  "hex",
+ "hmac 0.12.1",
  "rand 0.10.5",
+ "reqwest",
  "russh",
  "russh-sftp",
  "serde",

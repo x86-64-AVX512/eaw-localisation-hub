@@ -51,6 +51,21 @@ pub fn pick_folder(
     initial: Option<&std::path::Path>,
     title: &str,
 ) -> std::io::Result<Option<std::path::PathBuf>> {
+    pick_shell_item(initial, title, true)
+}
+
+pub fn pick_file(
+    initial: Option<&std::path::Path>,
+    title: &str,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    pick_shell_item(initial, title, false)
+}
+
+fn pick_shell_item(
+    initial: Option<&std::path::Path>,
+    title: &str,
+    folders_only: bool,
+) -> std::io::Result<Option<std::path::PathBuf>> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::Foundation::ERROR_CANCELLED;
@@ -59,8 +74,8 @@ pub fn pick_folder(
         CoTaskMemFree, CoUninitialize,
     };
     use windows::Win32::UI::Shell::{
-        FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
-        IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog,
+        IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
     };
     use windows::core::HSTRING;
 
@@ -83,11 +98,15 @@ pub fn pick_folder(
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(io_err)?;
         let opts = dialog.GetOptions().map_err(io_err)?;
-        dialog
-            .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)
-            .map_err(io_err)?;
+        let extra = if folders_only {
+            FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR
+        } else {
+            FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR
+        };
+        dialog.SetOptions(opts | extra).map_err(io_err)?;
         dialog.SetTitle(&HSTRING::from(title)).map_err(io_err)?;
-        if let Some(dir) = initial
+        let start_dir = initial.and_then(|p| if p.is_dir() { Some(p) } else { p.parent() });
+        if let Some(dir) = start_dir
             && dir.is_dir()
             && let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(
                 &HSTRING::from(dir.as_os_str()),

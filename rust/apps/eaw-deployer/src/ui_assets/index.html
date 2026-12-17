@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>EaW Hub Deployer</title>
+    <link rel="stylesheet" href="/deployer.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <h1 data-i18n="title">Развёртывание серверной части EaW Hub</h1>
+          <span id="app-version" class="badge"></span>
+        </div>
+        <div class="topbar-meta">
+          <span id="status-pill" class="pill pill-muted"></span>
+          <label class="lang-switch">
+            <span data-i18n="langLabel">Язык</span>
+            <select id="language-select">
+              <option value="auto" data-i18n="langAuto">Авто</option>
+              <option value="ru">Русский</option>
+              <option value="en">English</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <div id="status-banner" class="banner hidden" role="status"></div>
+
+      <main class="content">
+        <section class="card">
+          <p id="subtitle" class="muted"></p>
+          <div class="form-grid">
+            <label for="fld-host">VPS / IP</label>
+            <div class="inline-pair">
+              <input id="fld-host" type="text" placeholder="203.0.113.10" />
+              <label class="inline-label" for="fld-port" data-i18n="portLabel">SSH-порт</label>
+              <input id="fld-port" type="number" min="1" max="65535" value="22" />
+            </div>
+
+            <label for="fld-user" data-i18n="userLabel">Пользователь</label>
+            <input id="fld-user" type="text" value="root" />
+
+            <label for="fld-root" data-i18n="rootLabel">Каталог на VPS</label>
+            <input id="fld-root" type="text" value="/opt/eaw-localisation-hub" />
+
+            <label for="fld-password" data-i18n="passwordLabel">Пароль</label>
+            <input id="fld-password" type="password" autocomplete="off" />
+
+            <label for="fld-key" data-i18n="keyLabel">SSH-ключ (необяз.)</label>
+            <div class="input-row">
+              <input id="fld-key" type="text" />
+              <button id="btn-pick-key" type="button" class="btn-secondary" data-i18n="browse">Обзор…</button>
+            </div>
+
+            <label for="fld-passphrase" data-i18n="passphraseLabel">Пароль ключа</label>
+            <input id="fld-passphrase" type="password" autocomplete="off" />
+          </div>
+
+          <label class="check-row">
+            <input id="fld-prefer-offline" type="checkbox" />
+            <span data-i18n="preferOfflineLabel">Предпочитать оффлайн-сборку Docker (preferOffline)</span>
+          </label>
+
+          <div id="fingerprint-box" class="info-box"></div>
+
+          <!-- Inline confirmation card for newly inspected SSH fingerprint -->
+          <div id="inspect-confirm" class="confirm-box hidden">
+            <strong data-i18n="inspectConfirmTitle">Подтвердите SSH-отпечаток сервера</strong>
+            <p id="inspect-confirm-body"></p>
+            <div class="actions">
+              <button id="btn-trust-accept" type="button" class="btn-primary" data-i18n="trustAccept">Доверять этому серверу</button>
+              <button id="btn-trust-reject" type="button" class="btn-secondary" data-i18n="trustReject">Отклонить</button>
+            </div>
+          </div>
+
+          <!-- Inline confirmation card before starting deploy -->
+          <div id="deploy-confirm" class="confirm-box warn hidden">
+            <strong data-i18n="deployConfirmTitle">Подтверждение развёртывания</strong>
+            <p id="deploy-confirm-body"></p>
+            <div class="actions">
+              <button id="btn-deploy-confirm" type="button" class="btn-primary" data-i18n="deployConfirmYes">Начать развёртывание</button>
+              <button id="btn-deploy-cancel" type="button" class="btn-secondary" data-i18n="cancel">Отмена</button>
+            </div>
+          </div>
+
+          <div class="actions">
+            <button id="btn-inspect" type="button" class="btn-secondary" data-i18n="inspectBtn">Проверить VPS</button>
+            <button id="btn-deploy" type="button" class="btn-primary" disabled></button>
+            <button id="btn-diagnose" type="button" class="btn-secondary" disabled data-i18n="diagnoseBtn">Диагностика VPS</button>
+            <button id="btn-clear-log" type="button" class="btn-secondary" data-i18n="clearLogBtn">Очистить лог</button>
+          </div>
+        </section>
+
+        <section class="card log-card">
+          <div class="card-head">
+            <h2 data-i18n="logHeading">Журнал операций</h2>
+            <span id="status-line" class="muted"></span>
+          </div>
+          <pre id="log-box" class="log-box"></pre>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="/deployer.js"></script>
+  </body>
+</html>

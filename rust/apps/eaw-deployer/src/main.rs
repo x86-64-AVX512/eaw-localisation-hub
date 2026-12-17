@@ -1,26 +1,24 @@
-//! Native SSH/SFTP Server Deployer CLI (`apps/deployer/src/main.mjs`).
+//! Native SSH/SFTP Server Deployer CLI & WebView2 UI (`apps/deployer/src/main.mjs`).
 
 #![forbid(unsafe_code)]
 
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::SystemTime;
 
-use eaw_core::constants::DISPLAY_VERSION;
-use eaw_deployer::deployment_core::{
-    DeploymentRequest, RawDeploymentRequest, RemoteDeploymentParams, create_server_payload,
-    deployment_id, remote_deployment_command, remote_inspection_command,
-    validate_deployment_request,
+use eaw_deployer::actions::{
+    resolve_project_root, run_deploy, run_diagnose, run_inspect, run_terminate_process,
 };
-use eaw_deployer::ssh_client::{DEPLOY_EXEC_TIMEOUT, SshConnection};
+use eaw_deployer::deployment_core::{
+    DeploymentRequest, RawDeploymentRequest, validate_deployment_request,
+};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "Usage: eaw-deployer [--project-root PATH] inspect|deploy|diagnose|terminate-process\n\
-Reads a single JSON request line from stdin and emits JSONL events to stdout.\n";
+const USAGE: &str = "Usage: eaw-deployer [--project-root PATH] ui|inspect|deploy|diagnose|terminate-process\n\
+Reads a single JSON request line from stdin for CLI actions and emits JSONL events to stdout.\n";
 
-fn emit(event: &str, mut detail: Value) {
+fn emit_stdout(event: &str, mut detail: Value) {
     if let Some(map) = detail.as_object_mut() {
         map.insert("event".to_owned(), Value::String(event.to_owned()));
     } else {
@@ -46,139 +44,6 @@ fn read_request() -> Result<DeploymentRequest, String> {
     validate_deployment_request(raw)
 }
 
-fn resolve_project_root(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
-    if let Some(root) = explicit {
-        return Ok(root);
-    }
-    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-    let bin_dir = exe.parent().ok_or("Не найден каталог eaw-deployer.")?;
-    let candidates = [
-        bin_dir.to_path_buf(),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.."),
-    ];
-    candidates
-        .into_iter()
-        .find(|dir| dir.join("Dockerfile").is_file() && dir.join("apps/server").is_dir())
-        .ok_or_else(|| "Не найден каталог серверных файлов (Dockerfile и apps/server).".to_owned())
-}
-
-async fn run_inspect(request: &DeploymentRequest) -> Result<(), String> {
-    let conn = SshConnection::connect(request, request.accept_new_host_key).await?;
-    let command = remote_inspection_command(&request.remote_root);
-    let result = conn.execute(&command, |_, _| {}).await;
-    let fingerprint = conn.fingerprint.clone();
-    conn.close().await;
-    let output = result?;
-    let remote_version = output
-        .stdout
-        .trim()
-        .lines()
-        .last()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("<unknown>");
-    emit(
-        "inspection",
-        json!({
-            "fingerprint": fingerprint,
-            "remoteVersion": remote_version,
-            "localVersion": DISPLAY_VERSION,
-        }),
-    );
-    Ok(())
-}
-
-async fn run_deploy(request: &DeploymentRequest, project_root: &Path) -> Result<(), String> {
-    if request.host_fingerprint.is_none() {
-        return Err("Сначала проверьте VPS и подтвердите его SSH-отпечаток.".into());
-    }
-    emit(
-        "progress",
-        json!({ "message": format!("Сборка серверного пакета {DISPLAY_VERSION}…") }),
-    );
-    let payload = create_server_payload(project_root, DISPLAY_VERSION)?;
-    let release_id = deployment_id(DISPLAY_VERSION, SystemTime::now())?;
-    let upload_path = format!("/tmp/eaw-hub-{release_id}.tar.gz");
-
-    emit(
-        "progress",
-        json!({ "message": format!("SHA-256 пакета: {}", payload.digest) }),
-    );
-    let conn = SshConnection::connect(request, false).await?;
-    let fingerprint = conn.fingerprint.clone();
-
-    emit("progress", json!({ "message": "Загрузка пакета на VPS…" }));
-    if let Err(err) = conn.upload(&payload.archive_path, &upload_path).await {
-        conn.close().await;
-        return Err(err);
-    }
-
-    emit(
-        "progress",
-        json!({ "message": "Создание резервной копии и обновление контейнера…" }),
-    );
-    let command = remote_deployment_command(&RemoteDeploymentParams {
-        remote_root: &request.remote_root,
-        upload_path: &upload_path,
-        release_id: &release_id,
-        expected_digest: &payload.digest,
-        prefer_offline: request.prefer_offline,
-    })?;
-    let exec_result = conn
-        .execute_with_timeout(&command, DEPLOY_EXEC_TIMEOUT, |kind, line| {
-            emit("remote", json!({ "kind": kind, "line": line }));
-        })
-        .await;
-    conn.close().await;
-
-    let output = exec_result?;
-    emit(
-        "deployed",
-        json!({
-            "version": DISPLAY_VERSION,
-            "fingerprint": fingerprint,
-            "output": output.stdout.trim(),
-        }),
-    );
-    Ok(())
-}
-
-async fn run_diagnose(request: &DeploymentRequest) -> Result<(), String> {
-    let conn = SshConnection::connect(request, false).await?;
-    let command = [
-        "set -eu",
-        r#"printf "PROCESSES\n""#,
-        "ps -eo pid,etime,stat,comm,args | grep -E 'docker|buildkit|apk|npm' | grep -v grep || true",
-        r#"printf "CONTAINERS\n""#,
-        "docker ps --format '{{.Names}}|{{.Image}}|{{.Status}}'",
-    ]
-    .join("\n");
-    let result = conn.execute(&command, |_, _| {}).await;
-    conn.close().await;
-    let output = result?;
-    emit("diagnosis", json!({ "output": output.stdout.trim() }));
-    Ok(())
-}
-
-async fn run_terminate_process(request: &DeploymentRequest) -> Result<(), String> {
-    let pid = request
-        .process_id
-        .filter(|&id| id >= 2)
-        .ok_or_else(|| "Некорректный PID для остановки.".to_owned())?;
-    let signal = if request.signal.as_deref() == Some("KILL") {
-        "KILL"
-    } else {
-        "TERM"
-    };
-    let conn = SshConnection::connect(request, false).await?;
-    let command = format!("kill -{signal} {pid}");
-    let result = conn.execute(&command, |_, _| {}).await;
-    conn.close().await;
-    result?;
-    emit("terminated", json!({ "processId": pid, "signal": signal }));
-    Ok(())
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -195,7 +60,7 @@ async fn main() -> ExitCode {
             "--project-root" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
-                    emit(
+                    emit_stdout(
                         "error",
                         json!({ "message": "Missing value for --project-root" }),
                     );
@@ -205,7 +70,7 @@ async fn main() -> ExitCode {
             }
             other if action.is_none() => action = Some(other.to_owned()),
             other => {
-                emit(
+                emit_stdout(
                     "error",
                     json!({ "message": format!("Unknown argument: {other}") }),
                 );
@@ -215,23 +80,43 @@ async fn main() -> ExitCode {
         i += 1;
     }
 
+    if action.as_deref() == Some("ui") {
+        #[cfg(windows)]
+        {
+            match eaw_deployer::ui_server::run_ui(project_root_override).await {
+                Ok(()) => return ExitCode::SUCCESS,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("Deployer WebView2 UI requires Windows.");
+            return ExitCode::FAILURE;
+        }
+    }
+
     let result: Result<(), String> = async {
         let Some(act) = action.as_deref() else {
             return Err(
-                "Использование: eaw-deployer inspect|deploy (JSON передаётся через stdin).".into(),
+                "Использование: eaw-deployer ui|inspect|deploy (JSON передаётся через stdin)."
+                    .into(),
             );
         };
         let request = read_request()?;
         match act {
-            "inspect" => run_inspect(&request).await,
+            "inspect" => run_inspect(&request, emit_stdout).await,
             "deploy" => {
                 let root = resolve_project_root(project_root_override)?;
-                run_deploy(&request, &root).await
+                run_deploy(&request, &root, emit_stdout).await
             }
-            "diagnose" => run_diagnose(&request).await,
-            "terminate-process" => run_terminate_process(&request).await,
+            "diagnose" => run_diagnose(&request, emit_stdout).await,
+            "terminate-process" => run_terminate_process(&request, emit_stdout).await,
             _ => Err(
-                "Использование: eaw-deployer inspect|deploy (JSON передаётся через stdin).".into(),
+                "Использование: eaw-deployer ui|inspect|deploy (JSON передаётся через stdin)."
+                    .into(),
             ),
         }
     }
@@ -240,7 +125,7 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            emit("error", json!({ "message": message }));
+            emit_stdout("error", json!({ "message": message }));
             ExitCode::FAILURE
         }
     }
