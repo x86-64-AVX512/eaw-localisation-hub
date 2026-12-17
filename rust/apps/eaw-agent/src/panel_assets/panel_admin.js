@@ -125,9 +125,31 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
     );
   }
 
+  function clearSensitiveState() {
+    adminSession = { active: false, isAdmin: false };
+    users = [];
+    selectedUserId = null;
+    auditCursor = '';
+    auditQueryBase = '';
+    document.getElementById('admin-password').value = '';
+    document.getElementById('admin-temp-pw').value = '';
+    document.getElementById('admin-users-body').replaceChildren();
+    document.getElementById('admin-invites-body').replaceChildren();
+    document.getElementById('admin-user-actions').classList.add('hidden');
+    document.getElementById('invite-code-value').textContent = '';
+    document.getElementById('invite-code-box').classList.add('hidden');
+    document.getElementById('audit-body').replaceChildren();
+    document.getElementById('audit-details').textContent = '';
+    document.getElementById('audit-details').classList.add('hidden');
+    document.getElementById('audit-count').textContent = '';
+    document.getElementById('btn-audit-older').classList.add('hidden');
+    renderSessionPill();
+  }
+
   function handleAdminError(err) {
     setBanner(err.message, 'error');
     if (err.reauthRequired === true) {
+      clearSensitiveState();
       selectTab('admin');
       document.getElementById('admin-password').focus();
     }
@@ -380,8 +402,7 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
   document.getElementById('btn-admin-close').addEventListener('click', async () => {
     try {
       await api('/api/panel/admin/session/close', { method: 'POST' });
-      adminSession = { active: false, isAdmin: false };
-      renderSessionPill();
+      clearSensitiveState();
       setBanner(
         getLang() === 'en' ? 'Management session closed.' : 'Сессия управления завершена.',
         'ok',
@@ -607,5 +628,6 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
       if (name === 'admin') void refreshSession();
       if (name === 'backups') void refreshBackupStatus();
     },
+    clearSensitiveState,
   };
 }

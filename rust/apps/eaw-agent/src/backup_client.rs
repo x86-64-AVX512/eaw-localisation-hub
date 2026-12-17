@@ -148,6 +148,17 @@ fn format_http_error(status: reqwest::StatusCode, body: &[u8]) -> String {
     }
 }
 
+/// Returns true when stderr from `eaw-agent backup-run` indicates an HTTP 401
+/// rejection formatted by `format_http_error`.
+pub(crate) fn is_unauthorized_error_text(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("401 Unauthorized:")
+            || trimmed.starts_with("401:")
+            || trimmed.contains("401 Unauthorized:")
+    })
+}
+
 async fn read_bounded(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
     if let Some(len) = response.content_length()
         && len as usize > limit
@@ -449,6 +460,15 @@ mod tests {
             ),
             "503 Service Unavailable: Backup upstream unavailable"
         );
+        let unauth = format_http_error(
+            reqwest::StatusCode::UNAUTHORIZED,
+            br#"{"error":"invalid token"}"#,
+        );
+        assert_eq!(unauth, "401 Unauthorized: invalid token");
+        assert!(is_unauthorized_error_text(&unauth));
+        assert!(!is_unauthorized_error_text(
+            "Could not connect to 127.0.0.1:4010"
+        ));
     }
 
     #[test]

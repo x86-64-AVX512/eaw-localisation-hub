@@ -11,8 +11,9 @@ use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Query, State};
@@ -62,6 +63,7 @@ pub(crate) struct PanelState {
     after_update: bool,
     native_tray: bool,
     initial_tab: Option<String>,
+    pub(crate) auth_epoch: AtomicU64,
     pub(crate) admin_session: tokio::sync::Mutex<Option<AdminSession>>,
 }
 
@@ -570,9 +572,26 @@ async fn get_state(State(state): State<Arc<PanelState>>, headers: HeaderMap) -> 
         let raw_settings: Option<Value> = read_json_bom(&sync_dir.join("settings.json"));
         let settings = RepositorySyncSettings::from_json(raw_settings.as_ref());
         let status: Option<Value> = read_json_bom(&sync_dir.join("status.json"));
-        json!({ "settings": settings, "status": status })
+        let checkout = status.as_ref().and_then(|st| {
+            let branch = st
+                .get("branch")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let head = st
+                .get("head")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            Some(json!({
+                "branch": branch,
+                "head": head,
+                "upstream": st.get("upstream").and_then(Value::as_str).unwrap_or_default(),
+                "remote": st.get("remote").and_then(Value::as_str).unwrap_or_default(),
+                "remoteRef": st.get("remoteRef").and_then(Value::as_str).unwrap_or_default(),
+            }))
+        });
+        json!({ "settings": settings, "status": status, "checkout": checkout })
     } else {
-        json!({ "settings": RepositorySyncSettings::default(), "status": null })
+        json!({ "settings": RepositorySyncSettings::default(), "status": null, "checkout": null })
     };
 
     let update_status: Option<Value> = read_json_bom(&state.state_dir.join("update-status.json"));
@@ -816,6 +835,9 @@ async fn review_open(State(state): State<Arc<PanelState>>, headers: HeaderMap) -
     }
     if let Err(err) = Command::new(&state.exe)
         .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .arg("review")
         .current_dir(&state.root)
         .spawn()
@@ -834,6 +856,9 @@ async fn codex_install(State(state): State<Arc<PanelState>>, headers: HeaderMap)
         eaw_win::UiLanguage::English => "en",
     };
     if let Err(err) = Command::new(&state.exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .args(["install-codex", "--language", lang])
         .current_dir(&state.root)
         .spawn()
@@ -1236,6 +1261,18 @@ async fn save_git_sync_settings(
 struct GitSyncActionPayload {
     repo: String,
     action: String,
+    #[serde(default)]
+    checkout: Option<Value>,
+}
+
+fn same_repository_path(selected: &Path, active: &Path) -> bool {
+    match (fs::canonicalize(selected), fs::canonicalize(active)) {
+        (Ok(a), Ok(b)) => desktop::same_image_path(&a, &b),
+        _ => match (std::path::absolute(selected), std::path::absolute(active)) {
+            (Ok(a), Ok(b)) => desktop::same_image_path(&a, &b),
+            _ => false,
+        },
+    }
 }
 
 async fn trigger_git_sync_action(
@@ -1252,9 +1289,18 @@ async fn trigger_git_sync_action(
     let Some(session) = live_session(&state.state_dir).await else {
         return err_json(StatusCode::CONFLICT, "Start Desktop Agent first");
     };
+    if !same_repository_path(
+        Path::new(payload.repo.trim()),
+        Path::new(&session.repository),
+    ) {
+        return err_json(
+            StatusCode::CONFLICT,
+            "Desktop Agent is running for a different repository; save settings and restart Agent first.",
+        );
+    }
     match payload.action.as_str() {
         "check" => {
-            let dir = repository_sync_directory(&state.state_dir, Path::new(payload.repo.trim()));
+            let dir = repository_sync_directory(&state.state_dir, Path::new(&session.repository));
             let req = json!({
                 "schema": 1,
                 "id": Uuid::new_v4().simple().to_string(),
@@ -1269,27 +1315,21 @@ async fn trigger_git_sync_action(
             ok_json(json!({ "ok": true }))
         }
         "update" => {
-            let Ok(client) = build_http_client(true) else {
-                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "HTTP client error");
-            };
-            let status_resp = match client
-                .get(format!("{}/api/repository-sync", session.origin))
-                .bearer_auth(&session.token)
-                .send()
-                .await
-            {
-                Ok(r) => match read_bounded_json(r).await {
-                    Ok((st, val)) if st.is_success() => val,
-                    Ok((st, val)) => return with_security_headers((st, Json(val)).into_response()),
-                    Err(e) => return err_json(StatusCode::BAD_GATEWAY, e),
-                },
-                Err(e) => return err_json(StatusCode::BAD_GATEWAY, e.to_string()),
-            };
-            let Some(checkout) = status_resp.get("checkout").filter(|v| !v.is_null()) else {
+            let Some(checkout) = payload.checkout.filter(|v| {
+                v.get("branch")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                    && v.get("head")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+            }) else {
                 return err_json(
                     StatusCode::CONFLICT,
-                    "Repository checkout snapshot is unavailable",
+                    "Repository checkout snapshot is unavailable; check the repository first.",
                 );
+            };
+            let Ok(client) = build_http_client(true) else {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "HTTP client error");
             };
             let req_body = json!({
                 "action": "update",
@@ -1734,6 +1774,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         after_update,
         native_tray,
         initial_tab,
+        auth_epoch: AtomicU64::new(0),
         admin_session: tokio::sync::Mutex::new(None),
     });
     let panel_cleanup_state = Arc::clone(&panel_state);
@@ -1798,6 +1839,7 @@ pub(crate) mod test_support {
             after_update: false,
             native_tray: true,
             initial_tab: Some("git".into()),
+            auth_epoch: AtomicU64::new(0),
             admin_session: tokio::sync::Mutex::new(None),
         });
         let app = build_router(Arc::clone(&state));
@@ -2133,5 +2175,17 @@ mod tests {
         let err = read_bounded_json(resp).await.unwrap_err();
         assert!(err.contains("too large"), "{err}");
         srv.abort();
+    }
+
+    #[test]
+    fn same_repository_path_distinguishes_different_repos() {
+        let base = std::env::temp_dir().join(format!("eaw-repo-cmp-{}", Uuid::new_v4().simple()));
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        assert!(same_repository_path(&repo_a, &repo_a.join(".")));
+        assert!(!same_repository_path(&repo_a, &repo_b));
+        let _ = fs::remove_dir_all(&base);
     }
 }

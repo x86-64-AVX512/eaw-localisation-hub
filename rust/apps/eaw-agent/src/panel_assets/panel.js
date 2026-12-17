@@ -732,14 +732,18 @@ function renderUpdate(record) {
     ['starting', 'checking', 'downloading', 'verifying'].includes(record.Stage);
   cancelBtn.classList.toggle('hidden', !cancellable);
 
+  const installBtn = document.getElementById('btn-update-install');
   if (!inProgress) {
     if (updatePollTimer) {
-      clearInterval(updatePollTimer);
+      clearTimeout(updatePollTimer);
       updatePollTimer = null;
     }
     if (!activeUpdateOpId || record.OperationId === activeUpdateOpId) {
       activeUpdateOpId = '';
+      installBtn.disabled = false;
     }
+  } else if (activeUpdateOpId) {
+    installBtn.disabled = true;
   }
 }
 
@@ -810,15 +814,17 @@ async function loadCliSettings() {
 }
 
 async function refreshUpdateStatus() {
+  const opId = activeUpdateOpId;
   try {
-    const query = activeUpdateOpId ? `?operationId=${encodeURIComponent(activeUpdateOpId)}` : '';
+    const query = opId ? `?operationId=${encodeURIComponent(opId)}` : '';
     const res = await api(`/api/panel/update/status${query}`);
-    if (activeUpdateOpId) {
+    if (opId && opId !== activeUpdateOpId) return;
+    if (opId) {
       if (res.operationError) {
         renderUpdate(res.operationError);
         return;
       }
-      if (res.status && res.status.OperationId === activeUpdateOpId) {
+      if (res.status && res.status.OperationId === opId) {
         renderUpdate(res.status);
       }
       return;
@@ -827,6 +833,21 @@ async function refreshUpdateStatus() {
   } catch (err) {
     setBanner(err.message, 'error');
   }
+}
+
+function scheduleUpdatePoll() {
+  if (updatePollTimer) {
+    clearTimeout(updatePollTimer);
+    updatePollTimer = null;
+  }
+  const opId = activeUpdateOpId;
+  if (!opId) return;
+  updatePollTimer = setTimeout(async () => {
+    updatePollTimer = null;
+    if (opId !== activeUpdateOpId) return;
+    await refreshUpdateStatus();
+    if (opId === activeUpdateOpId) scheduleUpdatePoll();
+  }, 600);
 }
 
 function currentConfigPayload() {
@@ -841,9 +862,13 @@ function currentConfigPayload() {
 
 async function triggerGitAction(action) {
   try {
+    const body = { repo: document.getElementById('cfg-repo').value.trim(), action };
+    if (action === 'update') {
+      body.checkout = currentState?.gitSync?.checkout || null;
+    }
     await api('/api/panel/git-sync/action', {
       method: 'POST',
-      body: { repo: document.getElementById('cfg-repo').value.trim(), action },
+      body,
     });
     setBanner(action === 'check' ? t('gitCheckAgain') : t('gitUpdateRepoNow'), 'ok');
     setTimeout(() => void refreshState(true), 800);
@@ -988,7 +1013,23 @@ function wireEvents() {
   });
 
   // Account actions
+  function clearSensitiveAccountState() {
+    pendingRecoveryCode = '';
+    document.getElementById('recovery-code-value').textContent = '';
+    document.getElementById('recovery-box').classList.add('hidden');
+    document.getElementById('cli-token-value').textContent = '';
+    document.getElementById('cli-token-box').classList.add('hidden');
+    document.getElementById('acc-password').value = '';
+    document.getElementById('acc-password-confirm').value = '';
+    document.getElementById('acc-code').value = '';
+    document.getElementById('pw-current').value = '';
+    document.getElementById('pw-next').value = '';
+    document.getElementById('pw-next-confirm').value = '';
+    if (adminTabs) adminTabs.clearSensitiveState();
+  }
+
   function showAccountUser(res) {
+    clearSensitiveAccountState();
     const user = res.user || {};
     if (user.displayName) {
       document.getElementById('cfg-user').value = user.displayName;
@@ -1095,6 +1136,7 @@ function wireEvents() {
         },
       });
       pendingRecoveryCode = '';
+      document.getElementById('recovery-code-value').textContent = '';
       document.getElementById('recovery-box').classList.add('hidden');
       setBanner(t('confirmRecovery'), 'ok');
     } catch (err) {
@@ -1109,6 +1151,7 @@ function wireEvents() {
         body: { server: document.getElementById('cfg-server').value.trim() },
       });
       pendingRecoveryCode = '';
+      document.getElementById('recovery-code-value').textContent = '';
       document.getElementById('recovery-box').classList.add('hidden');
       setBanner(t('discardRecovery'), 'warn');
     } catch (err) {
@@ -1148,6 +1191,7 @@ function wireEvents() {
         method: 'POST',
         body: { server: document.getElementById('cfg-server').value.trim() },
       });
+      clearSensitiveAccountState();
       lastConfirmedAtIso = null;
       setBanner(t('logout'), 'ok');
       await refreshState(true);
@@ -1202,7 +1246,7 @@ function wireEvents() {
         method: 'POST',
         body: {
           label: document.getElementById('cli-label').value.trim() || 'Agent',
-          ttlMinutes: Number(document.getElementById('cli-ttl').value),
+          minutes: Number(document.getElementById('cli-ttl').value),
         },
       });
       const token = res.data?.token || '';
@@ -1235,15 +1279,26 @@ function wireEvents() {
     }
   });
 
+  let updateInstallPending = false;
   document.getElementById('btn-update-install').addEventListener('click', async () => {
+    if (updateInstallPending || activeUpdateOpId) return;
+    const btn = document.getElementById('btn-update-install');
+    updateInstallPending = true;
+    btn.disabled = true;
     try {
       const res = await api('/api/panel/update/install', { method: 'POST' });
       activeUpdateOpId = res.operationId || '';
-      renderUpdate({ Stage: 'starting', Message: 'Starting update…' });
-      if (updatePollTimer) clearInterval(updatePollTimer);
-      updatePollTimer = setInterval(() => void refreshUpdateStatus(), 600);
+      renderUpdate({
+        OperationId: activeUpdateOpId,
+        Stage: 'starting',
+        Message: 'Starting update…',
+      });
+      scheduleUpdatePoll();
     } catch (err) {
+      btn.disabled = false;
       setBanner(err.message, 'error');
+    } finally {
+      updateInstallPending = false;
     }
   });
 

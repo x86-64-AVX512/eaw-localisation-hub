@@ -443,11 +443,31 @@ async fn update(
     .await;
     let owner_exited = owner.is_some_and(|p| p.wait(0).unwrap_or(false));
     finish_update(status, installed_version, result, || {
-        if (stopped || owner_exited) && root.join("scripts/start-agent-ui.ps1").is_file() {
-            desktop_commands::settings(root, &["-AfterUpdate"])?;
+        if stopped || owner_exited {
+            reopen_panel_after_update(root)?;
         }
         Ok(())
     })
+}
+
+fn reopen_panel_after_update(root: &Path) -> Result<()> {
+    let native = root.join("eaw-agent.exe");
+    if native.is_file() {
+        std::process::Command::new(&native)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .args(["panel", "--after-update", "--project-root"])
+            .arg(root)
+            .current_dir(root)
+            .spawn()?;
+        return Ok(());
+    }
+    if root.join("scripts/start-agent-ui.ps1").is_file() {
+        desktop_commands::settings(root, &["-AfterUpdate"])?;
+    }
+    Ok(())
 }
 
 fn finish_update(
@@ -762,6 +782,9 @@ pub async fn run(args: &[String]) -> Result<()> {
         }
         let mut cmd = std::process::Command::new(&copy);
         cmd.creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .arg("update")
             .args(args);
         if !opts.contains_key("--operation-id") {

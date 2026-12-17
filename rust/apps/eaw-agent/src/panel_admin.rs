@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
@@ -59,17 +60,24 @@ fn encode_segment(raw: &str) -> std::result::Result<String, Response> {
     Ok(out)
 }
 
+async fn revoke_management_token(server: &str, token: &str) {
+    let _ = call_hub_api(
+        server,
+        Method::DELETE,
+        "/api/management/session",
+        Some(token),
+        None,
+    )
+    .await;
+}
+
 pub(crate) async fn close_admin_session(state: &PanelState) {
+    // Advance auth_epoch before clearing so any concurrent in-flight admin_session_open
+    // sees the change and revokes its late token instead of reviving a stale session.
+    state.auth_epoch.fetch_add(1, Ordering::SeqCst);
     let existing = state.admin_session.lock().await.take();
     if let Some(session) = existing {
-        let _ = call_hub_api(
-            &session.server,
-            Method::DELETE,
-            "/api/management/session",
-            Some(session.token.as_str()),
-            None,
-        )
-        .await;
+        revoke_management_token(&session.server, session.token.as_str()).await;
     }
 }
 
@@ -172,23 +180,14 @@ struct OpenSessionPayload {
     password: String,
 }
 
-async fn admin_session_open(
-    State(state): State<Arc<PanelState>>,
-    headers: HeaderMap,
-    Json(payload): Json<OpenSessionPayload>,
+async fn open_admin_session_with_agent_token(
+    state: &PanelState,
+    server: String,
+    agent_token: Zeroizing<String>,
+    password: Zeroizing<String>,
 ) -> Response {
-    if let Err(resp) = verify_request_auth(&state, &headers) {
-        return resp;
-    }
-    let server = payload.server.trim().to_owned();
-    let password = Zeroizing::new(payload.password);
-    if password.is_empty() {
-        return err_json(StatusCode::BAD_REQUEST, "Password is required");
-    }
-    let agent_token = match read_stored_agent_token(&server) {
-        Ok(t) => t,
-        Err(err) => return err_json(StatusCode::UNAUTHORIZED, err),
-    };
+    let open_epoch = state.auth_epoch.load(Ordering::SeqCst);
+
     // Verify the saved account actually holds a management role before opening a session.
     match call_hub_api(
         &server,
@@ -212,7 +211,12 @@ async fn admin_session_open(
         Err(err) => return err_json(StatusCode::BAD_GATEWAY, err),
     }
 
-    close_admin_session(&state).await;
+    if state.auth_epoch.load(Ordering::SeqCst) != open_epoch {
+        return err_json(
+            StatusCode::CONFLICT,
+            "Account changed while opening management session; try again.",
+        );
+    }
 
     let req_body = json!({ "password": password.as_str() });
     match call_hub_api(
@@ -231,15 +235,31 @@ async fn admin_session_open(
                     "Server did not return a management session token",
                 );
             };
+            let new_token = Zeroizing::new(raw_token.to_owned());
             let user = body.get("user").cloned().unwrap_or(Value::Null);
             let is_admin = user_has_role(&user, "admin");
             let is_team = is_admin || user_has_role(&user, "senior translator");
-            *state.admin_session.lock().await = Some(AdminSession {
-                token: Zeroizing::new(raw_token.to_owned()),
-                server: server.clone(),
-                issued_at: Instant::now(),
-                user: user.clone(),
-            });
+
+            let replaced = {
+                let mut guard = state.admin_session.lock().await;
+                if state.auth_epoch.load(Ordering::SeqCst) != open_epoch {
+                    drop(guard);
+                    revoke_management_token(&server, new_token.as_str()).await;
+                    return err_json(
+                        StatusCode::CONFLICT,
+                        "Account changed while opening management session; try again.",
+                    );
+                }
+                guard.replace(AdminSession {
+                    token: new_token,
+                    server: server.clone(),
+                    issued_at: Instant::now(),
+                    user: user.clone(),
+                })
+            };
+            if let Some(old) = replaced {
+                revoke_management_token(&old.server, old.token.as_str()).await;
+            }
             ok_json(json!({
                 "active": true,
                 "server": server,
@@ -252,6 +272,26 @@ async fn admin_session_open(
         Ok((status, body)) => with_security_headers((status, Json(body)).into_response()),
         Err(err) => err_json(StatusCode::BAD_GATEWAY, err),
     }
+}
+
+async fn admin_session_open(
+    State(state): State<Arc<PanelState>>,
+    headers: HeaderMap,
+    Json(payload): Json<OpenSessionPayload>,
+) -> Response {
+    if let Err(resp) = verify_request_auth(&state, &headers) {
+        return resp;
+    }
+    let server = payload.server.trim().to_owned();
+    let password = Zeroizing::new(payload.password);
+    if password.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "Password is required");
+    }
+    let agent_token = match read_stored_agent_token(&server) {
+        Ok(t) => t,
+        Err(err) => return err_json(StatusCode::UNAUTHORIZED, err),
+    };
+    open_admin_session_with_agent_token(&state, server, agent_token, password).await
 }
 
 async fn admin_session_close(State(state): State<Arc<PanelState>>, headers: HeaderMap) -> Response {
@@ -718,7 +758,7 @@ async fn admin_backup_run(
             }
             Ok(Ok(out)) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                if attempt == 0 && stderr.contains("HTTP 401") {
+                if attempt == 0 && crate::backup_client::is_unauthorized_error_text(&stderr) {
                     if let Err(resp) = refresh_backup_credential(&state, &server).await {
                         return resp;
                     }
@@ -1067,6 +1107,90 @@ mod tests {
         );
         assert!(revoked.load(Ordering::SeqCst));
         assert!(state.admin_session.lock().await.is_none());
+
+        mock_task.abort();
+        panel_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delayed_admin_session_open_revokes_late_token_after_account_change() {
+        use tokio::sync::Notify;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let late_revoked = Arc::new(AtomicBool::new(false));
+
+        let entered_srv = Arc::clone(&entered);
+        let release_srv = Arc::clone(&release);
+        let revoked_srv = Arc::clone(&late_revoked);
+
+        let mock_listener =
+            TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_server_url = format!("ws://127.0.0.1:{mock_port}");
+
+        let mock_app = Router::new()
+            .route(
+                "/api/auth/me",
+                get(|| async {
+                    Json(json!({ "user": { "displayName": "AdminA", "roles": ["admin"] } }))
+                }),
+            )
+            .route(
+                "/api/management/session",
+                post(move || {
+                    let entered = Arc::clone(&entered_srv);
+                    let release = Arc::clone(&release_srv);
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Json(json!({
+                            "token": "late-token-a",
+                            "user": { "displayName": "AdminA", "roles": ["admin"] }
+                        }))
+                    }
+                })
+                .delete(move |headers: HeaderMap| {
+                    let flag = Arc::clone(&revoked_srv);
+                    async move {
+                        if headers.get(axum::http::header::AUTHORIZATION)
+                            == Some(&axum::http::HeaderValue::from_static("Bearer late-token-a"))
+                        {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+        let mock_task = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let (_base, _token, state, panel_task, dir) = spawn_test_panel_with_state().await;
+        let state_open = Arc::clone(&state);
+        let url_open = mock_server_url.clone();
+        let open_task = tokio::spawn(async move {
+            open_admin_session_with_agent_token(
+                &state_open,
+                url_open,
+                Zeroizing::new("agent-token-a".to_owned()),
+                Zeroizing::new("password-a".to_owned()),
+            )
+            .await
+        });
+
+        // Wait until account A's management session request is in flight, then switch/logout.
+        entered.notified().await;
+        close_admin_session(&state).await;
+        release.notify_one();
+
+        let resp = open_task.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(state.admin_session.lock().await.is_none());
+        assert!(late_revoked.load(Ordering::SeqCst));
 
         mock_task.abort();
         panel_task.abort();

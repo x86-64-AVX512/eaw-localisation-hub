@@ -107,12 +107,14 @@ struct PendingInspection {
 
 #[derive(Default)]
 struct JobState {
+    closing: bool,
     running: bool,
     action: Option<String>,
     exit_ok: Option<bool>,
     events: VecDeque<EventRecord>,
     next_seq: u64,
     pending_inspection: Option<PendingInspection>,
+    active_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl JobState {
@@ -506,23 +508,24 @@ async fn start_action(
         );
     }
 
-    {
-        let mut job = state.job.lock().await;
-        if job.running {
-            return err_json(StatusCode::CONFLICT, "Operation is already in progress.");
-        }
-        job.running = true;
-        job.action = Some(action.to_owned());
-        job.exit_ok = None;
-        if action == "inspect" {
-            job.pending_inspection = None;
-        }
-        job.push("started", json!({ "action": action }));
+    let mut job = state.job.lock().await;
+    if job.closing {
+        return err_json(StatusCode::SERVICE_UNAVAILABLE, "Deployer is closing.");
     }
+    if job.running {
+        return err_json(StatusCode::CONFLICT, "Operation is already in progress.");
+    }
+    job.running = true;
+    job.action = Some(action.to_owned());
+    job.exit_ok = None;
+    if action == "inspect" {
+        job.pending_inspection = None;
+    }
+    job.push("started", json!({ "action": action }));
 
     let job_arc = Arc::clone(&state.job);
     let project_root = state.project_root.clone();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         // Use a channel so synchronous callbacks inside async SSH ops never block a tokio worker.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
         let collector_job = Arc::clone(&job_arc);
@@ -588,6 +591,8 @@ async fn start_action(
         guard.exit_ok = Some(ok);
         guard.push("finished", json!({ "action": action, "ok": ok }));
     });
+    job.active_task = Some(handle);
+    drop(job);
 
     ok_json(json!({ "ok": true, "action": action }))
 }
@@ -712,6 +717,7 @@ async fn poll_events(
         "action": job.action,
         "exitOk": job.exit_ok,
         "nextSeq": job.next_seq,
+        "oldestSeq": job.events.front().map(|e| e.seq),
         "pendingInspection": job.pending_inspection,
         "events": events,
     }))
@@ -766,6 +772,17 @@ fn spawn_webview_host(host: &Path, launch_url: &str) -> Result<tokio::process::C
         .map_err(|err| format!("Не удалось запустить {}: {err}", host.display()))
 }
 
+async fn begin_shutdown_and_drain(state: &UiState) {
+    let active = {
+        let mut job = state.job.lock().await;
+        job.closing = true;
+        job.active_task.take()
+    };
+    if let Some(handle) = active {
+        let _ = handle.await;
+    }
+}
+
 pub async fn run_ui(project_root_override: Option<PathBuf>) -> Result<(), String> {
     let project_root = resolve_project_root(project_root_override)?;
     let host_exe = locate_review_host(&project_root)?;
@@ -793,6 +810,7 @@ pub async fn run_ui(project_root_override: Option<PathBuf>) -> Result<(), String
         port,
         job: Arc::new(Mutex::new(JobState::default())),
     });
+    let cleanup_state = Arc::clone(&state);
     let app = build_router(state);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {
@@ -809,8 +827,10 @@ pub async fn run_ui(project_root_override: Option<PathBuf>) -> Result<(), String
     ));
     let mut child = spawn_webview_host(&host_exe, launch_url.as_str())?;
     let _ = child.wait().await;
+    cleanup_state.job.lock().await.closing = true;
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+    begin_shutdown_and_drain(&cleanup_state).await;
     Ok(())
 }
 
@@ -1090,6 +1110,65 @@ mod tests {
         assert_eq!(rejected.status(), StatusCode::OK);
         assert!(state.job.lock().await.pending_inspection.is_none());
         assert_eq!(load_config(&dir).host, "203.0.113.10");
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_blocks_new_jobs_drains_active_task_and_events_report_oldest_seq() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (base, token, state, dir, server) = spawn_test_ui().await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Fill more than MAX_EVENTS so the ring buffer wraps and oldestSeq advances.
+        {
+            let mut job = state.job.lock().await;
+            for i in 0..(MAX_EVENTS + 5) {
+                job.push("progress", json!({ "message": format!("line {i}") }));
+            }
+        }
+        let ev: Value = http
+            .get(format!("{base}/api/deployer/events?since=1"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ev["oldestSeq"], 6);
+
+        // Attach an active task and verify begin_shutdown_and_drain awaits it to completion.
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_task = Arc::clone(&completed);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            completed_task.store(true, Ordering::SeqCst);
+        });
+        state.job.lock().await.active_task = Some(handle);
+
+        begin_shutdown_and_drain(&state).await;
+        assert!(completed.load(Ordering::SeqCst));
+
+        // New actions are rejected once closing = true.
+        assert_eq!(
+            http.post(format!("{base}/api/deployer/inspect"))
+                .bearer_auth(&token)
+                .json(&json!({
+                    "host": "203.0.113.10",
+                    "port": 22,
+                    "username": "root",
+                    "remoteRoot": "/opt/eaw-localisation-hub",
+                    "password": "secret"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);

@@ -41,6 +41,7 @@ const I18N = {
     cancel: 'Отмена',
     trustedLog: 'VPS подтверждён. Сервер: {remote}; локально: {local}.',
     deployedLog: 'Развёрнута версия {version}. Проверка здоровья пройдена.',
+    skippedEvents: 'Пропущено {count} событий журнала (буфер переполнен).',
     errorPrefix: 'ОШИБКА: ',
   },
   en: {
@@ -85,6 +86,7 @@ const I18N = {
     cancel: 'Cancel',
     trustedLog: 'VPS confirmed. Server: {remote}; local: {local}.',
     deployedLog: 'Deployed version {version}. Health check passed.',
+    skippedEvents: 'Skipped {count} log event(s) (ring buffer overflow).',
     errorPrefix: 'ERROR: ',
   },
 };
@@ -105,6 +107,8 @@ let pendingInspection = null;
 let running = false;
 let lastSeq = 0;
 let pollTimer = null;
+let pollEpoch = 0;
+let pollInFlight = false;
 
 function t(key, vars = {}) {
   let raw = (I18N[lang] && I18N[lang][key]) || I18N.ru[key] || key;
@@ -287,11 +291,18 @@ function handleEvent(rec) {
   }
 }
 
-async function pollOnce() {
+async function pollOnce(epoch) {
+  if (pollInFlight) return;
+  pollInFlight = true;
   try {
     const res = await api(`/api/deployer/events?since=${lastSeq}`);
+    if (epoch !== undefined && epoch !== pollEpoch) return;
     running = Boolean(res.running);
     pendingInspection = res.pendingInspection || null;
+    if (lastSeq > 0 && typeof res.oldestSeq === 'number' && res.oldestSeq > lastSeq + 1) {
+      const skipped = res.oldestSeq - lastSeq - 1;
+      appendLog(t('skippedEvents', { count: skipped }));
+    }
     const events = Array.isArray(res.events) ? res.events : [];
     for (const rec of events) {
       if (rec.seq > lastSeq) {
@@ -300,19 +311,35 @@ async function pollOnce() {
       }
     }
     renderButtonsAndFingerprint();
-    if (!running && pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
   } catch (err) {
     setBanner(err.message, 'error');
+  } finally {
+    pollInFlight = false;
+    if (running && (epoch === undefined || epoch === pollEpoch)) {
+      schedulePoll(pollEpoch);
+    }
   }
 }
 
+function schedulePoll(epoch) {
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  pollTimer = setTimeout(() => {
+    pollTimer = null;
+    if (epoch !== pollEpoch) return;
+    void pollOnce(epoch);
+  }, 250);
+}
+
 function startPolling() {
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(() => void pollOnce(), 250);
-  void pollOnce();
+  pollEpoch += 1;
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  void pollOnce(pollEpoch);
 }
 
 async function init() {
