@@ -402,6 +402,7 @@ async fn owner_probe(
 
 fn parse_display_version(raw: &str) -> Option<[u32; 4]> {
     let trimmed = raw.trim();
+    let trimmed = trimmed.strip_suffix("-rs").unwrap_or(trimmed);
     let (base, rev) = trimmed
         .split_once("-beta.")
         .or_else(|| trimmed.split_once('F'))?;

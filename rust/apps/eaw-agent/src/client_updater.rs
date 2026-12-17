@@ -41,6 +41,7 @@ struct Selection<'a> {
 }
 
 fn version(s: &str) -> Option<[u32; 4]> {
+    let s = s.strip_suffix("-rs").unwrap_or(s);
     let (base, rev) = s.split_once("-beta.").or_else(|| s.split_once('F'))?;
     let parts = base
         .split('.')
@@ -69,7 +70,11 @@ fn select<'a>(installed: &str, releases: &'a [Release]) -> Result<Option<Selecti
             continue;
         }
         let canonical = tag.replace('F', "-beta.");
-        for v in [canonical, tag.replace("-beta.", "F")] {
+        let legacy = tag
+            .strip_suffix("-rs")
+            .unwrap_or(tag)
+            .replace("-beta.", "F");
+        for v in [canonical, legacy] {
             let name = format!("EaW-Localisation-Hub-Setup-{v}.exe");
             let find = |n: &str| {
                 r.assets

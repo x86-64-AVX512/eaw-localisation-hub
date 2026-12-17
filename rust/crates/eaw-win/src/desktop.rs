@@ -281,13 +281,23 @@ pub fn same_image_path(image: &Path, expected: &Path) -> bool {
 /// A shortcut or scheduled task starts a console-subsystem program in its own
 /// console. Do not detach when launched from the user's existing terminal.
 pub fn detach_private_console() {
-    use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    use windows::Win32::System::Console::{
+        FreeConsole, GetConsoleProcessList, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        SetStdHandle,
+    };
     let mut pids = [0; 2];
     // SAFETY: the slice size is supplied by the binding. FreeConsole affects
     // only this process, and is used only when no other process shares it.
+    // Clearing STD_* handles afterward prevents child Command::spawn() calls from
+    // trying to DuplicateHandle a dead console pseudo-handle (ERROR_NOT_SUPPORTED / 50).
     unsafe {
-        if GetConsoleProcessList(&mut pids) == 1 && pids[0] == std::process::id() {
-            let _ = FreeConsole();
+        if GetConsoleProcessList(&mut pids) == 1
+            && pids[0] == std::process::id()
+            && FreeConsole().is_ok()
+        {
+            for std_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                let _ = SetStdHandle(std_id, HANDLE::default());
+            }
         }
     }
 }

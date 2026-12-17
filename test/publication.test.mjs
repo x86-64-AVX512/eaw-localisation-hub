@@ -14,7 +14,7 @@ test('release versions stay consistent across package and Windows metadata', asy
   ]);
   const manifest = JSON.parse(manifestText);
   const lock = JSON.parse(lockText);
-  const displayMatch = /^(\d+\.\d+\.\d+)-beta\.(\d+)$/u.exec(DISPLAY_VERSION);
+  const displayMatch = /^(\d+\.\d+\.\d+)-beta\.(\d+)(?:-rs)?$/u.exec(DISPLAY_VERSION);
   assert.ok(displayMatch);
   assert.equal(DISPLAY_VERSION, SEMVER_VERSION);
   assert.equal(manifest.version, SEMVER_VERSION);

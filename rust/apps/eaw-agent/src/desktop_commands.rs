@@ -92,6 +92,7 @@ pub(crate) fn spawn_configured_agent(
         ])
         .arg(state)
         .arg("--windows-credentials")
+        .stdin(std::process::Stdio::null())
         .stdout(log("agent.out.log")?)
         .stderr(log("agent.err.log")?)
         .spawn()?;

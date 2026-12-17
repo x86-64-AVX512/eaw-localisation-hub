@@ -29,7 +29,7 @@ function Get-EawHubClientStatusMetadata {
 
 function ConvertTo-EawHubVersionParts {
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Version)
-    $match = [regex]::Match($Version.Trim(), '^(\d+)\.(\d+)\.(\d+)(?:F|-beta\.)(\d+)$')
+    $match = [regex]::Match($Version.Trim(), '^(\d+)\.(\d+)\.(\d+)(?:F|-beta\.)(\d+)(?:-rs)?$')
     if (-not $match.Success) { return $null }
     @(
         [int64]$match.Groups[1].Value,

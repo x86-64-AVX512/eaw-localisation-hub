@@ -76,10 +76,11 @@ function Find-NewClientRelease {
     foreach ($release in $releases) {
         if ($release.draft) { continue }
         $tag = [string]$release.tag_name
-        if ($tag -cnotmatch '^(?:v\.?)?(\d+\.\d+\.\d+)(?:F|-beta\.)(\d+)$') { continue }
+        if ($tag -cnotmatch '^(?:v\.?)?(\d+\.\d+\.\d+)(?:F|-beta\.)(\d+)(-rs)?$') { continue }
         $baseVersion = $Matches[1]
         $revision = $Matches[2]
-        $canonical = "$baseVersion-beta.$revision"
+        $suffix = if ($Matches[3]) { $Matches[3] } else { '' }
+        $canonical = "$baseVersion-beta.$revision$suffix"
         if ((Compare-EawHubDisplayVersion -Installed $InstalledVersion -Recommended $canonical) -ge 0) { continue }
         if ($best -and (Compare-EawHubDisplayVersion -Installed $best.Version -Recommended $canonical) -ge 0) { continue }
         # Older releases can have a beta tag with F-style installer assets.

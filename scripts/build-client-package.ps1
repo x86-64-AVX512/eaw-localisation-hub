@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'hash-utils.ps1')
 $version = (Get-Content -LiteralPath (Join-Path $projectRoot 'VERSION') -Raw -Encoding utf8).Trim()
-if ($version -cnotmatch '^\d+\.\d+\.\d+-beta\.\d+$') { throw "Invalid client version: $version" }
+if ($version -cnotmatch '^\d+\.\d+\.\d+-beta\.\d+(?:-rs)?$') { throw "Invalid client version: $version" }
 $rustRoot = Join-Path $projectRoot 'rust'
 $targetRoot = Join-Path $rustRoot 'target'
 Push-Location -LiteralPath $rustRoot
