@@ -7,10 +7,11 @@ $rustRoot = Join-Path $projectRoot 'rust'
 $targetRoot = Join-Path $rustRoot 'target'
 Push-Location -LiteralPath $rustRoot
 try {
-    & cargo build --release --locked --target-dir $targetRoot --package eaw-deployer
-    if ($LASTEXITCODE -ne 0) { throw 'Could not build eaw-deployer.exe.' }
+    & cargo build --release --locked --target-dir $targetRoot --package eaw-deployer --package eaw-review
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build eaw-deployer.exe and eaw-review.exe.' }
 } finally { Pop-Location }
 $deployerExecutable = Join-Path $targetRoot 'release\eaw-deployer.exe'
+$reviewHostExecutable = Join-Path $targetRoot 'release\eaw-review.exe'
 $distRoot = Join-Path $projectRoot 'dist'
 $version = ([IO.File]::ReadAllText((Join-Path $projectRoot 'VERSION'))).Trim()
 $packageRoot = Join-Path $distRoot "EaW-Hub-Deployer-$version"
@@ -25,6 +26,9 @@ if (Test-Path -LiteralPath $checksumPath) { Remove-Item -LiteralPath $checksumPa
 New-Item -ItemType Directory -Path $packageRoot -Force | Out-Null
 
 Copy-Item -LiteralPath $deployerExecutable -Destination $packageRoot
+$reviewRoot = Join-Path $packageRoot 'review'
+New-Item -ItemType Directory -Path $reviewRoot -Force | Out-Null
+Copy-Item -LiteralPath $reviewHostExecutable -Destination (Join-Path $reviewRoot 'EaWReview.exe')
 foreach ($relative in @('Dockerfile', 'package.json', 'package-lock.json', 'VERSION', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'Launch EaW Hub Deployer.cmd')) {
     Copy-Item -LiteralPath (Join-Path $projectRoot $relative) -Destination (Join-Path $packageRoot $relative)
 }
@@ -40,7 +44,7 @@ foreach ($file in Get-ChildItem -LiteralPath (Join-Path $projectRoot 'deploy') -
     Copy-Item -LiteralPath $file.FullName -Destination $deployDestination
 }
 New-Item -ItemType Directory -Path (Join-Path $packageRoot 'scripts') -Force | Out-Null
-foreach ($scriptName in @('deploy-server-ui.ps1', 'ui-language.ps1', 'manage-server.mjs', 'check-node-runtime.mjs')) {
+foreach ($scriptName in @('manage-server.mjs', 'check-node-runtime.mjs')) {
     Copy-Item -LiteralPath (Join-Path $projectRoot "scripts\$scriptName") -Destination (Join-Path $packageRoot 'scripts')
 }
 Compress-Archive -Path (Join-Path $packageRoot '*') -DestinationPath $archivePath -CompressionLevel Optimal

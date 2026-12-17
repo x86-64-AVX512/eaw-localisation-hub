@@ -13,7 +13,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Query, State};
@@ -943,11 +943,17 @@ async fn save_auth_token_and_sanitize(
     state: &PanelState,
     server: &str,
     mut body: Value,
-) -> std::result::Result<Value, String> {
+    expected_epoch: u64,
+) -> std::result::Result<Value, (StatusCode, String)> {
     let token = Zeroizing::new(
         body.get("token")
             .and_then(Value::as_str)
-            .ok_or("Server did not return a session token")?
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "Server did not return a session token".to_owned(),
+                )
+            })?
             .to_owned(),
     );
     let user_name = body
@@ -956,12 +962,29 @@ async fn save_auth_token_and_sanitize(
         .and_then(Value::as_str)
         .unwrap_or("EaW Hub user")
         .to_owned();
-    let target = credentials::target(server.trim(), "AgentToken").map_err(|e| e.to_string())?;
+    let target = credentials::target(server.trim(), "AgentToken")
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let displaced_admin = {
-        // Hold credential_lock while swapping AgentToken and advancing auth_epoch so a
-        // concurrent admin_session_open can never pair the old token with the new epoch.
+        // Hold credential_lock while verifying auth_epoch, writing AgentToken, and advancing
+        // auth_epoch so a late login can never overwrite a completed logout or newer login.
         let _cred_guard = state.credential_lock.lock().await;
-        credentials::write(&target, &user_name, token.as_str()).map_err(|e| e.to_string())?;
+        if state.auth_epoch.load(Ordering::SeqCst) != expected_epoch {
+            drop(_cred_guard);
+            let _ = call_hub_api(
+                server,
+                Method::POST,
+                "/api/auth/logout",
+                Some(token.as_str()),
+                Some(&json!({})),
+            )
+            .await;
+            return Err((
+                StatusCode::CONFLICT,
+                "Account state changed during sign-in; try again.".to_owned(),
+            ));
+        }
+        credentials::write(&target, &user_name, token.as_str())
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         panel_admin::take_admin_session_and_bump_epoch(state).await
     };
     if let Some(old_admin) = displaced_admin {
@@ -1009,6 +1032,7 @@ async fn account_login(
     if let Err(resp) = verify_request_auth(&state, &headers) {
         return resp;
     }
+    let start_epoch = state.auth_epoch.load(Ordering::SeqCst);
     let req_body = json!({
         "displayName": payload.display_name.trim(),
         "password": payload.password,
@@ -1023,9 +1047,9 @@ async fn account_login(
     .await
     {
         Ok((status, body)) if status.is_success() => {
-            match save_auth_token_and_sanitize(&state, &payload.server, body).await {
+            match save_auth_token_and_sanitize(&state, &payload.server, body, start_epoch).await {
                 Ok(sanitized) => ok_json(sanitized),
-                Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err),
+                Err((code, err)) => err_json(code, err),
             }
         }
         Ok((status, body)) => with_security_headers((status, Json(body)).into_response()),
@@ -1041,6 +1065,7 @@ async fn account_redeem(
     if let Err(resp) = verify_request_auth(&state, &headers) {
         return resp;
     }
+    let start_epoch = state.auth_epoch.load(Ordering::SeqCst);
     let req_body = json!({
         "inviteCode": payload.invite_code.trim(),
         "displayName": payload.display_name.trim(),
@@ -1056,9 +1081,9 @@ async fn account_redeem(
     .await
     {
         Ok((status, body)) if status.is_success() => {
-            match save_auth_token_and_sanitize(&state, &payload.server, body).await {
+            match save_auth_token_and_sanitize(&state, &payload.server, body, start_epoch).await {
                 Ok(sanitized) => ok_json(sanitized),
-                Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err),
+                Err((code, err)) => err_json(code, err),
             }
         }
         Ok((status, body)) => with_security_headers((status, Json(body)).into_response()),
@@ -1074,6 +1099,7 @@ async fn account_recover_password(
     if let Err(resp) = verify_request_auth(&state, &headers) {
         return resp;
     }
+    let start_epoch = state.auth_epoch.load(Ordering::SeqCst);
     let req_body = json!({
         "displayName": payload.display_name.trim(),
         "recoveryCode": payload.recovery_code.trim(),
@@ -1089,9 +1115,9 @@ async fn account_recover_password(
     .await
     {
         Ok((status, body)) if status.is_success() => {
-            match save_auth_token_and_sanitize(&state, &payload.server, body).await {
+            match save_auth_token_and_sanitize(&state, &payload.server, body, start_epoch).await {
                 Ok(sanitized) => ok_json(sanitized),
-                Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err),
+                Err((code, err)) => err_json(code, err),
             }
         }
         Ok((status, body)) => with_security_headers((status, Json(body)).into_response()),
@@ -1202,7 +1228,12 @@ async fn account_logout(
             .flatten()
             .filter(|c| !c.secret.is_empty())
             .map(|c| c.secret);
-        let _ = credentials::remove(&target);
+        if let Err(err) = credentials::remove(&target) {
+            return err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Could not remove stored sign-in token: {err}"),
+            );
+        }
         let old_admin = panel_admin::take_admin_session_and_bump_epoch(&state).await;
         (old_token, old_admin)
     };
@@ -1716,6 +1747,30 @@ fn try_activate_existing_panel(state_dir: &Path, host_exe: &Path) -> bool {
         return eaw_win::tray::activate_panel(record.webview_pid).is_ok();
     }
     false
+}
+
+/// Best-effort WM_CLOSE of the native Control Panel's WebView2 host window, verifying
+/// that the recorded PID still matches our installation's `EaWReview.exe` image.
+pub(crate) fn close_existing_panel_window(state_dir: &Path, root: &Path, exe: &Path) {
+    let Ok((_, host_exe)) = locate_root_and_host(exe, root.to_str()) else {
+        return;
+    };
+    let Some(record) = read_json_bom::<PanelWindowRecord>(&state_dir.join("panel-window.json"))
+    else {
+        return;
+    };
+    if record.schema != 1 || record.webview_pid == 0 {
+        return;
+    }
+    let Ok(Some(proc)) = Process::if_running_query_sync(record.webview_pid) else {
+        return;
+    };
+    if proc
+        .image()
+        .is_ok_and(|img| desktop::same_image_path(&img, &host_exe))
+    {
+        let _ = proc.close_windows();
+    }
 }
 
 pub async fn run(args: &[String]) -> Result<()> {

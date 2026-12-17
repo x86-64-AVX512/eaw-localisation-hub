@@ -352,6 +352,8 @@ let currentState = null;
 let lastHealth = null;
 let lastConfirmedAtIso = null;
 let healthChecking = false;
+let healthCheckPending = false;
+let accountOpInFlight = false;
 let pendingRecoveryCode = '';
 let activeUpdateOpId = '';
 let updatePollTimer = null;
@@ -537,8 +539,12 @@ function renderHealth() {
 }
 
 async function runHealthCheck() {
-  if (healthChecking) return;
+  if (healthChecking) {
+    healthCheckPending = true;
+    return;
+  }
   healthChecking = true;
+  const epoch = sensitiveEpoch;
   const btn = document.getElementById('btn-check-now');
   btn.disabled = true;
   setTone(document.getElementById('st-server'), t('serverChecking'), 'muted');
@@ -549,14 +555,19 @@ async function runHealthCheck() {
       method: 'POST',
       body: { server },
     });
+    if (epoch !== sensitiveEpoch) return;
     lastHealth = res;
     if (res.confirmedAt) lastConfirmedAtIso = res.confirmedAt;
     renderHealth();
   } catch (err) {
-    setBanner(err.message, 'error');
+    if (epoch === sensitiveEpoch) setBanner(err.message, 'error');
   } finally {
     healthChecking = false;
     btn.disabled = false;
+    if (healthCheckPending) {
+      healthCheckPending = false;
+      void runHealthCheck();
+    }
   }
 }
 
@@ -1022,10 +1033,18 @@ function wireEvents() {
     }
   });
 
+  function setAccountButtonsDisabled(disabled) {
+    for (const id of ['btn-login', 'btn-redeem', 'btn-recover-password', 'btn-logout']) {
+      document.getElementById(id).disabled = disabled;
+    }
+  }
+
   // Account actions
   function clearSensitiveAccountState() {
     sensitiveEpoch += 1;
     pendingRecoveryCode = '';
+    lastHealth = null;
+    lastConfirmedAtIso = null;
     document.getElementById('recovery-code-value').textContent = '';
     document.getElementById('recovery-box').classList.add('hidden');
     document.getElementById('cli-token-value').textContent = '';
@@ -1037,6 +1056,7 @@ function wireEvents() {
     document.getElementById('pw-next').value = '';
     document.getElementById('pw-next-confirm').value = '';
     if (adminTabs) adminTabs.clearSensitiveState();
+    renderHealth();
   }
 
   function showAccountUser(res) {
@@ -1057,6 +1077,9 @@ function wireEvents() {
   document.getElementById('btn-check-me').addEventListener('click', () => void runHealthCheck());
 
   document.getElementById('btn-login').addEventListener('click', async () => {
+    if (accountOpInFlight) return;
+    accountOpInFlight = true;
+    setAccountButtonsDisabled(true);
     const epoch = sensitiveEpoch;
     try {
       const res = await api('/api/panel/account/login', {
@@ -1074,16 +1097,22 @@ function wireEvents() {
       await refreshState(true);
     } catch (err) {
       if (epoch === sensitiveEpoch) setBanner(err.message, 'error');
+    } finally {
+      accountOpInFlight = false;
+      setAccountButtonsDisabled(false);
     }
   });
 
   document.getElementById('btn-redeem').addEventListener('click', async () => {
+    if (accountOpInFlight) return;
     const pw = document.getElementById('acc-password').value;
     const confirm = document.getElementById('acc-password-confirm').value;
     if (pw !== confirm) {
       setBanner(t('passwordMismatch'), 'error');
       return;
     }
+    accountOpInFlight = true;
+    setAccountButtonsDisabled(true);
     const epoch = sensitiveEpoch;
     try {
       const res = await api('/api/panel/account/redeem', {
@@ -1104,16 +1133,22 @@ function wireEvents() {
       await refreshState(true);
     } catch (err) {
       if (epoch === sensitiveEpoch) setBanner(err.message, 'error');
+    } finally {
+      accountOpInFlight = false;
+      setAccountButtonsDisabled(false);
     }
   });
 
   document.getElementById('btn-recover-password').addEventListener('click', async () => {
+    if (accountOpInFlight) return;
     const pw = document.getElementById('acc-password').value;
     const confirm = document.getElementById('acc-password-confirm').value;
     if (pw !== confirm) {
       setBanner(t('passwordMismatch'), 'error');
       return;
     }
+    accountOpInFlight = true;
+    setAccountButtonsDisabled(true);
     const epoch = sensitiveEpoch;
     try {
       const res = await api('/api/panel/account/password/recover', {
@@ -1134,6 +1169,9 @@ function wireEvents() {
       await refreshState(true);
     } catch (err) {
       if (epoch === sensitiveEpoch) setBanner(err.message, 'error');
+    } finally {
+      accountOpInFlight = false;
+      setAccountButtonsDisabled(false);
     }
   });
 
@@ -1203,18 +1241,23 @@ function wireEvents() {
   });
 
   document.getElementById('btn-logout').addEventListener('click', async () => {
+    if (accountOpInFlight) return;
+    accountOpInFlight = true;
+    setAccountButtonsDisabled(true);
     try {
       await api('/api/panel/account/logout', {
         method: 'POST',
         body: { server: document.getElementById('cfg-server').value.trim() },
       });
       clearSensitiveAccountState();
-      lastConfirmedAtIso = null;
       setBanner(t('logout'), 'ok');
       await refreshState(true);
       await runHealthCheck();
     } catch (err) {
       setBanner(err.message, 'error');
+    } finally {
+      accountOpInFlight = false;
+      setAccountButtonsDisabled(false);
     }
   });
 

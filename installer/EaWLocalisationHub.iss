@@ -69,28 +69,29 @@ Name: "desktopicon"; Description: "{cm:DesktopIcon}"; GroupDescription: "{cm:Ext
 [InstallDelete]
 Type: files; Name: "{app}\node.exe"
 Type: files; Name: "{app}\THIRD-PARTY-NODE-LICENSE.txt"
-Type: files; Name: "{app}\scripts\check-node-runtime.mjs"
-Type: files; Name: "{app}\scripts\manage-server.mjs"
+Type: files; Name: "{app}\Install EaW Hub Client.cmd"
 Type: filesandordirs; Name: "{app}\node_modules"
 Type: filesandordirs; Name: "{app}\apps"
 Type: filesandordirs; Name: "{app}\packages"
+Type: filesandordirs; Name: "{app}\scripts"
+Type: filesandordirs; Name: "{app}\locales"
 
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\EaW Localisation Hub Review"; Filename: "{app}\Launch EaW Hub Review.cmd"; WorkingDir: "{app}"
-Name: "{group}\EaW Localisation Hub Agent"; Filename: "{app}\Launch EaW Hub Agent.cmd"; WorkingDir: "{app}"
-Name: "{group}\EaW Localisation Hub Admin"; Filename: "{app}\Launch EaW Hub Admin.cmd"; WorkingDir: "{app}"
-Name: "{group}\EaW Localisation Hub Team Management"; Filename: "{app}\Launch EaW Hub Team Management.cmd"; WorkingDir: "{app}"
-Name: "{autodesktop}\EaW Localisation Hub Review"; Filename: "{app}\Launch EaW Hub Review.cmd"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\EaW Localisation Hub Review"; Filename: "{app}\eaw-agent.exe"; Parameters: "review"; WorkingDir: "{app}"; IconFilename: "{app}\review\EaWReview.exe"
+Name: "{group}\EaW Localisation Hub Agent"; Filename: "{app}\eaw-agent.exe"; Parameters: "panel"; WorkingDir: "{app}"; IconFilename: "{app}\review\EaWReview.exe"
+Name: "{group}\EaW Localisation Hub Admin"; Filename: "{app}\eaw-agent.exe"; Parameters: "panel --tab admin"; WorkingDir: "{app}"; IconFilename: "{app}\review\EaWReview.exe"
+Name: "{group}\EaW Localisation Hub Team Management"; Filename: "{app}\eaw-agent.exe"; Parameters: "panel --tab admin"; WorkingDir: "{app}"; IconFilename: "{app}\review\EaWReview.exe"
+Name: "{autodesktop}\EaW Localisation Hub Review"; Filename: "{app}\eaw-agent.exe"; Parameters: "review"; WorkingDir: "{app}"; IconFilename: "{app}\review\EaWReview.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "EaWLocalisationHubAgent"; ValueData: "{app}\Launch EaW Hub Agent.cmd"; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "EaWLocalisationHubAgent"; ValueData: """{app}\eaw-agent.exe"" tray --start"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 Filename: "{app}\eaw-agent.exe"; Parameters: "install-codex --language {language}"; Description: "{cm:InstallCodex}"; WorkingDir: "{app}"; Flags: postinstall runasoriginaluser skipifsilent unchecked
-Filename: "{app}\Launch EaW Hub Agent.cmd"; Description: "{cm:LaunchAgent}"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent unchecked
+Filename: "{app}\eaw-agent.exe"; Parameters: "panel"; Description: "{cm:LaunchAgent}"; WorkingDir: "{app}"; Flags: postinstall runasoriginaluser nowait skipifsilent unchecked
 
 [Code]
 const

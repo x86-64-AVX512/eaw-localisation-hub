@@ -51,12 +51,8 @@ async fn start_agent(
     let mut child = match crate::desktop_commands::spawn_configured_agent(exe, root, state) {
         Ok(Some(child)) => Some(child),
         Ok(None) => {
-            // No saved configuration yet: open the settings UI so the user can configure Agent.
-            let script = root.join("scripts/start-agent-ui.ps1");
-            if !script.is_file() {
-                return Err("Missing Desktop Agent settings UI".into());
-            }
-            crate::desktop_commands::settings(root, &[]).map_err(|e| e.to_string())?;
+            // No saved configuration yet: open the native settings panel so the user can configure Agent.
+            crate::desktop_commands::open_panel(exe, root, &[]).map_err(|e| e.to_string())?;
             None
         }
         Err(err) => return Err(err.to_string()),
@@ -69,7 +65,7 @@ async fn start_agent(
             if let Some(ref mut proc) = child
                 && proc.try_wait().map_err(|e| e.to_string())?.is_some()
             {
-                let _ = crate::desktop_commands::settings(root, &[]);
+                let _ = crate::desktop_commands::open_panel(exe, root, &[]);
                 return Err(format!(
                     "Desktop Agent exited before starting. See {}",
                     state.join("logs").display()

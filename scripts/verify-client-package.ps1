@@ -13,7 +13,6 @@ $required = @(
     'THIRD_PARTY_NOTICES.md',
     'VERSION',
     'client-metadata.json',
-    'Install EaW Hub Client.cmd',
     'Launch EaW Hub Agent.cmd',
     'Launch EaW Hub Review.cmd',
     'eaw-hub.cmd',
@@ -21,29 +20,7 @@ $required = @(
     'eaw-hub.exe',
     'Launch EaW Hub Admin.cmd',
     'Launch EaW Hub Team Management.cmd',
-    'locales\en.json',
     'packages\shared\src\constants.mts',
-    'scripts\ui-language.ps1',
-    'scripts\start-agent-ui.ps1',
-    'scripts\start-hub.ps1',
-    'scripts\agent-status.ps1',
-    'scripts\agent-network.ps1',
-    'scripts\cli-access-ui.ps1',
-    'scripts\hash-utils.ps1',
-    'scripts\update-client.ps1',
-    'scripts\client-update-ui.ps1',
-    'scripts\client-update-transfer.ps1',
-    'scripts\repository-sync-ui.ps1',
-    'scripts\start-review.ps1',
-    'scripts\credential-store.ps1',
-    'scripts\install-client.ps1',
-    'scripts\install-codex.ps1',
-    'scripts\server-admin-ui.ps1',
-    'scripts\admin-audit-ui.ps1',
-    'scripts\backup-server.ps1',
-    'scripts\install-backup-task.ps1',
-    'scripts\backup-schedule.ps1',
-    'scripts\set-backup-passphrase.ps1',
     'review\EaWReview.exe',
     'review-web\index.html',
     'review-web\app.js',
@@ -62,23 +39,22 @@ $forbidden = @(
     'node_modules',
     'THIRD-PARTY-NODE-LICENSE.txt',
     'apps',
+    'scripts',
+    'Install EaW Hub Client.cmd',
     'packages\shared\src\ui-language.mts',
     'packages\shared\src\merge.mts',
     'packages\shared\locales',
-    'scripts\check-node-runtime.mjs',
-    'scripts\manage-server.mjs',
     'plugin',
     'review\WebView2Loader.dll'
 )
 foreach ($relative in $forbidden) {
     if (Test-Path -LiteralPath (Join-Path $packageRoot $relative)) {
-        throw "Client package must not contain obsolete runtime artifact: $relative"
+        throw "Client package must not contain obsolete runtime or PowerShell artifact: $relative"
     }
 }
-$updaterBytes = [System.IO.File]::ReadAllBytes((Join-Path $packageRoot 'scripts\update-client.ps1'))
-if ($updaterBytes.Length -lt 3 -or $updaterBytes[0] -ne 0xEF -or
-    $updaterBytes[1] -ne 0xBB -or $updaterBytes[2] -ne 0xBF) {
-    throw 'Packaged updater needs a UTF-8 BOM for Windows PowerShell 5.1.'
+$strayPs1 = Get-ChildItem -LiteralPath $packageRoot -Recurse -Filter '*.ps1' -File
+if ($strayPs1) {
+    throw "Client package must not contain PowerShell scripts: $($strayPs1.FullName -join ', ')"
 }
 $version = (Get-Content -LiteralPath (Join-Path $packageRoot 'VERSION') -Raw -Encoding utf8).Trim()
 if ($version -ne $expectedVersion) { throw "Unexpected client package version: $version" }
@@ -111,6 +87,9 @@ try {
     if ($archive.Entries | Where-Object { $_.FullName.Replace('\', '/') -like 'node_modules/*' }) {
         throw 'Client archive must not contain node_modules.'
     }
+    if ($archive.Entries | Where-Object { $_.Name -ilike '*.ps1' }) {
+        throw 'Client archive must not contain PowerShell scripts.'
+    }
 } finally { $archive.Dispose() }
 
 $agentHelp = (& (Join-Path $packageRoot 'eaw-agent.exe') --help | Out-String)
@@ -127,4 +106,4 @@ $payload = $help | ConvertFrom-Json
 if (-not $payload.ok -or $payload.data.help -notmatch '^Usage: eaw-hub ') {
     throw 'Packaged eaw-hub.exe returned an unexpected help response.'
 }
-Write-Output "[client-package-smoke] verified $($required.Count) required artifact(s), 0 Node.js artifacts"
+Write-Output "[client-package-smoke] verified $($required.Count) required artifact(s), 0 Node.js artifacts, 0 PowerShell scripts"

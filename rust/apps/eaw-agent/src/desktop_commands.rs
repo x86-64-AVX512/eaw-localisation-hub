@@ -236,6 +236,21 @@ pub(crate) async fn shutdown(state: &Path, pid: u32) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn open_panel(exe: &Path, root: &Path, extra_args: &[&str]) -> Result<Child> {
+    use std::process::Stdio;
+    Ok(Command::new(exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .arg("panel")
+        .args(extra_args)
+        .arg("--project-root")
+        .arg(root)
+        .current_dir(root)
+        .spawn()?)
+}
+
 pub(crate) fn settings(root: &Path, flags: &[&str]) -> Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
     Ok(std::process::Command::new("powershell.exe")

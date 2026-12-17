@@ -90,12 +90,16 @@ struct Controller {
 }
 impl Controller {
     fn settings(&mut self) -> Result<()> {
+        // `eaw-agent panel` owns its own singleton mutex and activates the existing
+        // WebView2 Control Panel window if already open.
         if let Some(p) = &mut self.panel
-            && p.try_wait()?.is_none()
+            && p.try_wait()?.is_some()
         {
-            tray::activate_panel(p.id())?;
-        } else {
-            self.panel = Some(desktop_commands::settings(&self.root, &["-NativeTray"])?);
+            self.panel = None;
+        }
+        let child = desktop_commands::open_panel(&self.exe, &self.root, &["--native-tray"])?;
+        if self.panel.is_none() {
+            self.panel = Some(child);
         }
         Ok(())
     }
@@ -217,6 +221,7 @@ impl Controller {
         Ok(())
     }
     fn close_panel_best_effort(&mut self) {
+        crate::panel_server::close_existing_panel_window(&self.state, &self.root, &self.exe);
         if let Some(p) = &mut self.panel
             && p.try_wait().ok().flatten().is_none()
             && let Ok(Some(proc)) = Process::if_running_query_sync(p.id())

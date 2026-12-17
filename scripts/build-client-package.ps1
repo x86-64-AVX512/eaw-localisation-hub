@@ -38,44 +38,14 @@ New-Item -ItemType Directory -Path $packageRoot -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE') -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $projectRoot 'THIRD_PARTY_NOTICES.md') -Destination $packageRoot
 Copy-Item -LiteralPath $reviewWebSource -Destination (Join-Path $packageRoot 'review-web') -Recurse
-$localesRoot = Join-Path $packageRoot 'locales'
-New-Item -ItemType Directory -Path $localesRoot -Force | Out-Null
-Copy-Item -LiteralPath (Join-Path $projectRoot 'packages\shared\locales\en.json') -Destination (Join-Path $localesRoot 'en.json')
-# Transitional 1-release stub so an already-running v0.8.9-beta.6 updater can
-# still read PROTOCOL_VERSION after Inno Setup replaces the installation.
+# Transitional 1-release stub so an already-running v0.8.9-beta.6 PowerShell updater
+# can still read PROTOCOL_VERSION after Inno Setup replaces the installation.
 $legacyConstantsDir = Join-Path $packageRoot 'packages\shared\src'
 New-Item -ItemType Directory -Path $legacyConstantsDir -Force | Out-Null
 [System.IO.File]::WriteAllText(
     (Join-Path $legacyConstantsDir 'constants.mts'),
     "export const PROTOCOL_VERSION = $([int]$clientMetadata.protocol);`n",
     [System.Text.UTF8Encoding]::new($false))
-New-Item -ItemType Directory -Path (Join-Path $packageRoot 'scripts') -Force | Out-Null
-foreach ($scriptName in @(
-    'start-agent-ui.ps1',
-    'start-hub.ps1',
-    'agent-status.ps1',
-    'agent-network.ps1',
-    'cli-access-ui.ps1',
-    'hash-utils.ps1',
-    'update-client.ps1',
-    'client-update-ui.ps1',
-    'client-update-transfer.ps1',
-    'repository-sync-ui.ps1',
-    'ui-language.ps1',
-    'start-review.ps1',
-    'credential-store.ps1',
-    'install-client.ps1',
-    'install-codex.ps1',
-    'server-admin-ui.ps1',
-    'admin-audit-ui.ps1',
-    'backup-server.ps1',
-    'install-backup-task.ps1',
-    'backup-schedule.ps1',
-    'set-backup-passphrase.ps1'
-)) {
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $scriptName) `
-        -Destination (Join-Path (Join-Path $packageRoot 'scripts') $scriptName)
-}
 $reviewRoot = Join-Path $packageRoot 'review'
 New-Item -ItemType Directory -Path $reviewRoot -Force | Out-Null
 Copy-Item -LiteralPath $reviewHost -Destination $reviewRoot
@@ -91,10 +61,6 @@ Copy-Item -LiteralPath (Join-Path $projectRoot 'Launch EaW Hub Review.cmd') -Des
 Copy-Item -LiteralPath (Join-Path $projectRoot 'eaw-hub.cmd') -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $projectRoot 'Launch EaW Hub Admin.cmd') -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $projectRoot 'Launch EaW Hub Team Management.cmd') -Destination $packageRoot
-[System.IO.File]::WriteAllText(
-    (Join-Path $packageRoot 'Install EaW Hub Client.cmd'),
-    "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\install-client.ps1`"`r`npause`r`n",
-    [System.Text.Encoding]::ASCII)
 
 $archivePath = [System.IO.Path]::GetFullPath((Join-Path $distRoot "EaW-Hub-Client-$version.zip"))
 $checksumPath = "$archivePath.sha256"

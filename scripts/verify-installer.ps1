@@ -14,6 +14,11 @@ $requiredPatterns = @(
     '[InstallDelete]',
     'Name: "{app}\node.exe"',
     'Name: "{app}\node_modules"',
+    'Name: "{app}\scripts"',
+    'Parameters: "review"',
+    'Parameters: "panel"',
+    'Parameters: "panel --tab admin"',
+    'tray --start',
     "OutputBaseFilename=EaW-Localisation-Hub-Setup-{#AppVersion}",
     'IsWebView2Installed',
     "WebView2ClientId = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'",
@@ -22,12 +27,16 @@ $requiredPatterns = @(
 foreach ($pattern in $requiredPatterns) {
     if (-not $definition.Contains($pattern)) { throw "Installer definition is missing: $pattern" }
 }
-if ($definition -match '(?i)notepad\+\+|EawLocalisationHub\.dll') {
-    throw 'Installer must not depend on the removed Notepad++ plugin.'
+if ($definition -match '(?i)notepad\+\+|EawLocalisationHub\.dll|powershell\.exe|\.ps1') {
+    throw 'Installer must not depend on the removed Notepad++ plugin or PowerShell scripts.'
 }
 $codexEntry = $definition -split '\r?\n' | Where-Object { $_ -like 'Filename: "{app}\eaw-agent.exe"; Parameters: "install-codex --language {language}";*' }
 if (@($codexEntry).Count -ne 1 -or $codexEntry -notmatch 'Flags: postinstall runasoriginaluser skipifsilent unchecked\s*$') {
     throw 'Codex setup must be optional, interactive, and run as the original user.'
+}
+$launchEntry = $definition -split '\r?\n' | Where-Object { $_ -like 'Filename: "{app}\eaw-agent.exe"; Parameters: "panel";*' }
+if (@($launchEntry).Count -ne 1 -or $launchEntry -notmatch 'Flags: postinstall runasoriginaluser nowait skipifsilent unchecked\s*$') {
+    throw 'Post-install Agent panel launch must run natively as the original user.'
 }
 
 $output = Join-Path $projectRoot "dist\EaW-Localisation-Hub-Setup-$displayVersion.exe"

@@ -162,10 +162,14 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
   }
 
   async function refreshSession() {
+    const epoch = adminViewEpoch;
     try {
-      adminSession = await api('/api/panel/admin/session');
+      const res = await api('/api/panel/admin/session');
+      if (epoch !== adminViewEpoch) return;
+      adminSession = res;
       renderSessionPill();
     } catch {
+      if (epoch !== adminViewEpoch) return;
       adminSession = { active: false, isAdmin: false };
       renderSessionPill();
     }
@@ -237,7 +241,7 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
       }
       renderSelectedUser();
     } catch (err) {
-      handleAdminError(err);
+      if (epoch === adminViewEpoch) handleAdminError(err);
     }
   }
 
@@ -295,7 +299,7 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
         tbody.appendChild(tr);
       }
     } catch (err) {
-      handleAdminError(err);
+      if (epoch === adminViewEpoch) handleAdminError(err);
     }
   }
 
@@ -351,15 +355,17 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
       document.getElementById('audit-count').textContent =
         lang === 'en' ? `Records: ${records.length}` : `Записей: ${records.length}`;
     } catch (err) {
-      handleAdminError(err);
+      if (epoch === adminViewEpoch) handleAdminError(err);
     }
   }
 
   async function refreshBackupStatus() {
+    const epoch = adminViewEpoch;
     try {
       const res = await api(
         `/api/panel/admin/backup/status?server=${encodeURIComponent(serverUrl())}`,
       );
+      if (epoch !== adminViewEpoch) return;
       const lang = getLang();
       const tokEl = document.getElementById('backup-token-state');
       const passEl = document.getElementById('backup-passphrase-state');
@@ -386,7 +392,7 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
         destInput.value = res.defaultDestination;
       }
     } catch (err) {
-      setBanner(err.message, 'error');
+      if (epoch === adminViewEpoch) setBanner(err.message, 'error');
     }
   }
 
@@ -400,6 +406,8 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
         body: { server: serverUrl(), password: pwInput.value },
       });
       if (epoch !== adminViewEpoch) return;
+      adminViewEpoch += 1;
+      const newEpoch = adminViewEpoch;
       adminSession = opened;
       pwInput.value = '';
       renderSessionPill();
@@ -408,7 +416,7 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
         'ok',
       );
       await loadUsers();
-      if (epoch !== adminViewEpoch) return;
+      if (newEpoch !== adminViewEpoch) return;
       await loadInvites();
     } catch (err) {
       if (epoch === adminViewEpoch) setBanner(err.message, 'error');
@@ -595,6 +603,7 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
   });
 
   document.getElementById('btn-backup-run').addEventListener('click', async () => {
+    const epoch = adminViewEpoch;
     const btn = document.getElementById('btn-backup-run');
     const outBox = document.getElementById('backup-result');
     btn.disabled = true;
@@ -607,18 +616,20 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
           keep: Number(document.getElementById('backup-keep').value) || 14,
         },
       });
+      if (epoch !== adminViewEpoch) return;
       outBox.textContent = JSON.stringify(res, null, 2);
       outBox.classList.remove('hidden');
       setBanner(res.backup ? `Backup: ${res.backup}` : 'Backup complete', 'ok');
       await refreshBackupStatus();
     } catch (err) {
-      handleAdminError(err);
+      if (epoch === adminViewEpoch) handleAdminError(err);
     } finally {
       btn.disabled = false;
     }
   });
 
   document.getElementById('btn-backup-schedule').addEventListener('click', async () => {
+    const epoch = adminViewEpoch;
     const btn = document.getElementById('btn-backup-schedule');
     btn.disabled = true;
     try {
@@ -631,10 +642,11 @@ export function initAdminTabs({ api, setBanner, getServer, getLang, t, selectTab
           keep: Number(document.getElementById('backup-keep').value) || 14,
         },
       });
+      if (epoch !== adminViewEpoch) return;
       setBanner(res.message || 'Scheduled', 'ok');
       await refreshBackupStatus();
     } catch (err) {
-      handleAdminError(err);
+      if (epoch === adminViewEpoch) handleAdminError(err);
     } finally {
       btn.disabled = false;
     }
