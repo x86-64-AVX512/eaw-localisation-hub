@@ -267,6 +267,7 @@ function handleMessage(raw: unknown): void {
     return;
   }
   if (message.type === 'agentHello') {
+    reviewRefresh.reset();
     applyAgentIdentity(state, message);
     setStatus(`${message.user} · ${message.workspace}`);
     collaborationPanel.refresh();
@@ -449,6 +450,7 @@ async function start() {
     token,
     onMessage: handleMessage,
     onOpen: () => {
+      reviewRefresh.reset();
       send({
         type: 'open',
         path: state.path,
@@ -459,6 +461,7 @@ async function start() {
       });
     },
     onWaiting: (_delay, error = '') => {
+      reviewRefresh.reset();
       state.readyDocumentId = '';
       state.ready = false;
       state.viewReady = false;

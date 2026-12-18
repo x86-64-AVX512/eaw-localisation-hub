@@ -28,7 +28,7 @@ use yrs::{Assoc, Doc, GetString, ReadTxn, StateVector, Text, TextRef, Transact, 
 use crate::agent_hub::{AgentHub, NETWORK_TIMEOUT};
 use crate::crdt::{decode_outgoing_text_update, decode_text_update, text_document};
 use crate::document_disk::{DocumentDisk, MaterialiseError};
-use crate::document_recovery::{LoadedSource, PendingUpdate, PersistError};
+use crate::document_recovery::{ClearOutcome, LoadedSource, PendingUpdate, PersistError};
 use crate::git::context::current_git_file_blob_async;
 use crate::git::run_git_sync_bounded;
 use crate::tracked_fs::MAX_TRACKED_TEXT_BYTES;
@@ -79,6 +79,7 @@ struct Client {
     undo: UndoManager,
     view_initialized: bool,
     ready: bool,
+    desynced: bool,
 }
 
 struct FlushPending {
@@ -177,8 +178,11 @@ struct Room {
     clients: Vec<Client>,
     server_image: StateVector,
     server_state_bytes: usize,
+    confirmed_server_updates: Vec<Vec<u8>>,
+    last_server_error: Option<(tokio::time::Instant, String)>,
     shared_pending: bool,
     can_seed: bool,
+    pending_seed_text: Option<String>,
     flush: Option<FlushPending>,
     projection: Option<ProjectionPending>,
     projection_retries: u8,
@@ -296,8 +300,11 @@ pub(crate) fn start(
         clients: Vec::new(),
         server_image: StateVector::default(),
         server_state_bytes: 0,
+        confirmed_server_updates: Vec::new(),
+        last_server_error: None,
         shared_pending: false,
         can_seed: false,
+        pending_seed_text: None,
         flush: None,
         projection: None,
         projection_retries: 0,
@@ -343,6 +350,7 @@ impl Room {
             && (!self.synced
                 || git_blocked
                 || self.shared_pending
+                || self.pending_seed_text.is_some()
                 || self.pending_projection.is_some()
                 || self.disk_changed
                 || blocks_projection
@@ -350,7 +358,7 @@ impl Room {
         self.dirty.store(dirty, Ordering::Release);
     }
 
-    async fn reset_corrupted_doc(&mut self) -> Result<(), String> {
+    fn rebuild_doc_from_updates(&mut self, updates: &[Vec<u8>]) -> Result<(), String> {
         let (doc, text) = text_document();
         self.doc = doc;
         self.text = text;
@@ -365,16 +373,23 @@ impl Room {
             client.view_initialized = false;
             client.ready = false;
         }
+        for bytes in updates {
+            let update = decode_text_update(bytes).map_err(|error| error.to_string())?;
+            self.doc
+                .transact_mut()
+                .apply_update(update)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    async fn reset_corrupted_doc(&mut self) -> Result<(), String> {
         if self.shared_pending {
             let loaded = self.recovery.read_all().await?;
-            for bytes in &loaded.updates {
-                let update = decode_text_update(bytes).map_err(|error| error.to_string())?;
-                self.doc
-                    .transact_mut()
-                    .apply_update(update)
-                    .map_err(|error| error.to_string())?;
-            }
+            self.rebuild_doc_from_updates(&loaded.updates)?;
             self.recovery_sources = loaded.sources;
+        } else {
+            self.rebuild_doc_from_updates(&[])?;
         }
         self.doc_corrupted = false;
         self.server_image = StateVector::default();
@@ -676,6 +691,7 @@ impl Room {
                 if self.clients.is_empty()
                     && rx.is_empty()
                     && !self.shared_pending
+                    && self.pending_seed_text.is_none()
                     && self.pending_projection.is_none()
                 {
                     break;
@@ -718,6 +734,8 @@ impl Room {
             self.flush = None;
             self.server_image = StateVector::default();
             self.server_state_bytes = 0;
+            self.confirmed_server_updates.clear();
+            self.last_server_error = None;
             self.update_blocker();
             let connection = tokio::select! {
                 biased;
@@ -773,6 +791,7 @@ impl Room {
             if self.clients.is_empty()
                 && rx.is_empty()
                 && !self.shared_pending
+                && self.pending_seed_text.is_none()
                 && self.pending_projection.is_none()
             {
                 break;
@@ -860,6 +879,9 @@ impl Room {
                             {
                                 let update = decode_text_update(&bytes).map_err(|error| error.to_string())?;
                                 if !self.synced {
+                                    if self.ticket && self.shared_pending {
+                                        self.confirmed_server_updates.push(bytes.to_vec());
+                                    }
                                     self.server_image.merge(update.state_vector());
                                     self.server_state_bytes =
                                         self.server_state_bytes.saturating_add(incoming_len);
@@ -871,11 +893,14 @@ impl Room {
                             }
                             if self.synced {
                                 if !self.shared_pending {
-                                    self.server_state_bytes = self
-                                        .doc
-                                        .transact()
-                                        .encode_state_as_update_v1(&StateVector::default())
-                                        .len();
+                                    let next_est =
+                                        self.server_state_bytes.saturating_add(incoming_len);
+                                    self.server_state_bytes = if next_est > MAX_ROOM_STATE_BYTES / 2
+                                    {
+                                        estimate_gc_state_bytes(&self.doc)
+                                    } else {
+                                        next_est
+                                    };
                                 } else {
                                     self.server_state_bytes =
                                         self.server_state_bytes.saturating_add(incoming_len);
@@ -898,15 +923,15 @@ impl Room {
                         Message::Close(frame) => {
                             if let Some(frame) = frame {
                                 let code = u16::from(frame.code);
-                                let reason_lower = frame.reason.to_ascii_lowercase();
                                 if crate::session::is_session_rejected(code, &frame.reason) {
                                     self.hub.reject_session_if_revision(self.revision);
-                                } else if matches!(code, 1008 | 1009)
-                                    && self.shared_pending
+                                } else if self.shared_pending
                                     && self.flush.is_some()
-                                    && (reason_lower.contains("limit")
-                                        || reason_lower.contains("too large")
-                                        || reason_lower.contains("exceeds"))
+                                    && is_definite_size_limit_close(
+                                        code,
+                                        &frame.reason,
+                                        self.last_server_error.as_ref(),
+                                    )
                                 {
                                     self.quarantine_oversized_recovery(&format!(
                                         "Сервер отклонил восстановление по лимиту размера ({}).",
@@ -922,7 +947,7 @@ impl Room {
                                 {
                                     self.terminal = true;
                                     if self.hub.consume_ticket_removal(&self.id, &frame.reason) {
-                                        self.recovery.clear_confirmed(&self.recovery_sources).await?;
+                                        let _ = self.recovery.clear_confirmed(&self.recovery_sources).await?;
                                         self.recovery_sources.clear();
                                     }
                                     let ticket_id = self.id.split_once(':').and_then(|(namespace, _)| namespace.strip_prefix("ticket-"));
@@ -1150,27 +1175,55 @@ impl Room {
     }
 
     fn attach(&mut self, request: DocumentRequest) {
-        if !self
+        if let Some(existing) = self
             .clients
-            .iter()
-            .any(|client| client.reply.same_channel(&request.reply))
+            .iter_mut()
+            .find(|client| client.reply.same_channel(&request.reply))
         {
-            let origin = Uuid::new_v4().to_string();
-            let mut undo = UndoManager::with_options(yrs::undo::Options {
-                capture_timeout_millis: 500,
-                tracked_origins: [origin.as_str().into()].into(),
-                ..Default::default()
-            });
-            undo.expand_scope(&self.doc, &self.text);
-            self.clients.push(Client {
-                path: request.path,
-                reply: request.reply,
-                origin,
-                undo,
-                view_initialized: false,
-                ready: false,
-            });
+            existing.path = request.path;
+            existing.view_initialized = false;
+            existing.ready = false;
+            existing.desynced = false;
+            return;
         }
+        let origin = Uuid::new_v4().to_string();
+        let mut undo = UndoManager::with_options(yrs::undo::Options {
+            capture_timeout_millis: 500,
+            tracked_origins: [origin.as_str().into()].into(),
+            ..Default::default()
+        });
+        undo.expand_scope(&self.doc, &self.text);
+        self.clients.push(Client {
+            path: request.path,
+            reply: request.reply,
+            origin,
+            undo,
+            view_initialized: false,
+            ready: false,
+            desynced: false,
+        });
+    }
+
+    fn mark_client_desynced(&mut self, reply: &mpsc::Sender<Value>, path: &PathBuf, message: &str) {
+        if let Some(client) = self
+            .clients
+            .iter_mut()
+            .find(|client| client.reply.same_channel(reply))
+        {
+            client.desynced = true;
+            client.ready = false;
+        }
+        let _ = reply.try_send(json!({
+            "type": "documentStatus",
+            "path": path,
+            "status": "crdt-desynced",
+            "message": message,
+        }));
+        let _ = reply.try_send(json!({
+            "type": "error",
+            "path": path,
+            "message": message,
+        }));
     }
 
     async fn handle(
@@ -1208,6 +1261,17 @@ impl Room {
                 // (including >8 MiB full-state replays up to 12 MiB) are ignored silently
                 // without spurious errors for either read-only or editor clients.
                 let prepared_review = if command == "reviewUpdate" {
+                    if self
+                        .clients
+                        .iter()
+                        .any(|c| c.reply.same_channel(&request.reply) && c.desynced)
+                    {
+                        let _ = request.reply.try_send(json!({
+                            "type": "error", "path": request.path,
+                            "message": "Вкладка рассинхронизирована после отклонённой правки; сохраните черновик и перезагрузите вкладку.",
+                        }));
+                        return Ok(());
+                    }
                     if request.message["documentId"] != self.id {
                         let _ = request.reply.try_send(json!({
                             "type": "error", "path": request.path,
@@ -1223,27 +1287,30 @@ impl Room {
                         return Ok(());
                     };
                     if encoded.len() > MAX_MESSAGE_BYTES.div_ceil(3) * 4 {
-                        let _ = request.reply.try_send(json!({
-                            "type": "error", "path": request.path,
-                            "message": "CRDT-апдейт превышает допустимый лимит сообщения (12 МиБ).",
-                        }));
+                        self.mark_client_desynced(
+                            &request.reply,
+                            &request.path,
+                            "CRDT-апдейт превышает допустимый лимит сообщения (12 МиБ); сохраните черновик и перезагрузите вкладку.",
+                        );
                         return Ok(());
                     }
                     let bytes = match STANDARD.decode(encoded) {
                         Ok(bytes) => bytes,
                         Err(error) => {
-                            let _ = request.reply.try_send(json!({
-                                "type": "error", "path": request.path,
-                                "message": format!("Некорректный base64 CRDT-апдейта: {error}"),
-                            }));
+                            self.mark_client_desynced(
+                                &request.reply,
+                                &request.path,
+                                &format!("Некорректный base64 CRDT-апдейта: {error}"),
+                            );
                             return Ok(());
                         }
                     };
                     if bytes.len() > MAX_MESSAGE_BYTES {
-                        let _ = request.reply.try_send(json!({
-                            "type": "error", "path": request.path,
-                            "message": "CRDT-апдейт превышает допустимый лимит сообщения (12 МиБ).",
-                        }));
+                        self.mark_client_desynced(
+                            &request.reply,
+                            &request.path,
+                            "CRDT-апдейт превышает допустимый лимит сообщения (12 МиБ); сохраните черновик и перезагрузите вкладку.",
+                        );
                         return Ok(());
                     }
                     if bytes == [0, 0] {
@@ -1252,10 +1319,7 @@ impl Room {
                     let preview = match self.preview_review_update(&bytes) {
                         Ok(preview) => preview,
                         Err(message) => {
-                            let _ = request.reply.try_send(json!({
-                                "type": "error", "path": request.path,
-                                "message": message,
-                            }));
+                            self.mark_client_desynced(&request.reply, &request.path, &message);
                             return Ok(());
                         }
                     };
@@ -1264,19 +1328,21 @@ impl Room {
                         return Ok(());
                     };
                     if diff.len() > MAX_CRDT_UPDATE_BYTES {
-                        let _ = request.reply.try_send(json!({
-                            "type": "error", "path": request.path,
-                            "message": "CRDT-апдейт превышает допустимый лимит сервера (8 МиБ).",
-                        }));
+                        self.mark_client_desynced(
+                            &request.reply,
+                            &request.path,
+                            "CRDT-апдейт превышает допустимый лимит сервера (8 МиБ); сохраните черновик и перезагрузите вкладку.",
+                        );
                         return Ok(());
                     }
                     let decoded_diff = match decode_outgoing_text_update(&diff) {
                         Ok(decoded) => decoded,
                         Err(error) => {
-                            let _ = request.reply.try_send(json!({
-                                "type": "error", "path": request.path,
-                                "message": format!("Некорректный CRDT-апдейт: {error}"),
-                            }));
+                            self.mark_client_desynced(
+                                &request.reply,
+                                &request.path,
+                                &format!("Некорректный CRDT-апдейт: {error}"),
+                            );
                             return Ok(());
                         }
                     };
@@ -1456,18 +1522,18 @@ impl Room {
                         || full_len > MAX_MESSAGE_BYTES
                         || self.server_state_bytes.saturating_add(diff.len()) > MAX_ROOM_STATE_BYTES
                     {
-                        // Roll back the undo/redo step immediately so the document remains
-                        // within server and recovery limits without triggering a reconnect loop.
-                        let _ = if command == "undo" {
-                            self.clients[client_index].undo.redo_blocking()
-                        } else {
-                            self.clients[client_index].undo.undo_blocking()
-                        };
+                        // Do NOT attempt a reverse redo/undo: in Yjs/yrs that allocates new
+                        // client clocks instead of rolling back the transaction. Mark the live
+                        // Doc corrupted so the room reconnects and rebuilds a clean Doc and
+                        // UndoManager from confirmed server state + persisted recovery.
+                        self.doc_corrupted = true;
+                        drop(permit);
+                        let msg = "Операция отмены/повтора превышает допустимый лимит CRDT; восстановление подтверждённого состояния.";
                         let _ = request.reply.try_send(json!({
                             "type": "error", "path": request.path,
-                            "message": "Операция отмены/повтора превышает допустимый лимит CRDT.",
+                            "message": msg,
                         }));
-                        return Ok(());
+                        return Err(msg.into());
                     }
                     diff
                 };
@@ -1881,18 +1947,31 @@ impl Room {
             .quarantine_oversized(&self.recovery_sources)
             .await
         {
-            Ok(moved) => {
-                self.recovery_sources.clear();
-                self.shared_pending = false;
-                if moved.is_empty() {
+            Ok(outcome) => {
+                if !outcome.changed_on_disk {
+                    self.recovery_sources.clear();
+                    self.shared_pending = false;
+                }
+                if outcome.moved.is_empty() && outcome.changed_on_disk {
+                    format!(
+                        "{reason} Файл восстановления на диске был обновлён извне и оставлен без изменений."
+                    )
+                } else if outcome.moved.is_empty() {
                     format!("{reason} Файлов восстановления на диске не обнаружено.")
                 } else {
-                    let list = moved
+                    let list = outcome
+                        .moved
                         .iter()
                         .map(|p| p.display().to_string())
                         .collect::<Vec<_>>()
                         .join(", ");
-                    format!("{reason} Файлы отложены в резервную копию: {list}")
+                    if outcome.changed_on_disk {
+                        format!(
+                            "{reason} Часть файлов отложена в резервную копию ({list}); изменённый извне файл сохранён на диске."
+                        )
+                    } else {
+                        format!("{reason} Файлы отложены в резервную копию: {list}")
+                    }
                 }
             }
             Err(error) => {
@@ -2072,11 +2151,20 @@ impl Room {
             }
             return Ok(());
         }
-        if self.can_seed
+        if self.pending_seed_text.is_some()
+            && !self.text.get_string(&self.doc.transact()).is_empty()
+        {
+            // Another peer already populated the document while we reconnected.
+            self.pending_seed_text = None;
+        }
+        if (self.can_seed || self.pending_seed_text.is_some())
             && !self.disk_changed
             && self.hub.can_edit(&self.relative)
             && self.text.get_string(&self.doc.transact()).is_empty()
-            && let Some(base) = self.baseline.clone()
+            && let Some(base) = self
+                .pending_seed_text
+                .clone()
+                .or_else(|| self.baseline.clone())
             && !base.is_empty()
             && let Some(permit) = self.hub.checkout_gate().document_write().await
             && self.hub.can_edit(&self.relative)
@@ -2098,33 +2186,64 @@ impl Room {
                                 // do not seed a stale saved baseline.
                                 self.disk_changed = true;
                             }
+                            self.pending_seed_text = None;
                             false
                         }
                     };
                     if can_seed_base {
                         if let Err(msg) = self.ensure_text_mutation_within_limits(0, 0, &base) {
                             drop(permit);
+                            self.pending_seed_text = None;
+                            self.writable = false;
+                            self.terminal = true;
+                            self.terminal_error = Some(msg.clone());
+                            self.update_blocker();
+                            self.send_all(json!({
+                                "type": "documentStatus",
+                                "status": "error",
+                                "message": msg,
+                            }));
                             self.send_all(json!({
                                 "type": "error",
                                 "message": msg,
                             }));
                             return Ok(());
                         }
+                        // Retain the seed snapshot across transient I/O errors because the server
+                        // sets `seedClaimed = true` once and will not re-issue `canSeed = true`.
+                        self.pending_seed_text = Some(base.clone());
                         let update = {
                             let mut txn = self.doc.transact_mut();
                             self.text.insert(&mut txn, 0, &base);
                             txn.encode_update_v1()
                         };
                         match self.persist_pending().await {
-                            Ok(()) => {}
+                            Ok(()) => {
+                                self.pending_seed_text = None;
+                            }
                             Err(PersistError::Oversized(msg)) => {
                                 self.doc_corrupted = true;
+                                self.pending_seed_text = None;
+                                self.writable = false;
+                                self.terminal = true;
+                                self.terminal_error = Some(msg.clone());
                                 drop(permit);
-                                return Err(msg);
+                                self.update_blocker();
+                                self.send_all(json!({
+                                    "type": "documentStatus",
+                                    "status": "error",
+                                    "message": msg,
+                                }));
+                                self.send_all(json!({
+                                    "type": "error",
+                                    "message": msg,
+                                }));
+                                return Ok(());
                             }
                             Err(PersistError::Io(error)) => {
                                 self.doc_corrupted = true;
                                 drop(permit);
+                                self.update_blocker();
                                 return Err(error);
                             }
                         }
@@ -2219,20 +2338,27 @@ impl Room {
                     if self.shared_pending {
                         // Ticket became permanently read-only (closed / applied / archived)
                         // while a local edit was unconfirmed: preserve the pending recovery
-                        // aside and notify the user so the ticket can still open read-only.
+                        // aside, rebuild the live Doc strictly from confirmed server updates
+                        // (dropping unconfirmed recovery edits), and notify the user.
                         let notice = match self
                             .recovery
                             .quarantine_with_tag(&self.recovery_sources, "readonly-ticket")
                             .await
                         {
-                            Ok(moved) => {
-                                self.recovery_sources.clear();
-                                self.shared_pending = false;
-                                if moved.is_empty() {
+                            Ok(outcome) => {
+                                if !outcome.changed_on_disk {
+                                    self.recovery_sources.clear();
+                                    self.shared_pending = false;
+                                }
+                                if outcome.moved.is_empty() && outcome.changed_on_disk {
+                                    "Тикет закрыт или архивирован; изменённый извне файл восстановления оставлен на диске."
+                                        .to_owned()
+                                } else if outcome.moved.is_empty() {
                                     "Тикет перешёл в режим только чтения; неподтверждённые локальные правки не могут быть отправлены."
                                         .to_owned()
                                 } else {
-                                    let list = moved
+                                    let list = outcome
+                                        .moved
                                         .iter()
                                         .map(|p| p.display().to_string())
                                         .collect::<Vec<_>>()
@@ -2249,6 +2375,8 @@ impl Room {
                                 )
                             }
                         };
+                        let confirmed = std::mem::take(&mut self.confirmed_server_updates);
+                        self.rebuild_doc_from_updates(&confirmed)?;
                         self.send_all(json!({ "type": "notice", "message": notice }));
                     }
                     if self.text.get_string(&self.doc.transact()).is_empty()
@@ -2262,12 +2390,9 @@ impl Room {
                         self.text.insert(&mut txn, 0, &base);
                     }
                 }
+                self.confirmed_server_updates.clear();
                 if !self.shared_pending {
-                    self.server_state_bytes = self
-                        .doc
-                        .transact()
-                        .encode_state_as_update_v1(&StateVector::default())
-                        .len();
+                    self.server_state_bytes = estimate_gc_state_bytes(&self.doc);
                 }
                 self.resume_pending_if_writable(socket).await?;
                 if self.terminal {
@@ -2322,11 +2447,39 @@ impl Room {
                     );
                 }
                 if self.shared_pending {
-                    self.recovery
+                    match self
+                        .recovery
                         .clear_confirmed(&self.recovery_sources)
-                        .await?;
-                    self.recovery_sources.clear();
-                    self.shared_pending = false;
+                        .await?
+                    {
+                        ClearOutcome::Cleared => {
+                            self.recovery_sources.clear();
+                            self.shared_pending = false;
+                            self.server_state_bytes = estimate_gc_state_bytes(&self.doc);
+                        }
+                        ClearOutcome::ChangedOnDisk => {
+                            // Recovery file was replaced on disk while awaiting flush: merge
+                            // the newer bytes instead of clearing `shared_pending` so the next
+                            // local edit does not overwrite them.
+                            let loaded = self.recovery.read_all().await?;
+                            for bytes in &loaded.updates {
+                                let update =
+                                    decode_text_update(bytes).map_err(|e| e.to_string())?;
+                                self.doc
+                                    .transact_mut()
+                                    .apply_update(update)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            self.recovery_sources = loaded.sources;
+                            self.shared_pending = !self.recovery_sources.is_empty();
+                            self.server_state_bytes = estimate_gc_state_bytes(&self.doc);
+                            if self.shared_pending {
+                                self.resume_pending_if_writable(socket).await?;
+                            }
+                        }
+                    }
+                } else {
+                    self.server_state_bytes = estimate_gc_state_bytes(&self.doc);
                 }
                 if let Some(pending) = self.pending_projection.take() {
                     if pending.sent_on_current_socket {
@@ -2637,6 +2790,9 @@ impl Room {
                 }
             }
             Some("error") => {
+                if let Some(msg) = message["message"].as_str() {
+                    self.last_server_error = Some((tokio::time::Instant::now(), msg.to_owned()));
+                }
                 if let Some(flush) = self.flush.as_mut() {
                     flush.ambiguous_error = true;
                 }
@@ -2678,10 +2834,13 @@ impl Room {
             txn.apply_update(update)
                 .map_err(|error| format!("Не удалось применить CRDT-апдейт: {error}"))?;
             let store = ReadTxn::store(&txn);
-            if txn.encode_update_v1() == [0, 0]
-                && store.pending_update().is_none()
-                && store.pending_ds().is_none()
-            {
+            if store.pending_update().is_some() || store.pending_ds().is_some() {
+                return Err(
+                    "CRDT-апдейт содержит отсутствующие зависимости; сохраните черновик и перезагрузите вкладку."
+                        .into(),
+                );
+            }
+            if txn.encode_update_v1() == [0, 0] {
                 return Ok(None);
             }
         }
@@ -2730,7 +2889,11 @@ impl Room {
             .server_state_bytes
             .saturating_add(inserted.len())
             .saturating_add(65_536);
-        if estimated_next <= MAX_MESSAGE_BYTES
+        // Only take the fast heuristic shortcut for pure insertions (no DeleteSet growth).
+        // Any range deletion can produce an arbitrarily large DeleteSet across fragmented
+        // CRDT clocks and must be measured on a `skip_gc` scratch document.
+        if end_utf16 == start_utf16
+            && estimated_next <= MAX_MESSAGE_BYTES
             && estimated_server <= MAX_ROOM_STATE_BYTES
             && inserted.len().saturating_add(65_536) <= MAX_CRDT_UPDATE_BYTES
         {
@@ -3485,6 +3648,16 @@ impl Room {
                 self.text.insert(&mut txn, start as u32, &edit.insert_text);
                 txn.encode_update_v1()
             };
+            if bytes.len() > MAX_CRDT_UPDATE_BYTES
+                || self.server_state_bytes.saturating_add(bytes.len()) > MAX_ROOM_STATE_BYTES
+            {
+                self.doc_corrupted = true;
+                drop(permit);
+                self.disk_resolution = None;
+                return Err(
+                    "Результат слияния превышает допустимый лимит CRDT сервера (8/12 МиБ).".into(),
+                );
+            }
             match self.persist_pending().await {
                 Ok(()) => {}
                 Err(PersistError::Oversized(msg)) => {
@@ -3814,11 +3987,109 @@ async fn send_json(socket: &mut RoomSocket, message: Value) -> Result<(), String
     send(socket, Message::Text(json.into())).await
 }
 
+/// Estimates the server's post-persist `stateBudgetBytes` (computed on a GC-enabled `Y.Doc`
+/// in `apps/server/src/document-room.mjs:1663`) so repeated confirmed edits with large
+/// DeleteSets do not accumulate stale overhead in `Room::server_state_bytes`.
+fn estimate_gc_state_bytes(doc: &Doc) -> usize {
+    let raw = doc
+        .transact()
+        .encode_state_as_update_v1(&StateVector::default());
+    let Ok(update) = decode_text_update(&raw) else {
+        return raw.len();
+    };
+    let gc_doc = Doc::with_options(yrs::Options {
+        offset_kind: yrs::OffsetKind::Utf16,
+        skip_gc: false,
+        ..Default::default()
+    });
+    let _ = gc_doc.get_or_insert_text("content");
+    if gc_doc.transact_mut().apply_update(update).is_err() {
+        return raw.len();
+    }
+    gc_doc
+        .transact()
+        .encode_state_as_update_v1(&StateVector::default())
+        .len()
+}
+
+/// Distinguishes a permanent CRDT/document size-limit rejection (`1009`, explicit size
+/// close reason, or `1008` immediately preceded by a server size/persistence limit error)
+/// from transient rate-limit closes (`1008` with generic `"Protocol resource limit exceeded"`
+/// after `"Document update rate exceeded the server limit"`), so rate limiting never
+/// quarantines a valid pending recovery file.
+fn is_definite_size_limit_close(
+    code: u16,
+    reason: &str,
+    last_error: Option<&(tokio::time::Instant, String)>,
+) -> bool {
+    if code == 1009 {
+        return true;
+    }
+    if code != 1008 {
+        return false;
+    }
+    let reason_lower = reason.to_ascii_lowercase();
+    if reason_lower.contains("too large")
+        || reason_lower.contains("payload")
+        || reason_lower.contains("size limit")
+        || reason_lower.contains("persistence limit")
+    {
+        return true;
+    }
+    if let Some((at, msg)) = last_error
+        && at.elapsed() <= Duration::from_secs(5)
+    {
+        let err = msg.to_ascii_lowercase();
+        let is_rate_limit = err.contains("rate") || err.contains("too many");
+        let is_size_limit = err.contains("persistence limit")
+            || err.contains("size limit")
+            || err.contains("too large")
+            || err.contains("document state exceeds")
+            || err.contains("crdt update exceeds")
+            || err.contains("message exceeds");
+        return is_size_limit && !is_rate_limit;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
+
+    #[test]
+    fn rate_limit_1008_close_is_not_misclassified_as_size_limit() {
+        let now = tokio::time::Instant::now();
+        let rate_err = (
+            now,
+            "Document update rate exceeded the server limit".to_owned(),
+        );
+        assert!(!is_definite_size_limit_close(
+            1008,
+            "Protocol resource limit exceeded",
+            Some(&rate_err),
+        ));
+        assert!(!is_definite_size_limit_close(
+            1008,
+            "Protocol resource limit exceeded",
+            None,
+        ));
+        let persist_err = (
+            now,
+            "Document state exceeds the persistence limit".to_owned(),
+        );
+        assert!(is_definite_size_limit_close(
+            1008,
+            "Protocol resource limit exceeded",
+            Some(&persist_err),
+        ));
+        assert!(is_definite_size_limit_close(
+            1009,
+            "Protocol resource limit exceeded",
+            None,
+        ));
+    }
 
     #[tokio::test]
     async fn reset_corrupted_doc_discards_unpersisted_state_and_rebuilds_undo_managers() {
@@ -3903,8 +4174,11 @@ mod tests {
             clients: Vec::new(),
             server_image: StateVector::default(),
             server_state_bytes: 0,
+            confirmed_server_updates: Vec::new(),
+            last_server_error: None,
             shared_pending: false,
             can_seed: false,
+            pending_seed_text: None,
             flush: None,
             projection: None,
             projection_retries: 0,

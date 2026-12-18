@@ -740,6 +740,8 @@ async fn handle_request(
         return resp;
     }
 
+    let request_session_rev = state.backend.session_revision();
+
     // 3. CLI v1 routes (`/api/cli/v1/*`).
     if pathname.starts_with(CLI_ROUTE) {
         return handle_cli_route(&state, method, pathname, &params, &headers, body).await;
@@ -792,7 +794,6 @@ async fn handle_request(
     {
         return status_only(StatusCode::UNAUTHORIZED);
     }
-    let request_session_rev = state.backend.session_revision();
 
     // 5. Native Review launch confirmation.
     if pathname == "/api/review-open-result" && method == Method::POST {
@@ -902,6 +903,7 @@ async fn handle_cli_route(
     headers: &HeaderMap,
     body: Body,
 ) -> Response {
+    let cli_session_rev = state.cli.session_revision();
     let port = state.port;
     let cli_err = |err: CliError, req_id: Option<&str>| {
         let mut obj = serde_json::Map::new();
@@ -1015,7 +1017,11 @@ async fn handle_cli_route(
                     Ok(v) => v,
                     Err(msg) => return cli_err(CliError::new("INVALID_ARGUMENT", msg, 400), None),
                 };
-                match state.cli.create_grant(&parsed, port).await {
+                match state
+                    .cli
+                    .create_grant_for_revision(Some(cli_session_rev), &parsed, port)
+                    .await
+                {
                     Ok(data) => {
                         json_response(StatusCode::OK, port, &json!({ "ok": true, "data": data }))
                     }
@@ -2692,6 +2698,9 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
                     close_code = Some((1011, "Outbound queue stalled"));
                     break;
                 }
+            }
+            _ = out_tx.closed() => {
+                break;
             }
             Some(dropped_id) = mux_dropped_rx.recv() => {
                 if mux_sessions.contains_key(&dropped_id) {

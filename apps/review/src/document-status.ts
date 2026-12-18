@@ -147,10 +147,12 @@ export function applyDocumentStatus(
             ? uiText('Git-версия этого файла не актуальна; обновите её в GitHub Desktop')
             : message.status === 'file-unavailable'
               ? message.message || uiText('Файл отсутствует в текущей ветке')
-              : message.status === 'offline'
-                ? uiText('Сервер недоступен – Agent продолжит переподключение')
-                : message.status === 'unauthorized'
-                  ? uiText('Сервер отклонил авторизацию')
-                  : uiText('Синхронизация…'),
+              : message.status === 'crdt-desynced'
+                ? message.message || uiText('Требуется повторная синхронизация вкладки')
+                : message.status === 'offline'
+                  ? uiText('Сервер недоступен – Agent продолжит переподключение')
+                  : message.status === 'unauthorized'
+                    ? uiText('Сервер отклонил авторизацию')
+                    : uiText('Синхронизация…'),
   );
 }

@@ -155,6 +155,7 @@ fn remote_deployment_script_preserves_state_and_enforces_security_baseline() {
         "docker tag \"$PREVIOUS_IMAGE\" \"$ROLLBACK_IMAGE\"",
         "docker tag \"$ROLLBACK_IMAGE\" \"$RESTORE_IMAGE\"",
         "docker compose port server 3210",
+        "trap 'rm -f -- \"$UPLOAD\"' EXIT",
         "rm -rf -- \"$STAGE\" \"${STAGE}.rollback\"",
         "trap on_exit EXIT",
         "docker compose up -d --no-build server",

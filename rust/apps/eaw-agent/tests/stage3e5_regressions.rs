@@ -786,6 +786,24 @@ async fn closed_ticket_pending_recovery_quarantines_and_does_not_block_git_sync(
             .contains("readonly-ticket"),
         "expected quarantine notice with backup path, got: {notice}"
     );
+    let sync_msg = recv_json_matching(&mut ws, |v| v["type"] == "documentSync").await;
+    let sync_bytes = BASE64
+        .decode(sync_msg["updateBase64"].as_str().unwrap())
+        .unwrap();
+    let (verify_doc, verify_text) = eaw_agent::crdt::text_document();
+    verify_doc
+        .transact_mut()
+        .apply_update(eaw_agent::crdt::decode_text_update(&sync_bytes).unwrap())
+        .unwrap();
+    let rendered = verify_text.get_string(&verify_doc.transact());
+    assert_eq!(
+        rendered, base_text,
+        "closed ticket documentSync must contain ONLY confirmed base text, never quarantined recovery"
+    );
+    assert!(
+        !rendered.contains("UnconfirmedTicketEdit"),
+        "unconfirmed recovery edit must be dropped from live Doc after readonly-ticket quarantine"
+    );
     let _ = recv_json_matching(&mut ws, |v| v["type"] == "documentReady").await;
     assert!(!ticket_rec.exists());
     let has_bak = fs::read_dir(&rec_dir)
@@ -946,6 +964,422 @@ async fn check_disk_revert_to_baseline_before_merge_result_reaches_document_read
     // Watcher -> `check_disk()` -> `handle_disk_reverted_to_baseline()` -> `request_projection()` -> `documentReady`!
     let _ = recv_json_matching(&mut ws, |v| v["type"] == "documentReady").await;
     assert!(proj_reqs.load(Ordering::Acquire) >= 2);
+
+    server.close().await;
+    hub.close().await;
+    srv_task.abort();
+}
+
+/// Regression 3E-6 #3: Rejecting an oversized (>8 MiB) `reviewUpdate` locks the tab in
+/// `crdt-desynced` and rejects subsequent dependent CRDT edits from that tab instead of
+/// forwarding unintegrated updates to the server.
+#[tokio::test]
+async fn rejected_oversized_review_update_desyncs_tab_and_blocks_dependent_edits() {
+    let tmp = TempDir::new("crdt-desync");
+    let rel = "localisation/russian/desync_l_russian.yml";
+    let base = "l_russian:\n k1:0 \"Base\"\n";
+    let (repo, state, web, file) = init_repo(&tmp, rel, base);
+
+    let (srv_doc, srv_text) = eaw_agent::crdt::text_document();
+    let init_bytes = {
+        let mut txn = srv_doc.transact_mut();
+        srv_text.insert(&mut txn, 0, base);
+        txn.encode_state_as_update_v1(&StateVector::default())
+    };
+    let init_ws = init_bytes.clone();
+    let binary_received = Arc::new(AtomicUsize::new(0));
+    let bin_ws = Arc::clone(&binary_received);
+
+    let app = Router::new()
+        .route(
+            "/api/auth/me",
+            get(|| async {
+                Json(json!({
+                    "user": { "id": "u1", "displayName": "Tester", "roles": ["translator"] }
+                }))
+            }),
+        )
+        .route(
+            "/health",
+            get(|| async { Json(json!({ "ok": true, "version": "0.8.9-beta.7" })) }),
+        )
+        .route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let init_ws = init_ws.clone();
+                let bin_ws = Arc::clone(&bin_ws);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let doc_id = format!("main:{rel}");
+                        let _ = socket.send(ServerWsMsg::Binary(init_ws.into())).await;
+                        let _ = socket
+                            .send(ServerWsMsg::Text(
+                                json!({
+                                    "type": "synced",
+                                    "protocol": 21,
+                                    "version": "test",
+                                    "documentId": doc_id,
+                                    "canSeed": false,
+                                    "reservations": [],
+                                    "commentThreads": [],
+                                    "suggestions": [],
+                                    "presences": [],
+                                    "directory": [],
+                                    "identity": { "id": "u1", "displayName": "Tester", "roles": ["translator"] }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        while let Some(Ok(frame)) = socket.next().await {
+                            match frame {
+                                ServerWsMsg::Binary(bytes) if bytes.len() > 2 => {
+                                    bin_ws.fetch_add(1, Ordering::AcqRel);
+                                }
+                                ServerWsMsg::Text(txt) => {
+                                    let val: Value = serde_json::from_str(&txt).unwrap_or_default();
+                                    if val["type"] == "personal-projection-get" {
+                                        let _ = socket
+                                            .send(ServerWsMsg::Text(
+                                                json!({
+                                                    "type": "personal-projection",
+                                                    "documentId": doc_id,
+                                                    "requestId": val["requestId"],
+                                                    "subjectAuthorId": "u1",
+                                                    "revision": sha256_hex(base),
+                                                    "textBase64": BASE64.encode(base)
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ))
+                                            .await;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (hub, server) = start_agent(format!("ws://127.0.0.1:{port}"), repo, state, web).await;
+    let mut ws = connect_review_ws(&server).await;
+    let _ = recv_json_matching(&mut ws, |v| v["type"] == "agentHello").await;
+    ws.send(ClientWsMsg::Text(
+        json!({ "type": "open", "path": file, "textBase64": "", "crdt": "yjs-v1" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_json_matching(&mut ws, |v| v["type"] == "documentReady").await;
+
+    // Simulate Review's local Y.Doc inserting >8 MiB (8.2 MiB), then typing a small follow-up edit.
+    let (tab_doc, tab_text) = eaw_agent::crdt::text_document();
+    tab_doc
+        .transact_mut()
+        .apply_update(eaw_agent::crdt::decode_text_update(&init_bytes).unwrap())
+        .unwrap();
+    let huge_update = {
+        let mut txn = tab_doc.transact_mut();
+        let huge = "X".repeat(8 * 1024 * 1024 + 200 * 1024);
+        tab_text.insert(&mut txn, 0, &huge);
+        txn.encode_update_v1()
+    };
+    let dependent_update = {
+        let mut txn = tab_doc.transact_mut();
+        tab_text.insert(&mut txn, 10, "small_followup");
+        txn.encode_update_v1()
+    };
+
+    ws.send(ClientWsMsg::Text(
+        json!({
+            "type": "reviewUpdate",
+            "path": file,
+            "documentId": format!("main:{rel}"),
+            "updateBase64": BASE64.encode(&huge_update)
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let status = recv_json_matching(&mut ws, |v| {
+        v["type"] == "documentStatus" && v["status"] == "crdt-desynced"
+    })
+    .await;
+    assert!(status["message"].as_str().unwrap_or("").contains("8 МиБ"));
+    let _ = recv_json_matching(&mut ws, |v| v["type"] == "error").await;
+
+    // Follow-up dependent edit from the same tab MUST be rejected and NOT sent to server.
+    ws.send(ClientWsMsg::Text(
+        json!({
+            "type": "reviewUpdate",
+            "path": file,
+            "documentId": format!("main:{rel}"),
+            "updateBase64": BASE64.encode(&dependent_update)
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let err2 = recv_json_matching(&mut ws, |v| v["type"] == "error").await;
+    assert!(
+        err2["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("рассинхронизирована"),
+        "expected desync error on dependent edit, got: {err2}"
+    );
+    assert_eq!(binary_received.load(Ordering::Acquire), 0);
+
+    server.close().await;
+    hub.close().await;
+    srv_task.abort();
+}
+
+/// Regression 3E-6 #5: `create_grant_for_revision` rejects a stale session revision
+/// captured before an account switch (409 ACCOUNT_CHANGED).
+#[tokio::test]
+async fn cli_grant_creation_rejects_stale_session_revision() {
+    let tmp = TempDir::new("cli-grant-rev");
+    let rel = "localisation/russian/cli_rev_l_russian.yml";
+    let (repo, state, _web, _file) = init_repo(&tmp, rel, "l_russian:\n k1:0 \"Ok\"\n");
+
+    let app = Router::new()
+        .route(
+            "/api/auth/me",
+            get(|| async {
+                Json(json!({
+                    "user": { "id": "u1", "displayName": "Alice", "roles": ["translator"] }
+                }))
+            }),
+        )
+        .route(
+            "/health",
+            get(|| async { Json(json!({ "ok": true, "version": "0.8.9-beta.7" })) }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let hub = Arc::new(
+        AgentHub::new(AgentOptions {
+            server: format!("ws://127.0.0.1:{port}"),
+            repo,
+            user: "Alice".into(),
+            color: "#6aa9ff".into(),
+            token: "tok".into(),
+            workspace: "main".into(),
+            workspace_explicit: true,
+            state: state.clone(),
+            use_windows_credentials: false,
+            review_host_dir: None,
+        })
+        .unwrap(),
+    );
+    hub.refresh_account().await.unwrap();
+    let cli = CliApi::new(hub.clone(), state);
+    cli.change_settings(Some("write")).await.unwrap();
+
+    let current_rev = eaw_agent::review_server::ReviewHubBackend::session_revision(hub.as_ref());
+    let err = cli
+        .create_grant_for_revision(
+            Some(current_rev.wrapping_add(1)),
+            &json!({ "minutes": 15, "label": "Stale" }),
+            port,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "ACCOUNT_CHANGED");
+    assert_eq!(err.status, 409);
+
+    hub.close().await;
+    srv_task.abort();
+}
+
+/// Regression 3E-6 #7: Server `1008` rate-limit close (`"Protocol resource limit exceeded"`
+/// after `"Document update rate exceeded the server limit"`) must NOT quarantine pending
+/// recovery; the room preserves recovery, reconnects, and delivers it cleanly.
+#[tokio::test]
+async fn rate_limit_1008_close_preserves_recovery_and_delivers_on_retry() {
+    let tmp = TempDir::new("rate-limit-1008");
+    let rel = "localisation/russian/rl_l_russian.yml";
+    let base = "l_russian:\n k1:0 \"Base\"\n";
+    let pending_text = "l_russian:\n k1:0 \"RecoveredAfterRateLimit\"\n";
+    let (repo, state, web, file) = init_repo(&tmp, rel, base);
+
+    let connections = Arc::new(AtomicUsize::new(0));
+    let conn_ws = Arc::clone(&connections);
+    let delivered = Arc::new(Mutex::new(String::new()));
+    let delivered_ws = Arc::clone(&delivered);
+
+    let app = Router::new()
+        .route(
+            "/api/auth/me",
+            get(|| async {
+                Json(json!({
+                    "user": { "id": "u1", "displayName": "Tester", "roles": ["translator"] }
+                }))
+            }),
+        )
+        .route(
+            "/health",
+            get(|| async { Json(json!({ "ok": true, "version": "0.8.9-beta.7" })) }),
+        )
+        .route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let conn_ws = Arc::clone(&conn_ws);
+                let delivered_ws = Arc::clone(&delivered_ws);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let attempt = conn_ws.fetch_add(1, Ordering::AcqRel);
+                        let doc_id = format!("main:{rel}");
+                        let (sdoc, stext) = eaw_agent::crdt::text_document();
+                        let _ = socket
+                            .send(ServerWsMsg::Text(
+                                json!({
+                                    "type": "synced",
+                                    "protocol": 21,
+                                    "version": "test",
+                                    "documentId": doc_id,
+                                    "canSeed": false,
+                                    "reservations": [],
+                                    "commentThreads": [],
+                                    "suggestions": [],
+                                    "presences": [],
+                                    "directory": [],
+                                    "identity": { "id": "u1", "displayName": "Tester", "roles": ["translator"] }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        while let Some(Ok(frame)) = socket.next().await {
+                            match frame {
+                                ServerWsMsg::Binary(bytes) if bytes.len() > 2 => {
+                                    if attempt == 0 {
+                                        // Simulate server rate-limit error + Close(1008).
+                                        let _ = socket
+                                            .send(ServerWsMsg::Text(
+                                                json!({
+                                                    "type": "error",
+                                                    "message": "Document update rate exceeded the server limit"
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ))
+                                            .await;
+                                        let _ = socket
+                                            .send(ServerWsMsg::Close(Some(
+                                                axum::extract::ws::CloseFrame {
+                                                    code: 1008,
+                                                    reason: "Protocol resource limit exceeded"
+                                                        .into(),
+                                                },
+                                            )))
+                                            .await;
+                                        return;
+                                    }
+                                    let upd = eaw_agent::crdt::decode_text_update(&bytes).unwrap();
+                                    sdoc.transact_mut().apply_update(upd).unwrap();
+                                    *delivered_ws.lock().unwrap() =
+                                        stext.get_string(&sdoc.transact());
+                                }
+                                ServerWsMsg::Text(txt) => {
+                                    let val: Value = serde_json::from_str(&txt).unwrap_or_default();
+                                    if val["type"] == "sync-flush" && attempt > 0 {
+                                        let _ = socket
+                                            .send(ServerWsMsg::Text(
+                                                json!({
+                                                    "type": "sync-flushed",
+                                                    "requestId": val["requestId"]
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ))
+                                            .await;
+                                    } else if val["type"] == "personal-projection-get" {
+                                        let _ = socket
+                                            .send(ServerWsMsg::Text(
+                                                json!({
+                                                    "type": "personal-projection",
+                                                    "documentId": doc_id,
+                                                    "requestId": val["requestId"],
+                                                    "subjectAuthorId": "u1",
+                                                    "revision": sha256_hex(pending_text),
+                                                    "textBase64": BASE64.encode(pending_text)
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ))
+                                            .await;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_url = format!("ws://127.0.0.1:{port}");
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Write a pending native workspace recovery file.
+    let prefix = hex::encode(Sha256::digest(json!([&repo, "main"]).to_string()));
+    let doc_id = format!("main:{rel}");
+    let canon_id = hex::encode(Sha256::digest(
+        json!([&server_url, "u1", &doc_id]).to_string(),
+    ));
+    let rec_dir = state.join("native-pending-document-updates");
+    fs::create_dir_all(&rec_dir).unwrap();
+    let rec_path = rec_dir.join(format!("ws-{prefix}-{canon_id}.update"));
+    let (pdoc, ptext) = eaw_agent::crdt::text_document();
+    let pending_bytes = {
+        let mut txn = pdoc.transact_mut();
+        ptext.insert(&mut txn, 0, pending_text);
+        txn.encode_state_as_update_v1(&StateVector::default())
+    };
+    fs::write(&rec_path, &pending_bytes).unwrap();
+
+    let (hub, server) = start_agent(server_url, repo, state, web).await;
+    let mut ws = connect_review_ws(&server).await;
+    let _ = recv_json_matching(&mut ws, |v| v["type"] == "agentHello").await;
+    ws.send(ClientWsMsg::Text(
+        json!({ "type": "open", "path": file, "textBase64": "", "crdt": "yjs-v1" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+
+    // Must recover after the transient 1008 rate-limit close and deliver pending_text cleanly.
+    let _ = recv_json_matching(&mut ws, |v| v["type"] == "documentReady").await;
+    assert_eq!(*delivered.lock().unwrap(), pending_text);
+    assert!(connections.load(Ordering::Acquire) >= 2);
+    let quarantined = fs::read_dir(&rec_dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains("oversized-"));
+    assert!(
+        !quarantined,
+        "transient rate-limit 1008 close must NEVER quarantine valid recovery"
+    );
 
     server.close().await;
     hub.close().await;

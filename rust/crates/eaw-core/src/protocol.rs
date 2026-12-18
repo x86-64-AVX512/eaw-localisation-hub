@@ -93,7 +93,7 @@ fn client_schema(msg_type: &str) -> Option<&'static [(&'static str, FieldSpec)]>
             const {
                 &[
                     ("path", text(PATH_MAX)),
-                    ("textBase64", text(BASE64_MAX)),
+                    ("textBase64", text(LOCAL_REVIEW_UPDATE_BASE64_MAX)),
                     ("ticketId", opt_text(64)),
                     ("crdt", opt_text(32)),
                     ("variants", opt_text(32)),

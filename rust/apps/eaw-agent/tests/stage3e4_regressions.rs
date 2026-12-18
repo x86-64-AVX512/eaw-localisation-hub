@@ -307,7 +307,15 @@ async fn account_switch_while_awaiting_checkout_gate_aborts_pending_batch_apply(
             .await
             .unwrap()
     });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Wait deterministically until Alice's apply request has pinned revision and is
+    // actively queued waiting on CheckoutGate (no fixed 120 ms sleep race).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hub.checkout_gate().waiting_acquires() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("queued batch apply must reach CheckoutGate");
 
     // Switch credential to Bob while Alice is waiting on CheckoutGate.
     *active_token.lock().unwrap() = "token-B".to_owned();
@@ -801,13 +809,14 @@ async fn large_noop_review_replay_over_8mib_is_ignored_silently() {
     let (repo, state, web, file) = init_repo(&tmp, rel, clean_text);
 
     // Build a realistic Yjs/yrs CRDT state whose visible text is small (`clean_text`)
-    // while accumulated tombstone history pushes the encoded full state >8 MiB (<=12 MiB).
+    // while accumulated tombstone history pushes the encoded full state to ~10 MiB
+    // (>8 MiB server update limit, and >12 MiB in Base64, within 16 MiB local WS limit).
     let (srv_doc, srv_text) = eaw_agent::crdt::text_document();
     let full_bytes = {
         let mut txn = srv_doc.transact_mut();
         srv_text.insert(&mut txn, 0, clean_text);
         let chunk = "a".repeat(256 * 1024);
-        for _ in 0..34 {
+        for _ in 0..40 {
             // Insert + delete keeps history tombstones in CRDT state while visible text stays clean.
             let len = srv_text.len(&txn);
             srv_text.insert(&mut txn, len, &chunk);
@@ -815,14 +824,17 @@ async fn large_noop_review_replay_over_8mib_is_ignored_silently() {
         }
         txn.encode_state_as_update_v1(&StateVector::default())
     };
+    let encoded_replay = BASE64.encode(&full_bytes);
     assert!(
-        full_bytes.len() > eaw_core::constants::MAX_CRDT_UPDATE_BYTES,
-        "test fixture must exceed 8 MiB, got {} bytes",
+        full_bytes.len() > 9 * 1024 * 1024
+            && full_bytes.len() <= eaw_core::constants::MAX_MESSAGE_BYTES,
+        "test fixture must be ~10 MiB (between 9 MiB and 12 MiB), got {} bytes",
         full_bytes.len()
     );
     assert!(
-        BASE64.encode(&full_bytes).len() < eaw_core::constants::MAX_MESSAGE_BYTES - 1024,
-        "base64 reviewUpdate message must stay within 12 MiB WS frame limit"
+        encoded_replay.len() > eaw_core::constants::MAX_MESSAGE_BYTES,
+        "base64 reviewUpdate message must exceed legacy 12 MiB cap to verify 16 MiB local WS limit, got {} bytes",
+        encoded_replay.len()
     );
 
     let binary_received = Arc::new(AtomicUsize::new(0));
@@ -919,13 +931,13 @@ async fn large_noop_review_replay_over_8mib_is_ignored_silently() {
     .unwrap();
     let _ = recv_json_matching(&mut ws, |v| v["type"] == "documentReady").await;
 
-    // Send full >8 MiB no-op replay from editor client.
+    // Send full ~10 MiB (>12 MiB base64) no-op replay from editor client.
     ws.send(ClientWsMsg::Text(
         json!({
             "type": "reviewUpdate",
             "path": file,
             "documentId": format!("main:{rel}"),
-            "updateBase64": BASE64.encode(&full_bytes)
+            "updateBase64": encoded_replay
         })
         .to_string()
         .into(),
@@ -933,25 +945,66 @@ async fn large_noop_review_replay_over_8mib_is_ignored_silently() {
     .await
     .unwrap();
 
-    // Ensure no error arrives and no binary frame is sent to the server.
-    let maybe_err = tokio::time::timeout(Duration::from_millis(400), async {
+    // Verify the WebSocket stayed open (not closed with 1008/1009), no error arrived,
+    // no binary frame was sent for the no-op replay, and a subsequent command succeeds.
+    ws.send(ClientWsMsg::Text(
+        json!({
+            "type": "snapshot",
+            "path": file,
+            "textBase64": BASE64.encode("l_russian:\n k1:0 \"AfterReplay\"\n")
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let follow_up_sync = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(frame)) = ws.next().await {
             if let ClientWsMsg::Text(txt) = frame
                 && let Ok(val) = serde_json::from_str::<Value>(&txt)
-                && val["type"] == "error"
             {
-                return Some(val);
+                assert_ne!(
+                    val["type"], "error",
+                    "no-op >8 MiB replay must be ignored silently, got error: {val}"
+                );
+                if val["type"] == "documentSync" {
+                    return val;
+                }
             }
         }
-        None
+        panic!("WebSocket closed unexpectedly after large no-op replay");
     })
     .await
-    .unwrap_or(None);
+    .expect("expected follow-up documentSync proving WS remained open and responsive");
+    let synced_bytes = BASE64
+        .decode(follow_up_sync["updateBase64"].as_str().unwrap())
+        .unwrap();
+    let (check_doc, check_text) = eaw_agent::crdt::text_document();
+    check_doc
+        .transact_mut()
+        .apply_update(eaw_agent::crdt::decode_text_update(&full_bytes).unwrap())
+        .unwrap();
+    check_doc
+        .transact_mut()
+        .apply_update(eaw_agent::crdt::decode_text_update(&synced_bytes).unwrap())
+        .unwrap();
     assert!(
-        maybe_err.is_none(),
-        "no-op >8 MiB replay must be ignored silently, got error: {maybe_err:?}"
+        check_text
+            .get_string(&check_doc.transact())
+            .contains("AfterReplay")
     );
-    assert_eq!(binary_received.load(Ordering::Acquire), 0);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while binary_received.load(Ordering::Acquire) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("follow-up edit must reach the server");
+    assert_eq!(
+        binary_received.load(Ordering::Acquire),
+        1,
+        "only the follow-up edit (not the no-op replay) should reach the server"
+    );
 
     server.close().await;
     hub.close().await;

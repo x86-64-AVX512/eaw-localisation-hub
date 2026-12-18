@@ -2,7 +2,7 @@
 
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -13,6 +13,7 @@ pub struct CheckoutGate(Arc<Inner>);
 struct Inner {
     operation: Arc<Mutex<()>>,
     closing: AtomicBool,
+    waiting_acquires: AtomicUsize,
 }
 
 pub enum DocumentWrite {}
@@ -60,10 +61,22 @@ impl CheckoutGate {
         self.admit(guard)
     }
 
+    pub fn waiting_acquires(&self) -> usize {
+        self.0.waiting_acquires.load(Ordering::Acquire)
+    }
+
     async fn acquire<Operation>(&self) -> Option<CheckoutPermit<Operation>> {
         if self.is_closing() {
             return None;
         }
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.0.waiting_acquires.fetch_add(1, Ordering::AcqRel);
+        let _waiter = WaiterGuard(&self.0.waiting_acquires);
         let guard = Arc::clone(&self.0.operation).lock_owned().await;
         self.admit(guard)
     }

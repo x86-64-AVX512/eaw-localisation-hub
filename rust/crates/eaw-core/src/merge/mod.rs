@@ -628,6 +628,27 @@ impl<'a> AnchorTables<'a> {
     }
 }
 
+fn find_single_extra_blank_index(
+    template_non_keys: &[LineRecord],
+    git_non_keys: &[LineRecord],
+) -> Option<usize> {
+    let n = git_non_keys.len();
+    if template_non_keys.len() != n + 1 {
+        return None;
+    }
+    let prefix = (0..n)
+        .take_while(|&i| same_record(&template_non_keys[i], &git_non_keys[i]))
+        .count();
+    let suffix = (0..n)
+        .take_while(|&i| same_record(&template_non_keys[n - i], &git_non_keys[n - 1 - i]))
+        .count();
+    let lo = n.saturating_sub(suffix);
+    if lo > prefix {
+        return None;
+    }
+    (lo..=prefix).find(|&idx| trim_js(&template_non_keys[idx].content).is_empty())
+}
+
 fn remove_restored_key_placeholder_in_place(
     git: &Analysis,
     template: &Analysis,
@@ -767,10 +788,15 @@ fn remove_restored_key_placeholder_in_place(
     // (always true for 0 or 1 keys, and guarantees single-key restoration never reorders
     // untouched local neighbour keys while still repairing proven deleted separators).
     let projected_keys_follow_git_order = || {
+        let mut group_pos: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(group_keys.len());
+        for (idx, gk) in group_keys.iter().enumerate() {
+            group_pos.entry(gk.as_str()).or_insert(idx);
+        }
         let mut last_git_ord: Option<usize> = None;
         for rec in projected_gap {
             if let Some(k) = rec.key.as_deref() {
-                let ord = group_keys.iter().position(|gk| gk == k);
+                let ord = group_pos.get(k).copied();
                 if let (Some(prev), Some(curr)) = (last_git_ord, ord)
                     && curr < prev
                 {
@@ -854,19 +880,7 @@ fn remove_restored_key_placeholder_in_place(
             }
             return;
         }
-        extra_index = template_non_keys
-            .iter()
-            .enumerate()
-            .find(|(idx, rec)| {
-                trim_js(&rec.content).is_empty()
-                    && template_non_keys
-                        .iter()
-                        .enumerate()
-                        .filter(|(other, _)| other != idx)
-                        .zip(git_non_keys.iter())
-                        .all(|((_, a), b)| same_record(a, b))
-            })
-            .map(|(idx, _)| idx);
+        extra_index = find_single_extra_blank_index(&template_non_keys, &git_non_keys);
         if extra_index.is_none() {
             if is_bulk_projection {
                 for group_key in group_keys {
@@ -1467,11 +1481,13 @@ struct BulkGroupPlan {
     git_end: usize,
     projected_start: usize,
     projected_end: usize,
+    keys: Vec<String>,
     mode: BulkGroupMode,
 }
 
 /// Restores all deleted Git keys across ANY number of disjoint anchor intervals in strict
 /// `O(n)` total time (two linear passes over `projected.records` instead of per-group scans/splices).
+/// Falls back to sequential restoration when reordered anchors produce overlapping intervals.
 fn restore_bulk_key_placeholders(
     git: &Analysis,
     template: &Analysis,
@@ -1489,7 +1505,6 @@ fn restore_bulk_key_placeholders(
 
     let mut handled_group_keys: IndexSet<String> = IndexSet::new();
     let mut plans: Vec<BulkGroupPlan> = Vec::new();
-    let mut extracted_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for key in restored_keys {
         let key = key.as_str();
@@ -1589,18 +1604,15 @@ fn restore_bulk_key_placeholders(
                     && (same_records(&projected_non_keys, &template_non_keys)
                         || same_records(&projected_non_keys, &git_non_keys))
                 {
-                    let has_gap_restored = projected_gap.iter().any(|r| r.key.is_some());
-                    if has_gap_restored {
-                        for r in projected_gap {
-                            if let Some(ref k) = r.key {
-                                extracted_keys.insert(k.clone());
-                            }
-                        }
+                    let gap_keys: Vec<String> =
+                        projected_gap.iter().filter_map(|r| r.key.clone()).collect();
+                    if !gap_keys.is_empty() {
                         plans.push(BulkGroupPlan {
                             git_start,
                             git_end,
                             projected_start,
                             projected_end,
+                            keys: gap_keys,
                             mode: BulkGroupMode::OnlyDeletedSpacing {
                                 prefix_len: first_key,
                                 suffix_start: last_key + 1,
@@ -1638,32 +1650,18 @@ fn restore_bulk_key_placeholders(
             {
                 continue;
             }
-            extra_index = template_non_keys
-                .iter()
-                .enumerate()
-                .find(|(idx, rec)| {
-                    trim_js(&rec.content).is_empty()
-                        && template_non_keys
-                            .iter()
-                            .enumerate()
-                            .filter(|(other, _)| other != idx)
-                            .zip(git_non_keys.iter())
-                            .all(|((_, a), b)| same_record(a, b))
-                })
-                .map(|(idx, _)| idx);
+            extra_index = find_single_extra_blank_index(&template_non_keys, &git_non_keys);
             if extra_index.is_none() {
                 continue;
             }
         }
 
-        for k in restorable {
-            extracted_keys.insert(k.to_owned());
-        }
         plans.push(BulkGroupPlan {
             git_start,
             git_end,
             projected_start,
             projected_end,
+            keys: restorable.into_iter().map(str::to_owned).collect(),
             mode: BulkGroupMode::General { extra_index },
         });
     }
@@ -1673,15 +1671,34 @@ fn restore_bulk_key_placeholders(
     }
 
     plans.sort_by_key(|p| (p.projected_start, p.projected_end));
-    // Guard against any overlapping plans (could only happen on pathological reordered anchors).
-    let mut disjoint_plans: Vec<BulkGroupPlan> = Vec::with_capacity(plans.len());
-    let mut prev_end = 0usize;
-    for plan in plans {
-        if plan.projected_start >= prev_end {
-            prev_end = plan.projected_end;
-            disjoint_plans.push(plan);
+    let all_disjoint = plans
+        .windows(2)
+        .all(|w| w[0].projected_end <= w[1].projected_start);
+    if !all_disjoint {
+        // Overlapping intervals can occur when shared anchors were reordered (e.g. P A Q R C S vs
+        // P R Q S). Fall back to the exact sequential restoration matching `merge.mts`.
+        let mut seq_handled = IndexSet::new();
+        for key in restored_keys {
+            remove_restored_key_placeholder_in_place(
+                git,
+                template,
+                projected,
+                key,
+                &mut seq_handled,
+                false,
+                Some(&tables),
+            );
+        }
+        return;
+    }
+
+    let mut extracted_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for plan in &plans {
+        for k in &plan.keys {
+            extracted_keys.insert(k.clone());
         }
     }
+    let disjoint_plans = plans;
 
     // Pass 1 (O(n)): extract all moved keys into a HashMap while recording an index mapping
     // from old `projected.records` offsets into `base_records`.
@@ -2475,6 +2492,55 @@ mod stage3e2_perf_tests {
         assert!(
             elapsed.as_secs() < 3,
             "3000 interleaved groups must restore in linear time, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn restores_overlapping_reordered_groups_without_gluing_last_line() {
+        // Regression #1: `P A Q R C S` in Git/local vs `P R Q S` in shared without trailing `\n`.
+        let git_text =
+            "l_russian:\n P:0 \"P\"\n A:0 \"A\"\n Q:0 \"Q\"\n R:0 \"R\"\n C:0 \"C\"\n S:0 \"S\"";
+        let shared_text = "l_russian:\n P:0 \"P\"\n R:0 \"R\"\n Q:0 \"Q\"\n S:0 \"S\"";
+        let next =
+            set_localisation_selection(git_text, shared_text, git_text, FILE_STRUCTURE_KEY, true)
+                .unwrap();
+        assert!(
+            !next.contains("S:0 \"S\" C:0") && !next.contains("\"S\" C:0"),
+            "must never glue declarations onto the last line: {next:?}"
+        );
+        for key in ["P:0", "A:0", "Q:0", "R:0", "C:0", "S:0"] {
+            assert!(next.contains(key), "missing {key} in:\n{next}");
+        }
+    }
+
+    #[test]
+    fn finds_extra_blank_after_thousands_of_blank_lines_in_linear_time() {
+        // Regression #15: thousands of blank lines + comment + extra blank in template must be O(n).
+        let mut git_lines = vec!["l_russian:".to_owned(), " P:0 \"P\"".to_owned()];
+        let mut tpl_lines = vec!["l_russian:".to_owned(), " P:0 \"P\"".to_owned()];
+        for _ in 0..4000 {
+            git_lines.push(String::new());
+            tpl_lines.push(String::new());
+        }
+        git_lines.push(" # comment".to_owned());
+        git_lines.push(" A:0 \"A\"".to_owned());
+        git_lines.push(" Q:0 \"Q\"".to_owned());
+        tpl_lines.push(" # comment".to_owned());
+        tpl_lines.push(String::new());
+        tpl_lines.push(" Q:0 \"Q\"".to_owned());
+        let git_text = git_lines.join("\n");
+        let tpl_text = tpl_lines.join("\n");
+
+        let mut variant = LocalisationVariant::new();
+        variant.insert(FILE_STRUCTURE_KEY.to_owned(), Some(tpl_text));
+        let started = Instant::now();
+        let projected = project_localisation_variant(&git_text, Some(&variant));
+        let elapsed = started.elapsed();
+
+        assert!(projected.contains("A:0 \"A\""));
+        assert!(
+            elapsed.as_secs() < 2,
+            "extra blank search must run in linear time, took {elapsed:?}"
         );
     }
 }

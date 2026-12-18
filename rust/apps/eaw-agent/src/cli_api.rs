@@ -541,7 +541,20 @@ impl CliApi {
         Ok(json!({ "revoked": true }))
     }
 
+    pub fn session_revision(&self) -> u64 {
+        self.hub.session_revision()
+    }
+
     pub async fn create_grant(&self, body: &Value, port: u16) -> Result<Value, CliError> {
+        self.create_grant_for_revision(None, body, port).await
+    }
+
+    pub async fn create_grant_for_revision(
+        &self,
+        expected_session_rev: Option<u64>,
+        body: &Value,
+        port: u16,
+    ) -> Result<Value, CliError> {
         let initial_rev = {
             let g = self.state.lock().expect("cli state lock");
             if g.closed {
@@ -561,7 +574,14 @@ impl CliApi {
             g.settings_revision
         };
         let initial_account = self.hub.signed_in_account_id();
-        let initial_session = self.hub.session_revision();
+        let initial_session = expected_session_rev.unwrap_or_else(|| self.hub.session_revision());
+        if self.hub.session_revision() != initial_session {
+            return Err(CliError::new(
+                "ACCOUNT_CHANGED",
+                "The signed-in account changed during this request. Try again.",
+                409,
+            ));
+        }
 
         let Ok(_mgmt_permit) = self.management_slots.try_acquire() else {
             return Err(CliError::new("BUSY", "Too many grant requests.", 429));
@@ -605,8 +625,8 @@ impl CliApi {
         }
         let current_account = self.hub.signed_in_account_id();
         let current_session = self.hub.session_revision();
-        if initial_account.is_some()
-            && (current_account != initial_account || current_session != initial_session)
+        if current_session != initial_session
+            || (initial_account.is_some() && current_account != initial_account)
         {
             return Err(CliError::new(
                 "ACCOUNT_CHANGED",

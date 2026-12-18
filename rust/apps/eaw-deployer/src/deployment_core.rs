@@ -305,6 +305,9 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
         format!("UPLOAD={upload}"),
         format!("UPLOAD_DIR={upload_dir}"),
         format!("ROLLBACK_IMAGE={rollback_image}"),
+        // Ensure the uploaded archive is removed even if physical ROOT resolution fails
+        // before the full `on_exit` trap is installed below.
+        r#"trap 'rm -f -- "$UPLOAD"' EXIT"#.to_owned(),
         r#"mkdir -p -- "$(dirname "$RAW_ROOT")""#.to_owned(),
         // Resolve physical target path on the VPS before computing lock/staging/rollback paths
         // so symlink aliases (e.g. /srv/current -> /srv/eaw) share a single deployment lock.

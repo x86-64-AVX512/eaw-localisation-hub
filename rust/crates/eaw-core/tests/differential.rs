@@ -406,6 +406,25 @@ fn differential_restored_placeholder_and_duplicate_selection() {
     );
     assert_eq!(json!(rust), js);
 
+    // Overlapping reordered anchor intervals (`P A Q R C S` vs `P R Q S`, no trailing newline)
+    // when enabling file structure selection must match `merge.mts` byte-for-byte.
+    let ov_git =
+        "l_russian:\n P:0 \"P\"\n A:0 \"A\"\n Q:0 \"Q\"\n R:0 \"R\"\n C:0 \"C\"\n S:0 \"S\"";
+    let ov_shared = "l_russian:\n P:0 \"P\"\n R:0 \"R\"\n Q:0 \"Q\"\n S:0 \"S\"";
+    let rust_ov =
+        set_localisation_selection(ov_git, ov_shared, ov_git, "__file_structure__", true).unwrap();
+    let js_ov = oracle(
+        "set_selection",
+        json!({
+            "git": ov_git,
+            "shared": ov_shared,
+            "local": ov_git,
+            "changeId": "__file_structure__",
+            "include": true,
+        }),
+    );
+    assert_eq!(json!(rust_ov), js_ov);
+
     // Duplicate-key occurrence toggle (occ:2:DUP).
     let dup_git = "l_russian:\n DUP:0 \"Один\"\n DUP:0 \"Два\"\n";
     let dup_shared = "l_russian:\n DUP:0 \"Один (нов)\"\n DUP:0 \"Два (нов)\"\n";

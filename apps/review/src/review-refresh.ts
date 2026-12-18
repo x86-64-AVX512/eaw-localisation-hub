@@ -26,6 +26,10 @@ export function createReviewRefresh(refresh: () => void) {
   return {
     schedule,
     handleBatch,
+    reset() {
+      batchDepth = 0;
+      schedule();
+    },
     dispose() {
       if (frame) cancelAnimationFrame(frame);
     },

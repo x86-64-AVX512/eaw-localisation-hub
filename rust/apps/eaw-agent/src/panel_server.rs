@@ -323,7 +323,15 @@ async fn notify_running_agent_credential_changed(
     state_dir: &Path,
     expect_allowed: bool,
 ) -> Option<String> {
-    let session = live_session(state_dir).await?;
+    let session = match crate::review_launcher::inspect_live_session(state_dir).await {
+        crate::review_launcher::LiveSessionLookup::Live(session) => session,
+        crate::review_launcher::LiveSessionLookup::NotRunning => return None,
+        crate::review_launcher::LiveSessionLookup::Unverified(reason) => {
+            return Some(format!(
+                "{reason} Перезапустите Agent, чтобы применить смену аккаунта."
+            ));
+        }
+    };
     let Ok(client) = build_http_client(true) else {
         return Some("Не удалось уведомить запущенный Desktop Agent о смене аккаунта.".into());
     };

@@ -21,13 +21,25 @@ fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).ok()
 }
 
-pub(crate) async fn live_session(state: &Path) -> Option<ReviewDiscoveryRecord> {
-    let record: ReviewDiscoveryRecord = read_record(&state.join("review-session.json"))?;
-    let port = record
+pub(crate) enum LiveSessionLookup {
+    Live(ReviewDiscoveryRecord),
+    NotRunning,
+    Unverified(String),
+}
+
+pub(crate) async fn inspect_live_session(state: &Path) -> LiveSessionLookup {
+    let Some(record): Option<ReviewDiscoveryRecord> =
+        read_record(&state.join("review-session.json"))
+    else {
+        return LiveSessionLookup::NotRunning;
+    };
+    let Some(port) = record
         .origin
-        .strip_prefix("http://127.0.0.1:")?
-        .parse()
-        .ok()?;
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|s| s.parse().ok())
+    else {
+        return LiveSessionLookup::NotRunning;
+    };
     let endpoint = ReviewEndpoint {
         schema: record.schema,
         port,
@@ -36,11 +48,22 @@ pub(crate) async fn live_session(state: &Path) -> Option<ReviewDiscoveryRecord> 
     if !is_valid_endpoint(&endpoint)
         || record.origin != format!("http://127.0.0.1:{port}")
         || !eaw_win::owns_loopback_listener(port, record.pid)
-        || !running_review_owns_port(&endpoint).await
     {
-        return None;
+        return LiveSessionLookup::NotRunning;
     }
-    Some(record)
+    if !running_review_owns_port(&endpoint).await {
+        return LiveSessionLookup::Unverified(
+            "Запущенный Desktop Agent не ответил на проверку локального порта.".into(),
+        );
+    }
+    LiveSessionLookup::Live(record)
+}
+
+pub(crate) async fn live_session(state: &Path) -> Option<ReviewDiscoveryRecord> {
+    match inspect_live_session(state).await {
+        LiveSessionLookup::Live(record) => Some(record),
+        LiveSessionLookup::NotRunning | LiveSessionLookup::Unverified(_) => None,
+    }
 }
 
 async fn start_agent(

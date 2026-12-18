@@ -103,14 +103,101 @@ pub(crate) fn legacy_update_filename(
 
 pub(crate) fn has_pending_update(state: &Path, repo: &Path, workspace: &str) -> bool {
     let prefix = workspace_prefix(repo, workspace);
+    let ws_prefix = format!("ws-{prefix}-");
+    let legacy_native_prefix = format!("{prefix}-");
     fs::read_dir(state.join(DIRECTORY)).is_ok_and(|entries| {
         entries.flatten().any(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".update"))
+            entry.file_name().to_str().is_some_and(|name| {
+                name.ends_with(".update")
+                    && (name.starts_with(&ws_prefix) || name.starts_with(&legacy_native_prefix))
+            })
         })
     })
+}
+
+/// Migrates pre-3E-5 native workspace recovery files (`{prefix}-{hash}.update`) whose
+/// hash matches a tracked repository file for `(server, account, workspace)` onto the
+/// explicit `ws-{prefix}-{canon_id}.update` naming scheme, and logs diagnostics for any
+/// remaining unrecognized legacy native files.
+pub(crate) fn migrate_legacy_native_updates(
+    state: &Path,
+    repo: &Path,
+    workspace: &str,
+    server: &str,
+    account: &str,
+) {
+    let dir = state.join(DIRECTORY);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let prefix = workspace_prefix(repo, workspace);
+    let legacy_native_prefix = format!("{prefix}-");
+    let legacy_files: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if name.starts_with(&legacy_native_prefix) && name.ends_with(".update") {
+                Some((name, entry.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if legacy_files.is_empty() {
+        return;
+    }
+    let canon_server = canonical_server_id(server);
+    let server_candidates = legacy_server_candidates(server);
+    let mut known_workspace: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if let Ok(output) = std::process::Command::new("git")
+        .args(["ls-files", "-z", "--", "localisation"])
+        .current_dir(repo)
+        .output()
+        && output.status.success()
+    {
+        let raw = String::from_utf8_lossy(&output.stdout);
+        for rel in raw.split('\0') {
+            if !eaw_core::constants::is_tracked_relative_path(rel) {
+                continue;
+            }
+            let doc_id = format!("{workspace}:{rel}");
+            let canon_id = hex::encode(Sha256::digest(
+                json!([&canon_server, account, &doc_id]).to_string(),
+            ));
+            let target_name = format!("ws-{prefix}-{canon_id}.update");
+            for srv in &server_candidates {
+                let alt_id =
+                    hex::encode(Sha256::digest(json!([srv, account, &doc_id]).to_string()));
+                known_workspace.insert(format!("{prefix}-{alt_id}.update"), target_name.clone());
+            }
+        }
+    }
+    for (name, path) in legacy_files {
+        if let Some(target_name) = known_workspace.get(&name) {
+            let target = dir.join(target_name);
+            if !target.exists() {
+                let _ = fs::rename(&path, &target);
+            }
+        } else {
+            eprintln!(
+                "[agent] Unrecognized legacy native recovery file blocks Git Sync until opened or archived: {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClearOutcome {
+    Cleared,
+    ChangedOnDisk,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuarantineOutcome {
+    pub moved: Vec<PathBuf>,
+    pub changed_on_disk: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,12 +247,12 @@ impl PendingUpdate {
         let canon_id = hex::encode(Sha256::digest(
             json!([&canon_server, account, document]).to_string(),
         ));
-        // Ticket recovery lives under a dedicated `ticket-` prefix so a pending ticket
-        // update never blocks Git fast-forward sync of the main repository checkout.
+        // Ticket recovery lives under a dedicated `ticket-` prefix and workspace recovery
+        // under `ws-{prefix}-` so a pending ticket update never blocks Git fast-forward sync.
         let native_path = if is_ticket {
             native_dir.join(format!("ticket-{canon_id}.update"))
         } else {
-            native_dir.join(format!("{prefix}-{canon_id}.update"))
+            native_dir.join(format!("ws-{prefix}-{canon_id}.update"))
         };
         let mut extra_read_paths = Vec::new();
         let mut push_extra = |candidate: PathBuf| {
@@ -179,6 +266,8 @@ impl PendingUpdate {
             ));
             if is_ticket {
                 push_extra(native_dir.join(format!("ticket-{alt_id}.update")));
+            } else {
+                push_extra(native_dir.join(format!("ws-{prefix}-{alt_id}.update")));
             }
             push_extra(native_dir.join(format!("{prefix}-{alt_id}.update")));
         }
@@ -250,13 +339,15 @@ impl PendingUpdate {
     /// Deletes ONLY confirmed recovery files whose on-disk contents still match the
     /// exact SHA-256 digest of the version that was loaded or persisted (matching JS
     /// `clearPendingDocumentUpdate` in `apps/agent/src/agent-hub.mjs`).
+    /// Returns `ClearOutcome::ChangedOnDisk` if any file was replaced by a newer update.
     pub(crate) async fn clear_confirmed(
         &self,
         loaded_sources: &[LoadedSource],
-    ) -> Result<(), String> {
+    ) -> Result<ClearOutcome, String> {
         let sources = loaded_sources.to_vec();
         tokio::task::spawn_blocking(move || {
             let mut first_error = None;
+            let mut changed_on_disk = false;
             for src in sources {
                 let current = match fs::read(&src.path) {
                     Ok(bytes) => bytes,
@@ -271,6 +362,7 @@ impl PendingUpdate {
                 let current_digest: [u8; 32] = Sha256::digest(&current).into();
                 if current_digest != src.digest {
                     // File was replaced with a newer update since we loaded/saved it: preserve it.
+                    changed_on_disk = true;
                     continue;
                 }
                 match fs::remove_file(&src.path) {
@@ -285,7 +377,8 @@ impl PendingUpdate {
             }
             match first_error {
                 Some(err) => Err(err),
-                None => Ok(()),
+                None if changed_on_disk => Ok(ClearOutcome::ChangedOnDisk),
+                None => Ok(ClearOutcome::Cleared),
             }
         })
         .await
@@ -293,12 +386,13 @@ impl PendingUpdate {
     }
 
     /// Moves recovery files aside (`.{tag}-*.bak`) while preserving raw bytes on disk.
-    /// Reports actual backup paths and fails if a file could not be moved aside.
+    /// Verifies each file's SHA-256 digest before moving so externally replaced updates
+    /// are never silently overwritten or hidden.
     pub(crate) async fn quarantine_with_tag(
         &self,
         loaded_sources: &[LoadedSource],
         tag: &str,
-    ) -> Result<Vec<PathBuf>, String> {
+    ) -> Result<QuarantineOutcome, String> {
         let mut sources = loaded_sources.to_vec();
         if sources.is_empty() && self.native_path.is_file() {
             let bytes = fs::read(&self.native_path).map_err(|e| e.to_string())?;
@@ -310,8 +404,21 @@ impl PendingUpdate {
         let tag = tag.to_owned();
         tokio::task::spawn_blocking(move || {
             let mut moved = Vec::new();
+            let mut changed_on_disk = false;
             for src in sources {
-                if !src.path.is_file() {
+                let current = match fs::read(&src.path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(format!(
+                            "Не удалось прочитать файл восстановления {}: {error}",
+                            src.path.display()
+                        ));
+                    }
+                };
+                let current_digest: [u8; 32] = Sha256::digest(&current).into();
+                if current_digest != src.digest {
+                    changed_on_disk = true;
                     continue;
                 }
                 let backup = src
@@ -325,7 +432,10 @@ impl PendingUpdate {
                 })?;
                 moved.push(backup);
             }
-            Ok(moved)
+            Ok(QuarantineOutcome {
+                moved,
+                changed_on_disk,
+            })
         })
         .await
         .map_err(|error| error.to_string())?
@@ -334,7 +444,7 @@ impl PendingUpdate {
     pub(crate) async fn quarantine_oversized(
         &self,
         loaded_sources: &[LoadedSource],
-    ) -> Result<Vec<PathBuf>, String> {
+    ) -> Result<QuarantineOutcome, String> {
         self.quarantine_with_tag(loaded_sources, "oversized").await
     }
 }
