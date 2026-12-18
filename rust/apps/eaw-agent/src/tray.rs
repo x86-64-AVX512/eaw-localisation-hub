@@ -393,12 +393,7 @@ pub fn run(args: &[String]) -> Result<()> {
         eaw_win::UiLanguage::English => UiLanguage::En,
     };
     let exe = std::env::current_exe()?;
-    let root = exe
-        .ancestors()
-        .skip(1)
-        .find(|p| p.join("scripts/start-agent-ui.ps1").is_file())
-        .ok_or("Missing Agent panel")?
-        .to_owned();
+    let root = crate::panel_server::locate_install_root(&exe, None)?;
     let controller = Arc::new(tokio::sync::Mutex::new(Controller {
         state,
         root,

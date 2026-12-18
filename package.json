@@ -1,7 +1,7 @@
 {
   "name": "eaw-localisation-hub",
   "private": true,
-  "version": "0.8.9-beta.7-rs",
+  "version": "0.8.9-beta.7",
   "description": "EaW collaborative localisation early beta",
   "license": "GPL-2.0-only",
   "author": "EaW Localisation Hub contributors",
@@ -59,7 +59,7 @@
     "yjs": "^13.6.27"
   },
   "eawHub": {
-    "displayVersion": "0.8.9-beta.7-rs",
+    "displayVersion": "0.8.9-beta.7",
     "windowsFileVersion": "0.8.9.7"
   },
   "devDependencies": {

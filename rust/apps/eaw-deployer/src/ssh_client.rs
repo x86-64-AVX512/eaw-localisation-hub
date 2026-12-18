@@ -312,29 +312,38 @@ impl SshConnection {
         .map_err(|err| format!("Не удалось создать удалённый файл {remote_path}: {err}"))?;
 
         let mut buf = vec![0u8; UPLOAD_CHUNK_BYTES];
-        loop {
-            let n = local
-                .read(&mut buf)
-                .await
-                .map_err(|err| format!("Ошибка чтения локального архива: {err}"))?;
-            if n == 0 {
-                break;
+        let transfer_result: Result<(), String> = async {
+            loop {
+                let n = local
+                    .read(&mut buf)
+                    .await
+                    .map_err(|err| format!("Ошибка чтения локального архива: {err}"))?;
+                if n == 0 {
+                    break;
+                }
+                tokio::time::timeout(SFTP_IO_TIMEOUT, remote.write_all(&buf[..n]))
+                    .await
+                    .map_err(|_| "Превышен таймаут простоя передачи SFTP.".to_owned())?
+                    .map_err(|err| format!("Ошибка передачи SFTP: {err}"))?;
             }
-            tokio::time::timeout(SFTP_IO_TIMEOUT, remote.write_all(&buf[..n]))
+            tokio::time::timeout(SFTP_IO_TIMEOUT, remote.flush())
                 .await
-                .map_err(|_| "Превышен таймаут простоя передачи SFTP.".to_owned())?
-                .map_err(|err| format!("Ошибка передачи SFTP: {err}"))?;
+                .map_err(|_| "Превышен таймаут сброса SFTP-буфера.".to_owned())?
+                .map_err(|err| format!("Ошибка сброса SFTP-буфера: {err}"))?;
+            tokio::time::timeout(SFTP_IO_TIMEOUT, remote.shutdown())
+                .await
+                .map_err(|_| "Превышен таймаут закрытия удалённого файла SFTP.".to_owned())?
+                .map_err(|err| format!("Ошибка закрытия удалённого файла: {err}"))?;
+            Ok(())
         }
-        tokio::time::timeout(SFTP_IO_TIMEOUT, remote.flush())
-            .await
-            .map_err(|_| "Превышен таймаут сброса SFTP-буфера.".to_owned())?
-            .map_err(|err| format!("Ошибка сброса SFTP-буфера: {err}"))?;
-        tokio::time::timeout(SFTP_IO_TIMEOUT, remote.shutdown())
-            .await
-            .map_err(|_| "Превышен таймаут закрытия удалённого файла SFTP.".to_owned())?
-            .map_err(|err| format!("Ошибка закрытия удалённого файла: {err}"))?;
+        .await;
+        drop(remote);
+        if transfer_result.is_err() {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), sftp.remove_file(remote_path)).await;
+        }
         let _ = tokio::time::timeout(Duration::from_secs(5), sftp.close()).await;
-        Ok(())
+        transfer_result
     }
 
     pub async fn close(self) {

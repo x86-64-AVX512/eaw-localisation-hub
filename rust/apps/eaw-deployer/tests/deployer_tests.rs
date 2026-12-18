@@ -101,9 +101,13 @@ fn pins_host_keys_quotes_shell_values_and_formats_deployment_id() {
 
     // 2026-09-01T12:34:56Z in Unix seconds
     let ts = UNIX_EPOCH + Duration::from_secs(1_788_266_096);
-    assert_eq!(
-        deployment_id("0.8.6F4", ts).unwrap(),
-        "0.8.6F4-20260901T123456Z"
+    let id_a = deployment_id("0.8.6F4", ts).unwrap();
+    let id_b = deployment_id("0.8.6F4", ts).unwrap();
+    assert!(id_a.starts_with("0.8.6F4-20260901T123456Z-"), "{id_a}");
+    assert_eq!(id_a.len(), "0.8.6F4-20260901T123456Z-".len() + 8);
+    assert_ne!(
+        id_a, id_b,
+        "concurrent deploys in the same second must get unique IDs"
     );
 
     // Verify ssh_key PublicKey fingerprint matches raw OpenSSH wire bytes SHA-256.
@@ -122,13 +126,20 @@ fn remote_deployment_script_preserves_state_and_enforces_security_baseline() {
     let command = remote_deployment_command(&RemoteDeploymentParams {
         remote_root: "/opt/eaw-localisation-hub",
         upload_path: "/tmp/release.tar.gz",
-        release_id: "0.8.9-beta.6-test",
+        release_id: "0.8.9-beta.7-test",
         expected_digest: &digest,
+        expected_version: "0.8.9-beta.7",
+        expected_protocol: 21,
         prefer_offline: false,
     })
     .unwrap();
     for required in [
         "sha256sum -c -",
+        "flock -n 9",
+        "Another deployment is already running for $ROOT",
+        "--connect-timeout 3 --max-time 5",
+        "\"version\":\"0.8.9-beta.7\"",
+        "\"protocol\":21",
         "! -name '.env'",
         "! -name 'docker-compose.override.yml'",
         "! -name 'compose.override.yaml'",
@@ -156,6 +167,8 @@ fn remote_deployment_script_preserves_state_and_enforces_security_baseline() {
             upload_path: "/tmp/a.tar.gz",
             release_id: "../bad",
             expected_digest: &digest,
+            expected_version: "0.8.9-beta.7",
+            expected_protocol: 21,
             prefer_offline: false,
         })
         .is_err()
@@ -166,6 +179,8 @@ fn remote_deployment_script_preserves_state_and_enforces_security_baseline() {
             upload_path: "/tmp/a.tar.gz",
             release_id: "ok",
             expected_digest: "not-hex",
+            expected_version: "0.8.9-beta.7",
+            expected_protocol: 21,
             prefer_offline: false,
         })
         .is_err()
@@ -440,6 +455,20 @@ impl russh_sftp::server::Handler for MockSftp {
             buf.resize(end, 0);
         }
         buf[start..end].copy_from_slice(&data);
+        if name.contains("fail-upload") {
+            return Err(StatusCode::Failure);
+        }
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".into(),
+            language_tag: "en-US".into(),
+        })
+    }
+
+    async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
+        let name = filename.to_string();
+        self.uploaded_files.lock().unwrap().remove(&name);
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -587,6 +616,20 @@ async fn ssh_pinning_encrypted_key_auth_exec_and_sftp_upload_work_end_to_end() {
     conn.upload(&payload_file, "/tmp/eaw-hub-test.tar.gz")
         .await
         .unwrap();
+
+    // Failed SFTP upload must clean up the partial remote archive.
+    assert!(
+        conn.upload(&payload_file, "/tmp/eaw-hub-fail-upload.tar.gz")
+            .await
+            .is_err()
+    );
+    assert!(
+        !uploaded_files
+            .lock()
+            .unwrap()
+            .contains_key("/tmp/eaw-hub-fail-upload.tar.gz"),
+        "partial remote upload must be removed on SFTP write error"
+    );
     conn.close().await;
 
     let received = uploaded_files
@@ -625,6 +668,8 @@ fn remote_deployment_script_executes_custom_port_image_rollback_and_exit_trap_cl
     for scenario in [
         "custom-port-ok",
         "health-fail-rollback",
+        "wrong-version-health-rollback",
+        "lock-contention",
         "cp-fail-rollback",
         "bad-archive",
         "tag-fail",
@@ -709,9 +754,17 @@ exit 90
             upload_path: &format!("{dir}/release.tar.gz"),
             release_id: "rel-1",
             expected_digest: &payload.digest,
+            expected_version: "0.8.9-beta.7",
+            expected_protocol: 21,
             prefer_offline: false,
         })
         .unwrap();
+
+        if scenario == "lock-contention" {
+            // Force the portable mkdir fallback lockdir to simulate an active remote deployment.
+            fs::create_dir_all(temp.join("installed.deploy.lockdir")).unwrap();
+            command = command.replacen("command -v flock", "false", 1);
+        }
 
         if scenario == "cp-fail-rollback" {
             // Simulate ENOSPC during cp after apps/packages were deleted.
@@ -730,20 +783,19 @@ exit 90
             "health-fail-rollback" | "bad-archive" | "restore-fail"
         ) {
             "curl() { printf '%s\\n' \"$*\" >> \"$FAKE_CURL\"; return 1; }\nsleep() { :; }\n"
+        } else if scenario == "wrong-version-health-rollback" {
+            "curl() { printf '%s\\n' \"$*\" >> \"$FAKE_CURL\"; printf '%s\\n' '{\"ok\":true,\"version\":\"0.8.9-beta.6\",\"protocol\":21}'; }\nsleep() { :; }\n"
         } else {
-            "curl() { printf '%s\\n' \"$*\" >> \"$FAKE_CURL\"; printf '%s\\n' '{\"ok\":true}'; }\nsleep() { :; }\n"
+            "curl() { printf '%s\\n' \"$*\" >> \"$FAKE_CURL\"; printf '%s\\n' '{\"ok\":true,\"version\":\"0.8.9-beta.7\",\"protocol\":21}'; }\nsleep() { :; }\n"
         };
         let prelude = format!(
             "export PATH=\"$FAKE_BIN:$PATH\"\nchmod +x \"$FAKE_BIN/docker\"\nwget() {{ return 1; }}\n{curl_stub}"
         );
 
+        let script_path = temp.join("run-deploy.sh");
+        fs::write(&script_path, format!("{prelude}{command}\n")).unwrap();
         let out = std::process::Command::new(&bash)
-            .args([
-                "--noprofile",
-                "--norc",
-                "-c",
-                &format!("{prelude}{command}"),
-            ])
+            .args(["--noprofile", "--norc", &format!("{dir}/run-deploy.sh")])
             .current_dir(&temp)
             .env("SCENARIO", scenario)
             .env("FAKE_BIN", format!("{dir}/bin"))
@@ -770,19 +822,25 @@ exit 90
                 );
                 assert_eq!(version_after, "new");
                 assert!(
-                    curl_log.contains("http://192.0.2.1:4321/health"),
-                    "expected custom port health check, got: {curl_log}"
+                    curl_log
+                        .contains("--connect-timeout 3 --max-time 5 http://192.0.2.1:4321/health"),
+                    "expected custom port health check with timeouts, got: {curl_log}"
                 );
                 assert!(audit.contains("tag previous-img-sha eaw-hub-rollback:rel-1"));
                 assert!(audit.contains("image rm eaw-hub-rollback:rel-1"));
             }
-            "health-fail-rollback" => {
+            "health-fail-rollback" | "wrong-version-health-rollback" => {
                 assert_eq!(out.status.code(), Some(31));
                 assert_eq!(version_after, "old");
                 assert!(
                     audit.contains("tag eaw-hub-rollback:rel-1 eaw-hub:latest"),
                     "rollback must restore previous docker image tag; audit:\n{audit}"
                 );
+            }
+            "lock-contention" => {
+                assert_eq!(out.status.code(), Some(22));
+                assert_eq!(version_after, "old");
+                assert!(audit.is_empty(), "locked deploy must not invoke docker");
             }
             "bad-archive" | "restore-fail" => {
                 assert_eq!(out.status.code(), Some(32));

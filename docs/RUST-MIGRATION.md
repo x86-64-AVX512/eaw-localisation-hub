@@ -50,6 +50,13 @@
     - [x] **3C-3:** WebView2-интерфейс Deployer `eaw-deployer ui` на базе `EaWReview.exe` (`panel=deployer`, `760×720`, `eaw_win::pick_file`, подтверждение SSH-отпечатка → `deployer.json`, дренаж активного деплоя при закрытии окна, диагностика VPS).
   - [x] **3D:** финальное переключение ярлыков, установщика Inno Setup, `tray.rs` / `review_launcher.rs` и сборок Client/Deployer пакетов на чистые нативные `.exe` (**0 PowerShell-скриптов и 0 артефактов Node.js** в поставляемых клиентских и deployer ZIP-архивах и установщике; сохранён переходный 1-строчный `packages\shared\src\constants.mts` на один релиз для обновления с `0.8.9-beta.6`).
 
+### В работе
+
+- [ ] **Этап 3E — Стабилизация нативного клиента перед переносом сервера (по итогам сквозного ревью `6cbd626`)**
+  - [x] **3E-1 — Поставка, трей, Control Panel и Deployer:** версия `0.8.9-beta.7` (совместима с автоапдейтером `0.8.9-beta.6`), поиск корня установки в `tray.rs` по `client-metadata.json`/`review/EaWReview.exe`, минимальный WebView2 Runtime `122.0.2365.46` (`ICoreWebView2_22`), нормализация `http(s)://` → `ws(s)://` в Control Panel, обновление формы Git Sync при смене репозитория, запуск `eaw-agent tray` при закрытии панели с `KeepInTray`, разделение `--check` и `update-status.json`, удалённая блокировка + UUID в `eaw-deployer`, строгая проверка `/health` (`ok` + версия + EHSP + таймаут) и очистка `/tmp` при ошибке SFTP.
+  - [ ] **3E-2 — Ядро `eaw-agent`, `CheckoutGate`, CRDT, миграция и `merge`:** перезагрузка токена на лету (`reloadReviewCredential`), миграция старых `.update` из `pending-document-updates`, вынос `git fetch` из `CheckoutGate` + гарантия доставки CRDT, лимит 8 МиБ исходящего diff, повторная проверка `external` под `CheckoutGate` в `receive_disk_merge`, строгий UTF-8 и `(branch, head)` в пакетной замене, `(workspace, head)` и апостроф в CLI, устранение `O(n³)` в `eaw-core/src/merge/mod.rs`.
+  - [ ] **3E-3 — Полный паритет Review и комнат документов:** `file-outdated` не блокирует чистый Git Sync, инициализация новых тикетов (`canSeed=true`) из baseCommit/снимка, `reservationTargetSnapshot` для броней, `documentReady` для читателя с грязным диском, `publishClientView()` для второй вкладки, пересчёт относительных якорей комментариев/правок/броней, обработка `TrySendError::Full` на очередях обсуждений, `publish_variants()` после обновления `baseline`, `?file=` для больших тикетов, no-op `replay()` читателя и поле `message` в `personalFileStatus`.
+
 ### Запланировано далее
 
 - [ ] **Этап 4 — Сервер синхронизации (`apps/server` → `rust/apps/eaw-server`)**

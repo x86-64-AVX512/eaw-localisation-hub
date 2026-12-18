@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.8.9-beta.7-rs"
+  #define AppVersion "0.8.9-beta.7"
 #endif
 #ifndef PayloadDir
   #define PayloadDir "..\dist\EaW-Hub-Client-" + AppVersion
@@ -55,8 +55,8 @@ english.LaunchAgent=Launch EaW Localisation Hub Agent
 russian.LaunchAgent=Запустить EaW Localisation Hub Agent
 english.InstallCodex=Install Codex CLI for proofreading (requires internet)
 russian.InstallCodex=Установить Codex CLI для проверки текста (нужен интернет)
-english.WebViewPrompt=Review requires Microsoft Edge WebView2 Runtime version 114.0.1823.32 or later. Open the official Microsoft installer?
-russian.WebViewPrompt=Для Review нужен Microsoft Edge WebView2 Runtime версии 114.0.1823.32 или новее. Открыть официальный установщик Microsoft?
+english.WebViewPrompt=Review requires Microsoft Edge WebView2 Runtime version 122.0.2365.46 or later. Open the official Microsoft installer?
+russian.WebViewPrompt=Для Review нужен Microsoft Edge WebView2 Runtime версии 122.0.2365.46 или новее. Открыть официальный установщик Microsoft?
 english.WebViewRequired=Install or update WebView2 Runtime and run EaW Hub Setup again.
 russian.WebViewRequired=Установите или обновите WebView2 Runtime и повторите установку EaW Hub.
 english.DeleteSettings=Delete local EaW Hub settings? Saved tokens in Windows Credential Manager will remain; remove them using the Sign out button before uninstalling the application.
@@ -129,7 +129,7 @@ begin
   end;
   Result := ComparePackedVersion(
     PackVersionComponents(Components[0], Components[1], Components[2], Components[3]),
-    PackVersionComponents(114, 0, 1823, 32)) >= 0;
+    PackVersionComponents(122, 0, 2365, 46)) >= 0;
 end;
 
 function IsWebView2Installed: Boolean;

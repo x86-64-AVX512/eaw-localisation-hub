@@ -21,6 +21,7 @@ $requiredPatterns = @(
     'tray --start',
     "OutputBaseFilename=EaW-Localisation-Hub-Setup-{#AppVersion}",
     'IsWebView2Installed',
+    'PackVersionComponents(122, 0, 2365, 46)',
     "WebView2ClientId = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'",
     'EaWLocalisationHubAgent'
 )

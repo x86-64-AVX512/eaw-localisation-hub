@@ -217,7 +217,8 @@ fn format_iso_utc(time: SystemTime) -> String {
 pub fn deployment_id(version: &str, now: SystemTime) -> Result<String, String> {
     let (year, month, day, hour, minute, second) = utc_components(now);
     let stamp = format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z");
-    let result = format!("{version}-{stamp}");
+    let nonce = &Uuid::new_v4().simple().to_string()[..8];
+    let result = format!("{version}-{stamp}-{nonce}");
     if !is_safe_release_id(&result) {
         return Err("Не удалось сформировать безопасный идентификатор выпуска.".into());
     }
@@ -242,6 +243,8 @@ pub struct RemoteDeploymentParams<'a> {
     pub upload_path: &'a str,
     pub release_id: &'a str,
     pub expected_digest: &'a str,
+    pub expected_version: &'a str,
+    pub expected_protocol: u32,
     pub prefer_offline: bool,
 }
 
@@ -251,6 +254,9 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
     }
     if !is_sha256_hex(params.expected_digest) {
         return Err("Unsafe deployment digest.".into());
+    }
+    if params.expected_version.is_empty() || !is_safe_release_id(params.expected_version) {
+        return Err("Unsafe expected version.".into());
     }
     let root = shell_quote(params.remote_root);
     let upload = shell_quote(params.upload_path);
@@ -262,6 +268,13 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
     let rollback = shell_quote(&format!("{rollback_root}/{}.tar.gz", params.release_id));
     let rollback_dir = shell_quote(&rollback_root);
     let rollback_image = shell_quote(&format!("eaw-hub-rollback:{}", params.release_id));
+    let lock_file = shell_quote(&format!("{}.deploy.lock", params.remote_root));
+    let lock_dir = shell_quote(&format!("{}.deploy.lockdir", params.remote_root));
+    let expected_version_json = shell_quote(&format!(r#""version":"{}""#, params.expected_version));
+    let expected_protocol_re = shell_quote(&format!(
+        r#""protocol":{}([,}}])"#,
+        params.expected_protocol
+    ));
     let preserve_files = LOCAL_DEPLOY_FILES
         .iter()
         .map(|name| format!("! -name {}", shell_quote(name)))
@@ -284,12 +297,18 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
         format!("ROLLBACK={rollback}"),
         format!("ROLLBACK_DIR={rollback_dir}"),
         format!("ROLLBACK_IMAGE={rollback_image}"),
+        format!("LOCK_FILE={lock_file}"),
+        format!("LOCK_DIR={lock_dir}"),
+        "LOCK_DIR_HELD=0".to_owned(),
+        r#"HEALTH_JSON="${STAGE}.health.json""#.to_owned(),
+        format!("EXPECTED_VERSION_JSON={expected_version_json}"),
+        format!("EXPECTED_PROTOCOL_RE={expected_protocol_re}"),
         "PREVIOUS_IMAGE=''".to_owned(),
         "RESTORE_IMAGE=''".to_owned(),
         "ROLLBACK_IMAGE_TAGGED=0".to_owned(),
         "DEPLOY_STARTED=0".to_owned(),
         "DEPLOY_SUCCEEDED=0".to_owned(),
-        r#"cleanup() { rm -rf -- "$STAGE" "${STAGE}.rollback"; rm -f -- "$UPLOAD"; if [ "$ROLLBACK_IMAGE_TAGGED" = 1 ]; then docker image rm "$ROLLBACK_IMAGE" >/dev/null 2>&1 || true; fi; }"#.to_owned(),
+        r#"cleanup() { rm -rf -- "$STAGE" "${STAGE}.rollback"; rm -f -- "$UPLOAD" "$HEALTH_JSON"; if [ "$ROLLBACK_IMAGE_TAGGED" = 1 ]; then docker image rm "$ROLLBACK_IMAGE" >/dev/null 2>&1 || true; fi; if [ "$LOCK_DIR_HELD" = 1 ]; then rmdir "$LOCK_DIR" 2>/dev/null || true; fi; find /tmp -maxdepth 1 -name 'eaw-hub-*.tar.gz' -mmin +60 -delete 2>/dev/null || true; }"#.to_owned(),
         "rollback() {".to_owned(),
         r#"  echo "Deployment failed; restoring previous release." >&2"#.to_owned(),
         r#"  if [ -f "$ROLLBACK" ]; then"#.to_owned(),
@@ -320,6 +339,8 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
         "trap 'exit 129' HUP".to_owned(),
         "trap 'exit 130' INT".to_owned(),
         "trap 'exit 143' TERM".to_owned(),
+        r#"mkdir -p -- "$(dirname "$ROOT")""#.to_owned(),
+        r#"if command -v flock >/dev/null 2>&1; then exec 9>"$LOCK_FILE"; flock -n 9 || { echo "Another deployment is already running for $ROOT" >&2; exit 22; }; else mkdir "$LOCK_DIR" 2>/dev/null || { echo "Another deployment is already running for $ROOT" >&2; exit 22; }; LOCK_DIR_HELD=1; fi"#.to_owned(),
         r#"command -v docker >/dev/null 2>&1 || { echo "Docker is not installed" >&2; exit 20; }"#.to_owned(),
         r#"docker compose version >/dev/null 2>&1 || { echo "Docker Compose v2 is not installed" >&2; exit 21; }"#.to_owned(),
         format!(
@@ -385,15 +406,21 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
         r#"HEALTH_URL="http://${HEALTH_HOST}:${HEALTH_PORT}/health""#.to_owned(),
         "healthy=0".to_owned(),
         "attempt=0".to_owned(),
-        r#"while [ "$attempt" -lt 30 ]; do"#.to_owned(),
-        r#"  if command -v curl >/dev/null 2>&1 && curl -fsS "$HEALTH_URL" >/tmp/eaw-hub-health.json 2>/dev/null; then healthy=1; break; fi"#.to_owned(),
-        r#"  if command -v wget >/dev/null 2>&1 && wget -qO /tmp/eaw-hub-health.json "$HEALTH_URL" 2>/dev/null; then healthy=1; break; fi"#.to_owned(),
+        r#"HEALTH_DEADLINE=$(( $(date +%s) + 90 ))"#.to_owned(),
+        r#"while [ "$attempt" -lt 30 ] && [ "$(date +%s)" -le "$HEALTH_DEADLINE" ]; do"#.to_owned(),
+        r#"  fetched=0"#.to_owned(),
+        r#"  if command -v curl >/dev/null 2>&1 && curl -fsS --connect-timeout 3 --max-time 5 "$HEALTH_URL" >"$HEALTH_JSON" 2>/dev/null; then fetched=1; fi"#.to_owned(),
+        r#"  if [ "$fetched" -ne 1 ] && command -v wget >/dev/null 2>&1 && wget -q --timeout=5 -O "$HEALTH_JSON" "$HEALTH_URL" 2>/dev/null; then fetched=1; fi"#.to_owned(),
+        r#"  if [ "$fetched" -eq 1 ]; then"#.to_owned(),
+        r#"    HEALTH_COMPACT=$(tr -d '[:space:]' < "$HEALTH_JSON" 2>/dev/null || true)"#.to_owned(),
+        r#"    if printf '%s' "$HEALTH_COMPACT" | grep -Fq '"ok":true' && printf '%s' "$HEALTH_COMPACT" | grep -Fq -- "$EXPECTED_VERSION_JSON" && printf '%s' "$HEALTH_COMPACT" | grep -Eq -- "$EXPECTED_PROTOCOL_RE"; then healthy=1; break; fi"#.to_owned(),
+        r#"  fi"#.to_owned(),
         r#"  attempt=$((attempt + 1))"#.to_owned(),
         "  sleep 2".to_owned(),
         "done".to_owned(),
         r#"if [ "$healthy" -ne 1 ]; then docker compose logs --tail=80 server >&2 || true; exit 31; fi"#.to_owned(),
         "DEPLOY_SUCCEEDED=1".to_owned(),
-        "cat /tmp/eaw-hub-health.json".to_owned(),
+        r#"cat "$HEALTH_JSON""#.to_owned(),
         r#"printf "\nDEPLOYED_VERSION="; cat "$ROOT/VERSION""#.to_owned(),
     ];
     Ok(lines.join("\n"))

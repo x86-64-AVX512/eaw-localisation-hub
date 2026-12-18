@@ -1,14 +1,14 @@
 //! Shared SSH/SFTP deployment operations used by both the CLI and WebView2 UI.
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use eaw_core::constants::DISPLAY_VERSION;
+use eaw_core::constants::{DISPLAY_VERSION, PROTOCOL_VERSION};
 use serde_json::{Value, json};
 
 use crate::deployment_core::{
     DeploymentRequest, RemoteDeploymentParams, create_server_payload, deployment_id,
-    remote_deployment_command, remote_inspection_command,
+    remote_deployment_command, remote_inspection_command, shell_quote,
 };
 use crate::ssh_client::{DEPLOY_EXEC_TIMEOUT, SshConnection};
 
@@ -85,6 +85,10 @@ where
 
     emit("progress", json!({ "message": "Загрузка пакета на VPS…" }));
     if let Err(err) = conn.upload(&payload.archive_path, &upload_path).await {
+        let rm_cmd = format!("rm -f -- {}", shell_quote(&upload_path));
+        let _ = conn
+            .execute_with_timeout(&rm_cmd, Duration::from_secs(5), |_, _| {})
+            .await;
         conn.close().await;
         return Err(err);
     }
@@ -98,6 +102,8 @@ where
         upload_path: &upload_path,
         release_id: &release_id,
         expected_digest: &payload.digest,
+        expected_version: DISPLAY_VERSION,
+        expected_protocol: PROTOCOL_VERSION,
         prefer_offline: request.prefer_offline,
     })?;
     let exec_result = conn

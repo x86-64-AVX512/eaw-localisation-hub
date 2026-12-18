@@ -356,8 +356,10 @@ let healthCheckPending = false;
 let accountOpInFlight = false;
 let pendingRecoveryCode = '';
 let activeUpdateOpId = '';
+let lastUpdateCheck = null;
 let updatePollTimer = null;
 let formHydrated = false;
+let hydratedGitRepo = null;
 let sensitiveEpoch = 0;
 
 function t(key) {
@@ -685,7 +687,10 @@ function renderState(state) {
     document.getElementById('cfg-color-picker').value = color;
     document.getElementById('cfg-keep-tray').checked = Boolean(cfg.KeepInTray);
     if (cfg.User) document.getElementById('acc-name').value = cfg.User;
-
+  }
+  const gitRepoKey = (state.gitSync?.repo || '').trim().toLowerCase();
+  if (hydratedGitRepo !== gitRepoKey) {
+    hydratedGitRepo = gitRepoKey;
     const settings = state.gitSync?.settings || {};
     document.getElementById('git-autofetch').checked = Boolean(settings.autoFetch);
     document.getElementById('git-autopull').checked = Boolean(settings.autoPull);
@@ -705,7 +710,22 @@ function renderState(state) {
 
   renderHealth();
   renderGitCard();
-  if (state.update && !activeUpdateOpId) renderUpdate(state.update);
+  if (!activeUpdateOpId) {
+    const pick = selectIdleUpdateRecord(state.update);
+    if (pick) renderUpdate(pick);
+  }
+}
+
+function selectIdleUpdateRecord(persisted) {
+  if (!lastUpdateCheck) return persisted || null;
+  if (!persisted || !persisted.UpdatedAt) return lastUpdateCheck;
+  const checkMs = Date.parse(lastUpdateCheck.UpdatedAt || '');
+  const persistedMs = Date.parse(persisted.UpdatedAt || '');
+  if (!Number.isNaN(persistedMs) && !Number.isNaN(checkMs) && persistedMs > checkMs) {
+    lastUpdateCheck = null;
+    return persisted;
+  }
+  return lastUpdateCheck;
 }
 
 function renderUpdate(record) {
@@ -845,7 +865,7 @@ async function refreshUpdateStatus() {
       }
       return;
     }
-    renderUpdate(res.status || res.operationError || null);
+    renderUpdate(selectIdleUpdateRecord(res.status || res.operationError || null));
   } catch (err) {
     setBanner(err.message, 'error');
   }
@@ -950,7 +970,10 @@ function wireEvents() {
 
   document.getElementById('btn-save-config').addEventListener('click', async () => {
     try {
-      await api('/api/panel/config', { method: 'POST', body: currentConfigPayload() });
+      const res = await api('/api/panel/config', { method: 'POST', body: currentConfigPayload() });
+      if (res?.config?.Server) {
+        document.getElementById('cfg-server').value = res.config.Server;
+      }
       setBanner(t('saveConfig'), 'ok');
       await refreshState(true);
       void runHealthCheck();
@@ -1003,7 +1026,10 @@ function wireEvents() {
     if (activeUpdateOpId) return;
     try {
       const res = await api('/api/panel/update/check', { method: 'POST' });
-      if (!activeUpdateOpId) renderUpdate(res.status);
+      if (!activeUpdateOpId) {
+        lastUpdateCheck = res.status || null;
+        renderUpdate(res.status);
+      }
     } catch (err) {
       setBanner(err.message, 'error');
     }
@@ -1336,7 +1362,10 @@ function wireEvents() {
     if (activeUpdateOpId) return;
     try {
       const res = await api('/api/panel/update/check', { method: 'POST' });
-      if (!activeUpdateOpId) renderUpdate(res.status);
+      if (!activeUpdateOpId) {
+        lastUpdateCheck = res.status || null;
+        renderUpdate(res.status);
+      }
     } catch (err) {
       setBanner(err.message, 'error');
     }
@@ -1350,6 +1379,7 @@ function wireEvents() {
     btn.disabled = true;
     try {
       const res = await api('/api/panel/update/install', { method: 'POST' });
+      lastUpdateCheck = null;
       activeUpdateOpId = res.operationId || '';
       renderUpdate({
         OperationId: activeUpdateOpId,

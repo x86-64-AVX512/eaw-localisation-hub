@@ -1,7 +1,7 @@
 //! Shared version, protocol, and resource budget constants.
 
-pub const DISPLAY_VERSION: &str = "0.8.9-beta.7-rs";
-pub const SEMVER_VERSION: &str = "0.8.9-beta.7-rs";
+pub const DISPLAY_VERSION: &str = "0.8.9-beta.7";
+pub const SEMVER_VERSION: &str = "0.8.9-beta.7";
 pub const PROTOCOL_VERSION: u32 = 21;
 pub const PROTOCOL_NAME: &str = "EaW Hub Sync Protocol";
 pub const PROTOCOL_ABBREVIATION: &str = "EHSP";

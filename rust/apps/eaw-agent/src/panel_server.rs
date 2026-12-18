@@ -626,6 +626,22 @@ async fn get_state(State(state): State<Arc<PanelState>>, headers: HeaderMap) -> 
     }))
 }
 
+fn normalize_agent_server_url(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    // Enforce TLS for remote hosts and allow loopback plaintext via the shared validator.
+    normalize_backup_http_base(trimmed)?;
+    let mut parsed =
+        url::Url::parse(trimmed).map_err(|err| format!("Invalid server URL: {err}"))?;
+    let ws_scheme = match parsed.scheme() {
+        "https" | "wss" => "wss",
+        "http" | "ws" => "ws",
+        other => return Err(format!("Unsupported server scheme: {other}")),
+    };
+    let _ = parsed.set_scheme(ws_scheme);
+    let normalized = parsed.to_string();
+    Ok(normalized.trim_end_matches('/').to_owned())
+}
+
 async fn save_config(
     State(state): State<Arc<PanelState>>,
     headers: HeaderMap,
@@ -638,10 +654,11 @@ async fn save_config(
     payload.repo = payload.repo.trim().to_owned();
     payload.user = payload.user.trim().to_owned();
     payload.color = payload.color.trim().to_owned();
-    if !payload.server.is_empty()
-        && let Err(err) = normalize_backup_http_base(&payload.server)
-    {
-        return err_json(StatusCode::BAD_REQUEST, err);
+    if !payload.server.is_empty() {
+        match normalize_agent_server_url(&payload.server) {
+            Ok(normalized) => payload.server = normalized,
+            Err(err) => return err_json(StatusCode::BAD_REQUEST, err),
+        }
     }
     if payload.color.is_empty() {
         payload.color = "#6aa9ff".into();
@@ -1700,22 +1717,23 @@ fn build_router(state: Arc<PanelState>) -> Router {
         .with_state(state)
 }
 
+pub(crate) fn locate_install_root(exe: &Path, explicit_root: Option<&str>) -> Result<PathBuf> {
+    if let Some(raw) = explicit_root {
+        return Ok(std::path::absolute(raw)?);
+    }
+    let bin = exe.parent().ok_or("Missing executable directory")?;
+    if bin.join("review/EaWReview.exe").is_file() || bin.join("client-metadata.json").is_file() {
+        return Ok(bin.to_owned());
+    }
+    bin.ancestors()
+        .skip(1)
+        .find(|p| p.join("VERSION").is_file() && p.join("rust/Cargo.toml").is_file())
+        .map(Path::to_owned)
+        .ok_or_else(|| "Missing installation root directory".into())
+}
+
 fn locate_root_and_host(exe: &Path, explicit_root: Option<&str>) -> Result<(PathBuf, PathBuf)> {
-    let root = if let Some(raw) = explicit_root {
-        std::path::absolute(raw)?
-    } else {
-        let bin = exe.parent().ok_or("Missing executable directory")?;
-        if bin.join("review/EaWReview.exe").is_file() || bin.join("client-metadata.json").is_file()
-        {
-            bin.to_owned()
-        } else {
-            bin.ancestors()
-                .skip(1)
-                .find(|p| p.join("VERSION").is_file() && p.join("rust/Cargo.toml").is_file())
-                .ok_or("Missing installation root directory")?
-                .to_owned()
-        }
-    };
+    let root = locate_install_root(exe, explicit_root)?;
     let bin = exe.parent().ok_or("Missing executable directory")?;
     let host = [
         root.join("review/EaWReview.exe"),
@@ -1883,6 +1901,16 @@ pub async fn run(args: &[String]) -> Result<()> {
     panel_admin::close_admin_session(&panel_cleanup_state).await;
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+    if !native_tray && load_config(&state_dir).keep_in_tray {
+        let _ = Command::new(&panel_cleanup_state.exe)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .arg("tray")
+            .current_dir(&panel_cleanup_state.root)
+            .spawn();
+    }
     Ok(())
 }
 
@@ -2262,5 +2290,33 @@ mod tests {
         assert!(same_repository_path(&repo_a, &repo_a.join(".")));
         assert!(!same_repository_path(&repo_a, &repo_b));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn locate_install_root_works_without_powershell_scripts() {
+        let dir = std::env::temp_dir().join(format!("eaw-pkg-root-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(dir.join("review")).unwrap();
+        fs::write(dir.join("client-metadata.json"), "{}").unwrap();
+        let fake_exe = dir.join("eaw-agent.exe");
+        fs::write(&fake_exe, []).unwrap();
+        assert_eq!(locate_install_root(&fake_exe, None).unwrap(), dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_agent_server_url_converts_http_schemes_and_rejects_plaintext_remote() {
+        assert_eq!(
+            normalize_agent_server_url("https://eawhub.example.org:10443/").unwrap(),
+            "wss://eawhub.example.org:10443"
+        );
+        assert_eq!(
+            normalize_agent_server_url("http://127.0.0.1:8787").unwrap(),
+            "ws://127.0.0.1:8787"
+        );
+        assert_eq!(
+            normalize_agent_server_url("wss://eawhub.example.org:10443").unwrap(),
+            "wss://eawhub.example.org:10443"
+        );
+        assert!(normalize_agent_server_url("http://eawhub.example.org:8080").is_err());
     }
 }
