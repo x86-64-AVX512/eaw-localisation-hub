@@ -137,9 +137,12 @@ fn remote_deployment_script_preserves_state_and_enforces_security_baseline() {
         "sha256sum -c -",
         "flock -n 9",
         "Another deployment is already running for $ROOT",
-        "--connect-timeout 3 --max-time 5",
-        "\"version\":\"0.8.9-beta.7\"",
-        "\"protocol\":21",
+        "check_health_json",
+        "EXPECTED_VERSION='0.8.9-beta.7'",
+        "EXPECTED_PROTOCOL='21'",
+        "--connect-timeout \"$CONNECT_TIMEOUT\" --max-time \"$ATTEMPT_TIMEOUT\"",
+        "wget -q --tries=1 --timeout=\"$ATTEMPT_TIMEOUT\"",
+        "UPLOAD_DIR='/tmp/eaw-hub-deploy-uploads'",
         "! -name '.env'",
         "! -name 'docker-compose.override.yml'",
         "! -name 'compose.override.yaml'",
@@ -160,6 +163,10 @@ fn remote_deployment_script_preserves_state_and_enforces_security_baseline() {
     ] {
         assert!(command.contains(required), "missing: {required}");
     }
+    assert!(
+        !command.contains("find /tmp -maxdepth 1"),
+        "deployer cleanup must never wildcard-delete arbitrary archives directly in /tmp"
+    );
 
     assert!(
         remote_deployment_command(&RemoteDeploymentParams {
@@ -868,4 +875,142 @@ exit 90
 
         let _ = fs::remove_dir_all(&temp);
     }
+}
+
+#[test]
+fn canonicalizes_remote_root_paths_for_consistent_locks_and_staging() {
+    let digest = "b".repeat(64);
+    for variant in ["/srv/eaw", "/srv/eaw/", "/srv/eaw/.", "/srv//./eaw/./"] {
+        let req = validate_deployment_request(raw_request(json!({
+            "host": "203.0.113.10",
+            "port": 22,
+            "username": "root",
+            "remoteRoot": variant,
+            "password": "secret"
+        })))
+        .unwrap();
+        assert_eq!(req.remote_root, "/srv/eaw", "variant={variant}");
+
+        let cmd = remote_deployment_command(&RemoteDeploymentParams {
+            remote_root: variant,
+            upload_path: "/tmp/eaw-hub-deploy-uploads/eaw-hub-r1.tar.gz",
+            release_id: "r1",
+            expected_digest: &digest,
+            expected_version: "0.8.9-beta.7",
+            expected_protocol: 21,
+            prefer_offline: false,
+        })
+        .unwrap();
+        assert!(cmd.contains("ROOT='/srv/eaw'"), "variant={variant}");
+        assert!(
+            cmd.contains("LOCK_FILE='/srv/eaw.deploy.lock'"),
+            "variant={variant}"
+        );
+        assert!(
+            cmd.contains("LOCK_DIR='/srv/eaw.deploy.lockdir'"),
+            "variant={variant}"
+        );
+    }
+    for bad in ["/.", "/./.", "/srv/../etc"] {
+        assert!(
+            validate_deployment_request(raw_request(json!({
+                "host": "203.0.113.10",
+                "port": 22,
+                "username": "root",
+                "remoteRoot": bad,
+                "password": "secret"
+            })))
+            .is_err(),
+            "bad root must fail: {bad}"
+        );
+    }
+}
+
+#[test]
+fn health_json_parser_rejects_nested_fake_ok_and_lock_contention_preserves_other_uploads() {
+    let Some(bash) = find_bash() else {
+        return;
+    };
+    let digest = "c".repeat(64);
+    let command = remote_deployment_command(&RemoteDeploymentParams {
+        remote_root: "/srv/eaw",
+        upload_path: "/tmp/eaw-hub-deploy-uploads/eaw-hub-r2.tar.gz",
+        release_id: "r2",
+        expected_digest: &digest,
+        expected_version: "0.8.9-beta.7",
+        expected_protocol: 21,
+        prefer_offline: false,
+    })
+    .unwrap();
+    let check_fn = command
+        .lines()
+        .find(|line| line.starts_with("check_health_json()"))
+        .expect("check_health_json helper must exist");
+
+    let temp = std::env::temp_dir().join(format!("eaw-health-parse-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&temp).unwrap();
+    let posix_pwd = std::process::Command::new(&bash)
+        .args(["--noprofile", "--norc", "-c", "pwd -P"])
+        .current_dir(&temp)
+        .output()
+        .unwrap();
+    assert!(posix_pwd.status.success());
+    let dir = String::from_utf8(posix_pwd.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let cases: &[(&str, &str, bool)] = &[
+        (
+            "valid-simple",
+            r#"{"ok":true,"version":"0.8.9-beta.7","protocol":21}"#,
+            true,
+        ),
+        (
+            "valid-with-nested",
+            r#"{"nested":{"ok":false,"arr":[1,{"version":"wrong"}]},"ok":true,"version":"0.8.9-beta.7","protocol":21}"#,
+            true,
+        ),
+        (
+            "nested-fake-ok",
+            r#"{"ok":false,"previous":{"ok":true,"version":"0.8.9-beta.7","protocol":21}}"#,
+            false,
+        ),
+        (
+            "string-spoofed-version",
+            r#"{"ok":true,"note":"\"version\":\"0.8.9-beta.7\"","version":"0.8.9-beta.6","protocol":21}"#,
+            false,
+        ),
+        (
+            "wrong-protocol-prefix",
+            r#"{"ok":true,"version":"0.8.9-beta.7","protocol":210}"#,
+            false,
+        ),
+        (
+            "string-protocol",
+            r#"{"ok":true,"version":"0.8.9-beta.7","protocol":"21"}"#,
+            false,
+        ),
+    ];
+
+    for (name, body, expect_ok) in cases {
+        let json_file = temp.join(format!("{name}.json"));
+        fs::write(&json_file, body).unwrap();
+        let script =
+            format!("{check_fn}\ncheck_health_json '0.8.9-beta.7' '21' '{dir}/{name}.json'\n");
+        let script_path = temp.join(format!("{name}.sh"));
+        fs::write(&script_path, script).unwrap();
+        let out = std::process::Command::new(&bash)
+            .args(["--noprofile", "--norc", &format!("{dir}/{name}.sh")])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.success(),
+            *expect_ok,
+            "case={name}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&temp);
 }

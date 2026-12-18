@@ -29,6 +29,44 @@ fn decode_anchor(encoded: &str) -> Option<StickyIndex> {
         .flatten()
 }
 
+pub(crate) struct Utf16ByteIndex {
+    utf16_to_byte: Vec<Option<usize>>,
+}
+
+impl Utf16ByteIndex {
+    pub(crate) fn new(source: &str) -> Self {
+        let mut utf16_to_byte = Vec::with_capacity(source.len().saturating_add(1));
+        for (byte_offset, ch) in source.char_indices() {
+            utf16_to_byte.push(Some(byte_offset));
+            if ch.len_utf16() == 2 {
+                // High/low surrogate boundary is not a valid UTF-8 offset.
+                utf16_to_byte.push(None);
+            }
+        }
+        utf16_to_byte.push(Some(source.len()));
+        Self { utf16_to_byte }
+    }
+
+    pub(crate) fn utf8_offset(&self, utf16_index: usize) -> Option<usize> {
+        self.utf16_to_byte.get(utf16_index).copied().flatten()
+    }
+}
+
+pub(crate) fn resolve_anchor_indexed<T: ReadTxn>(
+    text: &TextRef,
+    txn: &T,
+    index: &Utf16ByteIndex,
+    value: &Value,
+) -> Option<usize> {
+    let anchor = decode_anchor(value.as_str()?)?;
+    let offset = anchor.get_offset(txn)?;
+    let branch: &Branch = text.as_ref();
+    if offset.branch != BranchPtr::from(branch) {
+        return None;
+    }
+    index.utf8_offset(offset.index as usize)
+}
+
 pub(crate) fn resolve_anchor<T: ReadTxn>(
     text: &TextRef,
     txn: &T,

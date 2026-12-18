@@ -18,6 +18,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub const RUNTIME_SECURITY_BASELINE: &str = "2026-10-21";
+pub const REMOTE_UPLOAD_DIR: &str = "/tmp/eaw-hub-deploy-uploads";
 
 pub const LOCAL_DEPLOY_FILES: [&str; 5] = [
     ".env",
@@ -107,6 +108,36 @@ fn parse_process_id(raw: Option<&serde_json::Value>) -> Option<u32> {
     u32::try_from(n).ok()
 }
 
+pub fn canonicalize_remote_root(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('/') || !trimmed.chars().all(is_safe_remote_path_char) {
+        return Err(
+            "Удалённый каталог должен быть безопасным абсолютным путём, но не корнем файловой системы."
+                .into(),
+        );
+    }
+    let mut segments = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(
+                "Удалённый каталог должен быть безопасным абсолютным путём, но не корнем файловой системы."
+                    .into(),
+            );
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        return Err(
+            "Удалённый каталог должен быть безопасным абсолютным путём, но не корнем файловой системы."
+                .into(),
+        );
+    }
+    Ok(format!("/{}", segments.join("/")))
+}
+
 pub fn validate_deployment_request(raw: RawDeploymentRequest) -> Result<DeploymentRequest, String> {
     let host = raw.host.unwrap_or_default().trim().to_owned();
     if host.is_empty()
@@ -124,22 +155,7 @@ pub fn validate_deployment_request(raw: RawDeploymentRequest) -> Result<Deployme
 
     let port = parse_port(raw.port.as_ref())?;
 
-    let remote_root = raw
-        .remote_root
-        .unwrap_or_default()
-        .trim()
-        .trim_end_matches('/')
-        .to_owned();
-    if !remote_root.starts_with('/')
-        || remote_root.len() <= 1
-        || !remote_root.chars().all(is_safe_remote_path_char)
-        || remote_root.split('/').any(|segment| segment == "..")
-    {
-        return Err(
-            "Удалённый каталог должен быть безопасным абсолютным путём, но не корнем файловой системы."
-                .into(),
-        );
-    }
+    let remote_root = canonicalize_remote_root(&raw.remote_root.unwrap_or_default())?;
 
     let password = raw.password.filter(|s| !s.is_empty()).map(Zeroizing::new);
     let private_key_path = raw
@@ -226,7 +242,9 @@ pub fn deployment_id(version: &str, now: SystemTime) -> Result<String, String> {
 }
 
 pub fn remote_inspection_command(remote_root: &str) -> String {
-    let root = shell_quote(remote_root);
+    let canonical =
+        canonicalize_remote_root(remote_root).unwrap_or_else(|_| remote_root.to_owned());
+    let root = shell_quote(&canonical);
     [
         "set -eu".to_owned(),
         "command -v docker >/dev/null 2>&1".to_owned(),
@@ -258,23 +276,19 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
     if params.expected_version.is_empty() || !is_safe_release_id(params.expected_version) {
         return Err("Unsafe expected version.".into());
     }
-    let root = shell_quote(params.remote_root);
+    let canonical_root = canonicalize_remote_root(params.remote_root)?;
+    let root = shell_quote(&canonical_root);
     let upload = shell_quote(params.upload_path);
-    let stage = shell_quote(&format!(
-        "{}.stage-{}",
-        params.remote_root, params.release_id
-    ));
-    let rollback_root = format!("{}.rollbacks", params.remote_root);
+    let upload_dir = shell_quote(REMOTE_UPLOAD_DIR);
+    let stage = shell_quote(&format!("{canonical_root}.stage-{}", params.release_id));
+    let rollback_root = format!("{canonical_root}.rollbacks");
     let rollback = shell_quote(&format!("{rollback_root}/{}.tar.gz", params.release_id));
     let rollback_dir = shell_quote(&rollback_root);
     let rollback_image = shell_quote(&format!("eaw-hub-rollback:{}", params.release_id));
-    let lock_file = shell_quote(&format!("{}.deploy.lock", params.remote_root));
-    let lock_dir = shell_quote(&format!("{}.deploy.lockdir", params.remote_root));
-    let expected_version_json = shell_quote(&format!(r#""version":"{}""#, params.expected_version));
-    let expected_protocol_re = shell_quote(&format!(
-        r#""protocol":{}([,}}])"#,
-        params.expected_protocol
-    ));
+    let lock_file = shell_quote(&format!("{canonical_root}.deploy.lock"));
+    let lock_dir = shell_quote(&format!("{canonical_root}.deploy.lockdir"));
+    let expected_version = shell_quote(params.expected_version);
+    let expected_protocol = shell_quote(&params.expected_protocol.to_string());
     let preserve_files = LOCAL_DEPLOY_FILES
         .iter()
         .map(|name| format!("! -name {}", shell_quote(name)))
@@ -294,21 +308,24 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
         format!("ROOT={root}"),
         format!("STAGE={stage}"),
         format!("UPLOAD={upload}"),
+        format!("UPLOAD_DIR={upload_dir}"),
         format!("ROLLBACK={rollback}"),
         format!("ROLLBACK_DIR={rollback_dir}"),
         format!("ROLLBACK_IMAGE={rollback_image}"),
         format!("LOCK_FILE={lock_file}"),
         format!("LOCK_DIR={lock_dir}"),
+        "LOCK_HELD=0".to_owned(),
         "LOCK_DIR_HELD=0".to_owned(),
         r#"HEALTH_JSON="${STAGE}.health.json""#.to_owned(),
-        format!("EXPECTED_VERSION_JSON={expected_version_json}"),
-        format!("EXPECTED_PROTOCOL_RE={expected_protocol_re}"),
+        format!("EXPECTED_VERSION={expected_version}"),
+        format!("EXPECTED_PROTOCOL={expected_protocol}"),
         "PREVIOUS_IMAGE=''".to_owned(),
         "RESTORE_IMAGE=''".to_owned(),
         "ROLLBACK_IMAGE_TAGGED=0".to_owned(),
         "DEPLOY_STARTED=0".to_owned(),
         "DEPLOY_SUCCEEDED=0".to_owned(),
-        r#"cleanup() { rm -rf -- "$STAGE" "${STAGE}.rollback"; rm -f -- "$UPLOAD" "$HEALTH_JSON"; if [ "$ROLLBACK_IMAGE_TAGGED" = 1 ]; then docker image rm "$ROLLBACK_IMAGE" >/dev/null 2>&1 || true; fi; if [ "$LOCK_DIR_HELD" = 1 ]; then rmdir "$LOCK_DIR" 2>/dev/null || true; fi; find /tmp -maxdepth 1 -name 'eaw-hub-*.tar.gz' -mmin +60 -delete 2>/dev/null || true; }"#.to_owned(),
+        r#"check_health_json() { awk -v want_ver="$1" -v want_proto="$2" '{ buf = buf $0 "\n" } END { n = length(buf); i = 1; ok = 0; ver_ok = 0; proto_ok = 0; while (i <= n && substr(buf, i, 1) ~ /[ \t\r\n]/) i++; if (substr(buf, i, 1) != "{") exit 1; i++; while (i <= n) { while (i <= n && substr(buf, i, 1) ~ /[ \t\r\n,]/) i++; if (i > n || substr(buf, i, 1) == "}") break; if (substr(buf, i, 1) != "\"") exit 1; i++; key = ""; while (i <= n) { c = substr(buf, i, 1); i++; if (c == "\\") { key = key substr(buf, i, 1); i++; continue } if (c == "\"") break; key = key c } while (i <= n && substr(buf, i, 1) ~ /[ \t\r\n]/) i++; if (substr(buf, i, 1) != ":") exit 1; i++; while (i <= n && substr(buf, i, 1) ~ /[ \t\r\n]/) i++; c = substr(buf, i, 1); if (c == "\"") { i++; val = ""; while (i <= n) { c = substr(buf, i, 1); i++; if (c == "\\") { val = val substr(buf, i, 1); i++; continue } if (c == "\"") break; val = val c } if (key == "version" && val == want_ver) ver_ok = 1 } else if (c == "{" || c == "[") { depth = 0; instr = 0; while (i <= n) { c = substr(buf, i, 1); i++; if (instr) { if (c == "\\") { i++; continue } if (c == "\"") instr = 0 } else { if (c == "\"") instr = 1; else if (c == "{" || c == "[") depth++; else if (c == "}" || c == "]") { depth--; if (depth == 0) break } } } } else { val = ""; while (i <= n && substr(buf, i, 1) !~ /[,}\t\r\n ]/) { val = val substr(buf, i, 1); i++ } if (key == "ok" && val == "true") ok = 1; if (key == "protocol" && val == want_proto) proto_ok = 1 } } exit (ok && ver_ok && proto_ok) ? 0 : 1 }' "$3"; }"#.to_owned(),
+        r#"cleanup() { rm -rf -- "$STAGE" "${STAGE}.rollback"; rm -f -- "$UPLOAD" "$HEALTH_JSON"; if [ "$ROLLBACK_IMAGE_TAGGED" = 1 ]; then docker image rm "$ROLLBACK_IMAGE" >/dev/null 2>&1 || true; fi; if [ "$LOCK_HELD" = 1 ] && [ -d "$UPLOAD_DIR" ]; then find "$UPLOAD_DIR" -maxdepth 1 -type f -name 'eaw-hub-*.tar.gz' -mmin +60 -delete 2>/dev/null || true; fi; if [ "$LOCK_DIR_HELD" = 1 ]; then rmdir "$LOCK_DIR" 2>/dev/null || true; fi; }"#.to_owned(),
         "rollback() {".to_owned(),
         r#"  echo "Deployment failed; restoring previous release." >&2"#.to_owned(),
         r#"  if [ -f "$ROLLBACK" ]; then"#.to_owned(),
@@ -340,7 +357,7 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
         "trap 'exit 130' INT".to_owned(),
         "trap 'exit 143' TERM".to_owned(),
         r#"mkdir -p -- "$(dirname "$ROOT")""#.to_owned(),
-        r#"if command -v flock >/dev/null 2>&1; then exec 9>"$LOCK_FILE"; flock -n 9 || { echo "Another deployment is already running for $ROOT" >&2; exit 22; }; else mkdir "$LOCK_DIR" 2>/dev/null || { echo "Another deployment is already running for $ROOT" >&2; exit 22; }; LOCK_DIR_HELD=1; fi"#.to_owned(),
+        r#"if command -v flock >/dev/null 2>&1; then exec 9>"$LOCK_FILE"; flock -n 9 || { echo "Another deployment is already running for $ROOT" >&2; exit 22; }; LOCK_HELD=1; else mkdir "$LOCK_DIR" 2>/dev/null || { echo "Another deployment is already running for $ROOT" >&2; exit 22; }; LOCK_DIR_HELD=1; LOCK_HELD=1; fi"#.to_owned(),
         r#"command -v docker >/dev/null 2>&1 || { echo "Docker is not installed" >&2; exit 20; }"#.to_owned(),
         r#"docker compose version >/dev/null 2>&1 || { echo "Docker Compose v2 is not installed" >&2; exit 21; }"#.to_owned(),
         format!(
@@ -407,14 +424,15 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
         "healthy=0".to_owned(),
         "attempt=0".to_owned(),
         r#"HEALTH_DEADLINE=$(( $(date +%s) + 90 ))"#.to_owned(),
-        r#"while [ "$attempt" -lt 30 ] && [ "$(date +%s)" -le "$HEALTH_DEADLINE" ]; do"#.to_owned(),
+        r#"while [ "$attempt" -lt 30 ]; do"#.to_owned(),
+        r#"  REMAINING=$(( HEALTH_DEADLINE - $(date +%s) ))"#.to_owned(),
+        r#"  if [ "$REMAINING" -le 0 ]; then break; fi"#.to_owned(),
+        r#"  ATTEMPT_TIMEOUT=5; if [ "$REMAINING" -lt "$ATTEMPT_TIMEOUT" ]; then ATTEMPT_TIMEOUT=$REMAINING; fi"#.to_owned(),
+        r#"  CONNECT_TIMEOUT=3; if [ "$ATTEMPT_TIMEOUT" -lt "$CONNECT_TIMEOUT" ]; then CONNECT_TIMEOUT=$ATTEMPT_TIMEOUT; fi"#.to_owned(),
         r#"  fetched=0"#.to_owned(),
-        r#"  if command -v curl >/dev/null 2>&1 && curl -fsS --connect-timeout 3 --max-time 5 "$HEALTH_URL" >"$HEALTH_JSON" 2>/dev/null; then fetched=1; fi"#.to_owned(),
-        r#"  if [ "$fetched" -ne 1 ] && command -v wget >/dev/null 2>&1 && wget -q --timeout=5 -O "$HEALTH_JSON" "$HEALTH_URL" 2>/dev/null; then fetched=1; fi"#.to_owned(),
-        r#"  if [ "$fetched" -eq 1 ]; then"#.to_owned(),
-        r#"    HEALTH_COMPACT=$(tr -d '[:space:]' < "$HEALTH_JSON" 2>/dev/null || true)"#.to_owned(),
-        r#"    if printf '%s' "$HEALTH_COMPACT" | grep -Fq '"ok":true' && printf '%s' "$HEALTH_COMPACT" | grep -Fq -- "$EXPECTED_VERSION_JSON" && printf '%s' "$HEALTH_COMPACT" | grep -Eq -- "$EXPECTED_PROTOCOL_RE"; then healthy=1; break; fi"#.to_owned(),
-        r#"  fi"#.to_owned(),
+        r#"  if command -v curl >/dev/null 2>&1 && curl -fsS --connect-timeout "$CONNECT_TIMEOUT" --max-time "$ATTEMPT_TIMEOUT" "$HEALTH_URL" >"$HEALTH_JSON" 2>/dev/null; then fetched=1; fi"#.to_owned(),
+        r#"  if [ "$fetched" -ne 1 ] && command -v wget >/dev/null 2>&1; then if command -v timeout >/dev/null 2>&1; then if timeout "$ATTEMPT_TIMEOUT" wget -q --tries=1 --timeout="$ATTEMPT_TIMEOUT" -O "$HEALTH_JSON" "$HEALTH_URL" 2>/dev/null; then fetched=1; fi; else if wget -q --tries=1 --timeout="$ATTEMPT_TIMEOUT" -O "$HEALTH_JSON" "$HEALTH_URL" 2>/dev/null; then fetched=1; fi; fi; fi"#.to_owned(),
+        r#"  if [ "$fetched" -eq 1 ] && check_health_json "$EXPECTED_VERSION" "$EXPECTED_PROTOCOL" "$HEALTH_JSON"; then healthy=1; break; fi"#.to_owned(),
         r#"  attempt=$((attempt + 1))"#.to_owned(),
         "  sleep 2".to_owned(),
         "done".to_owned(),

@@ -570,12 +570,72 @@ fn render_records(records: &[LineRecord]) -> String {
     out
 }
 
+struct AnchorTables<'a> {
+    git_pos: std::collections::HashMap<&'a str, usize>,
+    template_pos: std::collections::HashMap<&'a str, usize>,
+    prev_anchor: Vec<Option<&'a str>>,
+    next_anchor: Vec<Option<&'a str>>,
+}
+
+impl<'a> AnchorTables<'a> {
+    fn build(git: &'a Analysis, template: &'a Analysis, projected: &Analysis) -> Self {
+        let mut git_pos = std::collections::HashMap::with_capacity(git.records.len());
+        for (idx, rec) in git.records.iter().enumerate() {
+            if let Some(k) = rec.key.as_deref() {
+                git_pos.entry(k).or_insert(idx);
+            }
+        }
+        let mut template_pos = std::collections::HashMap::with_capacity(template.records.len());
+        for (idx, rec) in template.records.iter().enumerate() {
+            if let Some(k) = rec.key.as_deref() {
+                template_pos.entry(k).or_insert(idx);
+            }
+        }
+        let is_anchor = |cand: &str| {
+            !git.duplicates.contains(cand)
+                && !template.duplicates.contains(cand)
+                && !projected.duplicates.contains(cand)
+                && template_pos.contains_key(cand)
+                && projected.lines.contains_key(cand)
+        };
+        let n = git.records.len();
+        let mut prev_anchor = vec![None; n];
+        let mut current: Option<&'a str> = None;
+        for (idx, rec) in git.records.iter().enumerate() {
+            prev_anchor[idx] = current;
+            if let Some(cand) = rec.key.as_deref()
+                && is_anchor(cand)
+            {
+                current = Some(cand);
+            }
+        }
+        let mut next_anchor = vec![None; n];
+        current = None;
+        for idx in (0..n).rev() {
+            next_anchor[idx] = current;
+            if let Some(cand) = git.records[idx].key.as_deref()
+                && is_anchor(cand)
+            {
+                current = Some(cand);
+            }
+        }
+        Self {
+            git_pos,
+            template_pos,
+            prev_anchor,
+            next_anchor,
+        }
+    }
+}
+
 fn remove_restored_key_placeholder_in_place(
     git: &Analysis,
     template: &Analysis,
     projected: &mut Analysis,
     key: &str,
     handled_group_keys: &mut IndexSet<String>,
+    is_bulk_projection: bool,
+    tables: Option<&AnchorTables<'_>>,
 ) {
     if handled_group_keys.contains(key)
         || git.duplicates.contains(key)
@@ -585,10 +645,13 @@ fn remove_restored_key_placeholder_in_place(
     {
         return;
     }
-    let Some(key_index) = git
-        .records
-        .iter()
-        .position(|rec| rec.key.as_deref() == Some(key))
+    let Some(key_index) = tables
+        .and_then(|t| t.git_pos.get(key).copied())
+        .or_else(|| {
+            git.records
+                .iter()
+                .position(|rec| rec.key.as_deref() == Some(key))
+        })
     else {
         return;
     };
@@ -598,56 +661,85 @@ fn remove_restored_key_placeholder_in_place(
             .position(|rec| rec.key.as_deref() == Some(candidate))
     };
 
-    let mut before: Option<String> = None;
-    for index in (0..key_index).rev() {
-        if let Some(candidate) = git.records[index].key.as_deref()
-            && !git.duplicates.contains(candidate)
-            && !template.duplicates.contains(candidate)
-            && !projected.duplicates.contains(candidate)
-            && anchor_index(candidate, &template.records).is_some()
-            && anchor_index(candidate, &projected.records).is_some()
-        {
-            before = Some(candidate.to_owned());
-            break;
+    let (before, after): (Option<&str>, Option<&str>) = if let Some(t) = tables {
+        (t.prev_anchor[key_index], t.next_anchor[key_index])
+    } else {
+        let mut before = None;
+        for index in (0..key_index).rev() {
+            if let Some(candidate) = git.records[index].key.as_deref()
+                && !git.duplicates.contains(candidate)
+                && !template.duplicates.contains(candidate)
+                && !projected.duplicates.contains(candidate)
+                && template.lines.contains_key(candidate)
+                && projected.lines.contains_key(candidate)
+            {
+                before = Some(candidate);
+                break;
+            }
         }
-    }
-    let mut after: Option<String> = None;
-    for index in (key_index + 1)..git.records.len() {
-        if let Some(candidate) = git.records[index].key.as_deref()
-            && !git.duplicates.contains(candidate)
-            && !template.duplicates.contains(candidate)
-            && !projected.duplicates.contains(candidate)
-            && anchor_index(candidate, &template.records).is_some()
-            && anchor_index(candidate, &projected.records).is_some()
-        {
-            after = Some(candidate.to_owned());
-            break;
+        let mut after = None;
+        for index in (key_index + 1)..git.records.len() {
+            if let Some(candidate) = git.records[index].key.as_deref()
+                && !git.duplicates.contains(candidate)
+                && !template.duplicates.contains(candidate)
+                && !projected.duplicates.contains(candidate)
+                && template.lines.contains_key(candidate)
+                && projected.lines.contains_key(candidate)
+            {
+                after = Some(candidate);
+                break;
+            }
         }
-    }
+        (before, after)
+    };
 
     // If anchors were reordered relative to Git in either template or projected,
     // the interval is inverted and we must not splice or move records across it.
-    let ordered_bounds = |records: &[LineRecord]| -> Option<(usize, usize)> {
-        let start = before
-            .as_deref()
-            .and_then(|b| anchor_index(b, records))
-            .map_or(0, |p| p + 1);
-        let end = after
-            .as_deref()
-            .and_then(|a| anchor_index(a, records))
-            .unwrap_or(records.len());
-        (start <= end).then_some((start, end))
-    };
+    let git_start = before
+        .and_then(|b| {
+            tables
+                .and_then(|t| t.git_pos.get(b).copied())
+                .or_else(|| anchor_index(b, &git.records))
+        })
+        .map_or(0, |p| p + 1);
+    let git_end = after
+        .and_then(|a| {
+            tables
+                .and_then(|t| t.git_pos.get(a).copied())
+                .or_else(|| anchor_index(a, &git.records))
+        })
+        .unwrap_or(git.records.len());
+    if git_start > git_end {
+        return;
+    }
 
-    let Some((git_start, git_end)) = ordered_bounds(&git.records) else {
+    let template_start = before
+        .and_then(|b| {
+            tables
+                .and_then(|t| t.template_pos.get(b).copied())
+                .or_else(|| anchor_index(b, &template.records))
+        })
+        .map_or(0, |p| p + 1);
+    let template_end = after
+        .and_then(|a| {
+            tables
+                .and_then(|t| t.template_pos.get(a).copied())
+                .or_else(|| anchor_index(a, &template.records))
+        })
+        .unwrap_or(template.records.len());
+    if template_start > template_end {
         return;
-    };
-    let Some((template_start, template_end)) = ordered_bounds(&template.records) else {
+    }
+
+    let projected_start = before
+        .and_then(|b| anchor_index(b, &projected.records))
+        .map_or(0, |p| p + 1);
+    let projected_end = after
+        .and_then(|a| anchor_index(a, &projected.records))
+        .unwrap_or(projected.records.len());
+    if projected_start > projected_end {
         return;
-    };
-    let Some((projected_start, projected_end)) = ordered_bounds(&projected.records) else {
-        return;
-    };
+    }
 
     let git_gap = &git.records[git_start..git_end];
     let template_gap = &template.records[template_start..template_end];
@@ -671,7 +763,8 @@ fn remove_restored_key_placeholder_in_place(
     let group_keys: Vec<String> = git_gap.iter().filter_map(|r| r.key.clone()).collect();
     let group_key_set: IndexSet<&str> = group_keys.iter().map(String::as_str).collect();
 
-    if !group_keys.is_empty()
+    if is_bulk_projection
+        && !group_keys.is_empty()
         && group_keys.iter().all(|cand| {
             !template.lines.contains_key(cand)
                 && !git.duplicates.contains(cand)
@@ -735,6 +828,11 @@ fn remove_restored_key_placeholder_in_place(
         if template_non_keys.len() != git_non_keys.len() + 1
             || !same_records(&projected_non_keys, &template_non_keys)
         {
+            if is_bulk_projection {
+                for group_key in group_keys {
+                    handled_group_keys.insert(group_key);
+                }
+            }
             return;
         }
         extra_index = template_non_keys
@@ -751,6 +849,11 @@ fn remove_restored_key_placeholder_in_place(
             })
             .map(|(idx, _)| idx);
         if extra_index.is_none() {
+            if is_bulk_projection {
+                for group_key in group_keys {
+                    handled_group_keys.insert(group_key);
+                }
+            }
             return;
         }
     }
@@ -773,56 +876,103 @@ fn remove_restored_key_placeholder_in_place(
         }
     }
 
-    // Linear-time group restoration when all non-keys match Git (including gaps with
-    // internal comments such as `# split` where `only_deleted_spacing` is false) and
-    // every key inside the gap belongs to the restored Git group.
-    if !group_keys.is_empty()
-        && group_keys.iter().all(|cand| {
-            !template.lines.contains_key(cand)
-                && !git.duplicates.contains(cand)
-                && !projected.duplicates.contains(cand)
-        })
-        && template_gap.iter().all(|r| r.key.is_none())
-        && projected.records[projected_start..adjusted_projected_end]
+    // Linear-time group restoration for bulk projection (`project_localisation_variant`),
+    // including mixed groups where `template_gap` contains newly added keys alongside
+    // restored Git keys and comments (e.g. `# split`). Never fires for single-key
+    // `set_localisation_selection` so local ordering of untouched neighbour keys is preserved.
+    if is_bulk_projection && !group_keys.is_empty() {
+        let restorable_group_keys: IndexSet<&str> = group_keys
             .iter()
-            .all(|r| r.key.as_deref().is_none_or(|k| group_key_set.contains(k)))
-    {
-        let mut restored_records: std::collections::HashMap<String, LineRecord> =
-            std::collections::HashMap::new();
-        let mut new_records = Vec::with_capacity(projected.records.len());
-        let mut new_start: Option<usize> = None;
-        let mut new_end: Option<usize> = None;
-        let old_records = std::mem::take(&mut projected.records);
-        for (idx, rec) in old_records.into_iter().enumerate() {
-            if idx == projected_start {
-                new_start = Some(new_records.len());
-            }
-            if idx == adjusted_projected_end {
-                new_end = Some(new_records.len());
-            }
-            if let Some(ref k) = rec.key
-                && group_key_set.contains(k.as_str())
-            {
-                restored_records.insert(k.clone(), rec);
-                continue;
-            }
-            new_records.push(rec);
-        }
-        let new_start = new_start.unwrap_or(new_records.len());
-        let new_end = new_end.unwrap_or(new_records.len());
-        let replacement: Vec<LineRecord> = git_gap
-            .iter()
-            .filter_map(|r| match &r.key {
-                None => Some(r.clone()),
-                Some(k) => restored_records.remove(k),
+            .map(String::as_str)
+            .filter(|cand| {
+                !handled_group_keys.contains(*cand)
+                    && !template.lines.contains_key(*cand)
+                    && !git.duplicates.contains(*cand)
+                    && !template.duplicates.contains(*cand)
+                    && !projected.duplicates.contains(*cand)
+                    && projected.lines.contains_key(*cand)
             })
             .collect();
-        new_records.splice(new_start..new_end, replacement);
-        projected.records = new_records;
-        for group_key in group_keys {
-            handled_group_keys.insert(group_key);
+        if !restorable_group_keys.is_empty() {
+            let mut restored_records: std::collections::HashMap<String, LineRecord> =
+                std::collections::HashMap::with_capacity(restorable_group_keys.len());
+            let mut new_records = Vec::with_capacity(projected.records.len());
+            let mut new_start: Option<usize> = None;
+            let mut new_end: Option<usize> = None;
+            let old_records = std::mem::take(&mut projected.records);
+            for (idx, rec) in old_records.into_iter().enumerate() {
+                if idx == projected_start {
+                    new_start = Some(new_records.len());
+                }
+                if idx == adjusted_projected_end {
+                    new_end = Some(new_records.len());
+                }
+                if let Some(ref k) = rec.key
+                    && restorable_group_keys.contains(k.as_str())
+                {
+                    restored_records.insert(k.clone(), rec);
+                    continue;
+                }
+                new_records.push(rec);
+            }
+            let new_start = new_start.unwrap_or(new_records.len());
+            let new_end = new_end.unwrap_or(new_records.len());
+            let gap_base = &new_records[new_start..new_end];
+            let mut non_key_positions: Vec<usize> = Vec::new();
+            let mut existing_key_positions: std::collections::HashMap<&str, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (pos, rec) in gap_base.iter().enumerate() {
+                if let Some(k) = rec.key.as_deref() {
+                    existing_key_positions.entry(k).or_default().push(pos);
+                } else {
+                    non_key_positions.push(pos);
+                }
+            }
+            let mut insert_before_all: Vec<LineRecord> = Vec::new();
+            let mut insert_after_pos: Vec<Vec<LineRecord>> = vec![Vec::new(); gap_base.len()];
+            let mut cursor: isize = -1;
+            let mut non_key_ordinal = 0usize;
+            let mut existing_key_ordinals: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for rec in git_gap {
+                if let Some(rec_key) = rec.key.as_deref() {
+                    if let Some(restored_rec) = restored_records.remove(rec_key) {
+                        if cursor < 0 {
+                            insert_before_all.push(restored_rec);
+                        } else {
+                            insert_after_pos[cursor as usize].push(restored_rec);
+                        }
+                    } else {
+                        let ordinal = existing_key_ordinals.entry(rec_key).or_insert(0);
+                        let idx = *ordinal;
+                        *ordinal += 1;
+                        if let Some(&pos) = existing_key_positions
+                            .get(rec_key)
+                            .and_then(|list| list.get(idx))
+                        {
+                            cursor = cursor.max(pos as isize);
+                        }
+                    }
+                } else {
+                    if let Some(&pos) = non_key_positions.get(non_key_ordinal) {
+                        cursor = cursor.max(pos as isize);
+                    }
+                    non_key_ordinal += 1;
+                }
+            }
+            let mut final_gap = Vec::with_capacity(gap_base.len() + restorable_group_keys.len());
+            final_gap.extend(insert_before_all);
+            for (pos, rec) in gap_base.iter().enumerate() {
+                final_gap.push(rec.clone());
+                final_gap.append(&mut insert_after_pos[pos]);
+            }
+            new_records.splice(new_start..new_end, final_gap);
+            projected.records = new_records;
+            for group_key in group_keys {
+                handled_group_keys.insert(group_key);
+            }
+            return;
         }
-        return;
     }
 
     let Some(restored_index) = projected
@@ -838,11 +988,9 @@ fn remove_restored_key_placeholder_in_place(
         .position(|rec| rec.key.as_deref() == Some(key))
         .unwrap_or(0);
     let projected_before: isize = before
-        .as_deref()
         .and_then(|b| anchor_index(b, &projected.records))
         .map_or(-1, |p| p as isize);
     let projected_end = after
-        .as_deref()
         .and_then(|a| anchor_index(a, &projected.records))
         .unwrap_or(projected.records.len());
     let mut non_key_positions: Vec<usize> = Vec::new();
@@ -896,7 +1044,15 @@ fn remove_restored_key_placeholder(
     let template = analyse(template_text);
     let mut projected = analyse(projected_text);
     let mut handled = IndexSet::new();
-    remove_restored_key_placeholder_in_place(&git, &template, &mut projected, key, &mut handled);
+    remove_restored_key_placeholder_in_place(
+        &git,
+        &template,
+        &mut projected,
+        key,
+        &mut handled,
+        false,
+        None,
+    );
     render_records(&projected.records)
 }
 
@@ -1268,6 +1424,7 @@ pub fn project_localisation_variant(
     let git_parsed = analyse(git_text);
     let template_parsed = analyse(template);
     let mut projected_parsed = analyse(&projected);
+    let tables = AnchorTables::build(&git_parsed, &template_parsed, &projected_parsed);
     let mut handled_group_keys = IndexSet::new();
     for key in restored_keys {
         remove_restored_key_placeholder_in_place(
@@ -1276,6 +1433,8 @@ pub fn project_localisation_variant(
             &mut projected_parsed,
             key,
             &mut handled_group_keys,
+            true,
+            Some(&tables),
         );
     }
     render_records(&projected_parsed.records)
@@ -1786,5 +1945,106 @@ mod stage3e2_perf_tests {
             elapsed.as_secs() < 5,
             "restoring 2400 keys with an internal comment must run in linear time, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn single_key_selection_preserves_local_neighbour_order() {
+        let git_text = [
+            "l_russian:",
+            " P:0 \"P\"",
+            " A:0 \"A\"",
+            " # split",
+            " B:0 \"B\"",
+            " C:0 \"C\"",
+            " Q:0 \"Q\"",
+        ]
+        .join("\n");
+        let shared_text = ["l_russian:", " P:0 \"P\"", " # split", " Q:0 \"Q\""].join("\n");
+        let local_text = [
+            "l_russian:",
+            " P:0 \"P\"",
+            " # split",
+            " C:0 \"C\"",
+            " B:0 \"B\"",
+            " Q:0 \"Q\"",
+        ]
+        .join("\n");
+
+        // Excluding `key:A` restores `A` before `# split`, while preserving local `C, B` order.
+        let next = set_localisation_selection(&git_text, &shared_text, &local_text, "key:A", false)
+            .unwrap();
+        let expected = [
+            "l_russian:",
+            " P:0 \"P\"",
+            " A:0 \"A\"",
+            " # split",
+            " C:0 \"C\"",
+            " B:0 \"B\"",
+            " Q:0 \"Q\"",
+        ]
+        .join("\n");
+        assert_eq!(
+            next, expected,
+            "single-key set_localisation_selection must not reorder untouched local neighbours C, B"
+        );
+    }
+
+    #[test]
+    fn restores_mixed_group_with_added_template_key_and_long_tail_in_linear_time() {
+        let mut git_lines = vec![
+            "l_russian:".to_owned(),
+            " anchor_before:0 \"Before\"".to_owned(),
+        ];
+        for i in 0..1000 {
+            git_lines.push(format!(" k_a_{i:04}:0 \"ValA {i}\""));
+        }
+        git_lines.push(" # split comment".to_owned());
+        for i in 0..1000 {
+            git_lines.push(format!(" k_b_{i:04}:0 \"ValB {i}\""));
+        }
+        git_lines.push(" anchor_after:0 \"After\"".to_owned());
+        for i in 0..2500 {
+            git_lines.push(format!(" tail_{i:04}:0 \"Tail {i}\""));
+        }
+        let git_text = git_lines.join("\n");
+
+        // Template deletes all 2000 keys in the gap, keeps `# split comment`, AND adds a new key inside the gap.
+        let mut template_lines = vec![
+            "l_russian:".to_owned(),
+            " anchor_before:0 \"Before\"".to_owned(),
+            " # split comment".to_owned(),
+            " added_in_gap:0 \"Added\"".to_owned(),
+            " anchor_after:0 \"After\"".to_owned(),
+        ];
+        for i in 0..2500 {
+            template_lines.push(format!(" tail_{i:04}:0 \"Tail {i}\""));
+        }
+        let template_text = template_lines.join("\n");
+
+        let mut variant = LocalisationVariant::new();
+        variant.insert(FILE_STRUCTURE_KEY.to_owned(), Some(template_text));
+        variant.insert(
+            "added_in_gap".to_owned(),
+            Some(" added_in_gap:0 \"Added\"".to_owned()),
+        );
+
+        let started = Instant::now();
+        let projected = project_localisation_variant(&git_text, Some(&variant));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed.as_secs() < 3,
+            "mixed group with added key and long tail must complete in linear time, took {elapsed:?}"
+        );
+        let pos_a0 = projected.find("k_a_0000").unwrap();
+        let pos_a999 = projected.find("k_a_0999").unwrap();
+        let pos_split = projected.find("# split comment").unwrap();
+        let pos_b0 = projected.find("k_b_0000").unwrap();
+        let pos_b999 = projected.find("k_b_0999").unwrap();
+        let pos_added = projected.find("added_in_gap").unwrap();
+        let pos_after = projected.find("anchor_after").unwrap();
+        assert!(pos_a0 < pos_a999 && pos_a999 < pos_split);
+        assert!(pos_split < pos_b0 && pos_b0 < pos_b999);
+        assert!(pos_added < pos_after);
     }
 }

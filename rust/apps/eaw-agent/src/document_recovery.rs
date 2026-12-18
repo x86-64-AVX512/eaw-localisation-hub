@@ -57,6 +57,29 @@ pub(crate) fn legacy_repo_candidates(repo: &Path) -> Vec<String> {
     out
 }
 
+pub(crate) fn legacy_server_candidates(server: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !candidate.is_empty() && !out.iter().any(|existing| existing == &candidate) {
+            out.push(candidate);
+        }
+    };
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    push_unique(trimmed.to_owned());
+    let without_slash = trimmed.trim_end_matches('/');
+    push_unique(without_slash.to_owned());
+    push_unique(format!("{without_slash}/"));
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        let canonical = parsed.as_str();
+        push_unique(canonical.to_owned());
+        push_unique(canonical.trim_end_matches('/').to_owned());
+    }
+    out
+}
+
 pub(crate) fn legacy_update_filename(
     repo_candidate: &str,
     server: &str,
@@ -80,6 +103,25 @@ pub(crate) fn has_pending_update(state: &Path, repo: &Path, workspace: &str) -> 
     })
 }
 
+pub(crate) struct LoadedPendingUpdates {
+    pub updates: Vec<Vec<u8>>,
+    pub sources: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+pub(crate) enum PersistError {
+    Oversized(String),
+    Io(String),
+}
+
+impl std::fmt::Display for PersistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Oversized(msg) | Self::Io(msg) => f.write_str(msg),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PendingUpdate {
     native_path: PathBuf,
@@ -101,20 +143,30 @@ impl PendingUpdate {
         ));
         let native_path = state.join(DIRECTORY).join(format!("{prefix}-{id}.update"));
         let legacy_dir = state.join(LEGACY_DIRECTORY);
-        let legacy_paths = legacy_repo_candidates(repo)
-            .into_iter()
-            .map(|candidate| legacy_dir.join(legacy_update_filename(&candidate, server, document)))
-            .collect();
+        let mut legacy_paths = Vec::new();
+        for repo_cand in legacy_repo_candidates(repo) {
+            for srv_cand in legacy_server_candidates(server) {
+                let candidate =
+                    legacy_dir.join(legacy_update_filename(&repo_cand, &srv_cand, document));
+                if !legacy_paths.contains(&candidate) {
+                    legacy_paths.push(candidate);
+                }
+            }
+        }
         Self {
             native_path,
             legacy_paths,
         }
     }
 
-    pub(crate) async fn read(&self) -> Result<Option<Vec<u8>>, String> {
+    /// Reads ALL existing native and legacy pending CRDT updates so unconfirmed edits
+    /// from both Rust and JS clients can be merged commutatively without losing either.
+    pub(crate) async fn read_all(&self) -> Result<LoadedPendingUpdates, String> {
         let native_path = self.native_path.clone();
         let legacy_paths = self.legacy_paths.clone();
         tokio::task::spawn_blocking(move || {
+            let mut updates = Vec::new();
+            let mut sources = Vec::new();
             for path in std::iter::once(native_path).chain(legacy_paths) {
                 let file = match File::open(&path) {
                     Ok(file) => file,
@@ -128,29 +180,40 @@ impl PendingUpdate {
                 if bytes.len() > MAX_MESSAGE_BYTES {
                     return Err("Сохранённый CRDT-апдейт превышает лимит.".into());
                 }
-                return Ok(Some(bytes));
+                updates.push(bytes);
+                sources.push(path);
             }
-            Ok(None)
+            Ok(LoadedPendingUpdates { updates, sources })
         })
         .await
         .map_err(|error| error.to_string())?
     }
 
-    pub(crate) async fn save(&self, bytes: Vec<u8>) -> Result<(), String> {
+    pub(crate) async fn save(&self, bytes: Vec<u8>) -> Result<(), PersistError> {
         if bytes.len() > MAX_MESSAGE_BYTES {
-            return Err("CRDT-апдейт для восстановления превышает лимит.".into());
+            return Err(PersistError::Oversized(
+                "CRDT-апдейт для восстановления превышает лимит (12 МиБ).".into(),
+            ));
         }
         let path = self.native_path.clone();
         tokio::task::spawn_blocking(move || save_atomic(&path, &bytes))
             .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())
+            .map_err(|error| PersistError::Io(error.to_string()))?
+            .map_err(|error| PersistError::Io(error.to_string()))
     }
 
-    pub(crate) async fn clear(&self) -> Result<(), String> {
+    /// Deletes ONLY the native recovery file and the exact legacy paths that were
+    /// actually loaded and confirmed by `sync-flushed`, preserving any untouched files.
+    pub(crate) async fn clear_confirmed(&self, loaded_sources: &[PathBuf]) -> Result<(), String> {
+        let mut to_remove = vec![self.native_path.clone()];
+        for src in loaded_sources {
+            if !to_remove.contains(src) {
+                to_remove.push(src.clone());
+            }
+        }
         let mut first_error = None;
-        for path in std::iter::once(&self.native_path).chain(self.legacy_paths.iter()) {
-            match tokio::fs::remove_file(path).await {
+        for path in to_remove {
+            match tokio::fs::remove_file(&path).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -166,21 +229,35 @@ impl PendingUpdate {
         }
     }
 
-    /// Moves oversized recovery files aside (`.oversized.bak`) so the room does not
+    /// Moves oversized recovery files aside (`.oversized-*.bak`) so the room does not
     /// enter an infinite reconnect loop while preserving the user's raw bytes on disk.
-    pub(crate) async fn quarantine_oversized(&self) -> Result<(), String> {
-        let paths: Vec<PathBuf> = std::iter::once(self.native_path.clone())
-            .chain(self.legacy_paths.iter().cloned())
-            .collect();
+    /// Reports actual backup paths and fails if a file could not be moved aside.
+    pub(crate) async fn quarantine_oversized(
+        &self,
+        loaded_sources: &[PathBuf],
+    ) -> Result<Vec<PathBuf>, String> {
+        let mut paths = vec![self.native_path.clone()];
+        for src in loaded_sources {
+            if !paths.contains(src) {
+                paths.push(src.clone());
+            }
+        }
         tokio::task::spawn_blocking(move || {
+            let mut moved = Vec::new();
             for path in paths {
                 if !path.is_file() {
                     continue;
                 }
                 let backup = path.with_extension(format!("oversized-{}.bak", Uuid::new_v4()));
-                let _ = fs::rename(&path, &backup);
+                fs::rename(&path, &backup).map_err(|err| {
+                    format!(
+                        "Не удалось перенести превышающий лимит файл {}: {err}",
+                        path.display()
+                    )
+                })?;
+                moved.push(backup);
             }
-            Ok(())
+            Ok(moved)
         })
         .await
         .map_err(|error| error.to_string())?

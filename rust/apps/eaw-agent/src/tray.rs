@@ -1,7 +1,10 @@
 //! Native tray controller. The shell thread never performs HTTP or waits for
 //! an Agent process. The panel adapter can be replaced independently in 3C.
 use crate::{
-    desktop_commands::{self, CREATE_NO_WINDOW, RegisteredAgent, Result, UPDATE_STOPPING_EVENT},
+    desktop_commands::{
+        self, AGENT_START_GATE_MUTEX, CREATE_NO_WINDOW, RegisteredAgent, Result,
+        UPDATE_STOPPING_EVENT,
+    },
     review_launcher::live_session,
 };
 use eaw_core::ui_language::{UiCatalog, UiLanguage};
@@ -368,17 +371,35 @@ async fn run_worker<RunAction, ActionFut, RunExit, ExitFut>(
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    let start = match args {
-        [] => false,
-        [a] if a == "--start" => true,
+    let (start, ensure_running) = match args {
+        [] => (false, false),
+        [a] if a == "--start" => (true, false),
+        [a] if a == "--ensure-running" => (false, true),
         [a, b] if a == "--autostart" && matches!(b.as_str(), "on" | "off") => {
             tray::set_autostart(b == "on")?;
             return Ok(());
         }
-        _ => return Err("Usage: eaw-agent tray [--start | --autostart on|off]".into()),
+        _ => {
+            return Err(
+                "Usage: eaw-agent tray [--start | --ensure-running | --autostart on|off]".into(),
+            );
+        }
     };
     tray::detach_private_console();
+    // Serialize tray startup with the client updater's stop phase so closing Control Panel
+    // with KeepInTray enabled can never respawn the tray after the updater closed it.
+    {
+        let Some(_gate) = MutexGuard::acquire_timeout(AGENT_START_GATE_MUTEX, 5_000)? else {
+            return Ok(());
+        };
+        if NamedEvent::is_open_and_signaled(UPDATE_STOPPING_EVENT) {
+            return Ok(());
+        }
+    }
     let Some(_guard) = MutexGuard::acquire(r"Local\EaWHubNativeTray")? else {
+        if ensure_running {
+            return Ok(());
+        }
         for _ in 0..40 {
             if tray::activate_existing().is_ok() {
                 return Ok(());
@@ -387,6 +408,11 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         return Err("Cannot activate tray".into());
     };
+    // Re-check update flag after acquiring the singleton mutex in case an update began
+    // concurrently before our tray window was registered.
+    if NamedEvent::is_open_and_signaled(UPDATE_STOPPING_EVENT) {
+        return Ok(());
+    }
     let state = eaw_win::local_data_dir()?;
     let lang = match eaw_win::UiLanguage::load(Some(&state)) {
         eaw_win::UiLanguage::Russian => UiLanguage::Ru,

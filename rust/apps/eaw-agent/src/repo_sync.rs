@@ -309,16 +309,21 @@ pub fn has_pending_workspace_recovery_for_server(
         return false;
     };
     let repo_candidates = crate::document_recovery::legacy_repo_candidates(repo);
+    let server_candidates: Vec<String> = server
+        .map(crate::document_recovery::legacy_server_candidates)
+        .unwrap_or_default();
     raw.split('\0').any(|rel| {
         if !is_tracked_relative_path(rel) {
             return false;
         }
         let doc_id = format!("{workspace}:{rel}");
-        if let Some(srv) = server
+        if !server_candidates.is_empty()
             && repo_candidates.iter().any(|candidate| {
-                names.contains(&crate::document_recovery::legacy_update_filename(
-                    candidate, srv, &doc_id,
-                ))
+                server_candidates.iter().any(|srv| {
+                    names.contains(&crate::document_recovery::legacy_update_filename(
+                        candidate, srv, &doc_id,
+                    ))
+                })
             })
         {
             return true;

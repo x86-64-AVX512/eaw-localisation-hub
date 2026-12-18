@@ -300,11 +300,17 @@ async fn run(mut options: AgentOptions) -> Result<(), String> {
         }
     });
     let checkout_hub = Arc::clone(&hub);
-    let sync_task = tokio::spawn(async move {
+    let checkout_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
             tick.tick().await;
             checkout_hub.refresh_checkout().await;
+        }
+    });
+    let sync_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tick.tick().await;
             let _ = sync.tick().await;
         }
     });
@@ -331,8 +337,10 @@ async fn run(mut options: AgentOptions) -> Result<(), String> {
     hub.begin_shutdown();
     let _ = stop_session.send(true);
     account_task.abort();
+    checkout_task.abort();
     sync_task.abort();
     let _ = account_task.await;
+    let _ = checkout_task.await;
     let _ = sync_task.await;
     let _ = session_task.await;
     server.close().await;

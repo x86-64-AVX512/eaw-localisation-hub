@@ -1029,14 +1029,20 @@ async fn disk_merge_aborts_stale_apply_when_file_changes_while_waiting_on_checko
     // receive_disk_merge reads external_v1 BEFORE the gate, then parks awaiting document_write().
     let batch_permit = hub.checkout_gate().batch_write().await.unwrap();
     send_merge_result.notify_one();
-    // Wait until `receive_disk_merge` sends the first `externalConflictReset` (just before awaiting CheckoutGate).
-    let _ = recv_json_matching(&mut ws, |v| v["type"] == "externalConflictReset").await;
+    // Wait until `receive_disk_merge` sends the first disk `externalConflictReset` (just before awaiting CheckoutGate).
+    let _ = recv_json_matching(&mut ws, |v| {
+        v["type"] == "externalConflictReset" && v["source"] == "disk"
+    })
+    .await;
     // Now overwrite the file on disk (as batch replacement would) while still holding CheckoutGate!
     write_bom_file(&file, external_v2);
     drop(batch_permit);
 
-    // Wait for the post-gate stale-detection `externalConflictReset`.
-    let _ = recv_json_matching(&mut ws, |v| v["type"] == "externalConflictReset").await;
+    // Wait for the post-gate stale-detection disk `externalConflictReset`.
+    let _ = recv_json_matching(&mut ws, |v| {
+        v["type"] == "externalConflictReset" && v["source"] == "disk"
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(
         projection_set_count.load(Ordering::Acquire),
@@ -1200,23 +1206,38 @@ async fn batch_replace_rejects_branch_switch_on_same_commit_sha() {
     .await
     .unwrap();
 
-    let preview = preview_key_replacements(
-        &repo,
-        "k1:0 \"Updated\"",
-        ReplacementLanguage::Russian,
-        ReplacementMode::Classic,
-    )
-    .unwrap();
-    assert!(preview.errors.is_empty());
+    let client = reqwest::Client::new();
+    let preview_resp: Value = client
+        .post(format!(
+            "http://127.0.0.1:{}/api/key-replacements/preview",
+            server.port
+        ))
+        .bearer_auth(&server.token)
+        .json(&json!({
+            "language": "russian",
+            "mode": "classic",
+            "input": "k1:0 \"Updated\"",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(preview_resp["errors"].as_array().unwrap().is_empty());
 
-    // Switch Git checkout to `other-branch` (SAME commit SHA as `main`!).
+    // Switch Git checkout to `other-branch` (SAME commit SHA as `main`!) AND let AgentHub
+    // complete its workspace transition to `other-branch`. The stale preview from `main`
+    // MUST STILL be rejected because preview file hashes are bound to `(branch, head)`.
     git_ok(&repo, &["checkout", "other-branch"]);
     assert_eq!(
         git_ok(&repo, &["rev-parse", "HEAD"]),
         git_ok(&repo, &["rev-parse", "main"])
     );
+    hub.refresh_checkout().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    hub.refresh_checkout().await;
 
-    let client = reqwest::Client::new();
     let resp = client
         .post(format!(
             "http://127.0.0.1:{}/api/key-replacements/apply",
@@ -1227,7 +1248,7 @@ async fn batch_replace_rejects_branch_switch_on_same_commit_sha() {
             "language": "russian",
             "mode": "classic",
             "input": "k1:0 \"Updated\"",
-            "files": preview.files,
+            "files": preview_resp["files"],
         }))
         .send()
         .await
@@ -1235,7 +1256,7 @@ async fn batch_replace_rejects_branch_switch_on_same_commit_sha() {
     assert_eq!(
         resp.status(),
         StatusCode::CONFLICT,
-        "batch apply must fail when branch changed even on the same commit SHA"
+        "batch apply must fail when branch changed even on the same commit SHA and after workspace transition"
     );
     assert!(fs::read_to_string(&file).unwrap().contains("\"Old\""));
 

@@ -517,10 +517,10 @@ impl AgentHub {
     /// Re-reads the stored Windows Credential Manager token (when enabled), invalidates
     /// active rooms/grants/session-watcher if the token changed or was removed, and
     /// refreshes the signed-in identity against `/api/auth/me`.
-    pub async fn reload_review_credential(&self) -> Result<(), String> {
+    async fn reload_review_credential_inner(&self) -> Result<(), (bool, String)> {
         let _reload = self.0.reload_lock.lock().await;
         if self.0.gate.is_closing() {
-            return Err("Desktop Agent останавливается.".into());
+            return Err((false, "Desktop Agent останавливается.".into()));
         }
         if let Some(reader) = self.0.token_reader.clone() {
             let server = self.options().server.clone();
@@ -529,9 +529,10 @@ impl AgentHub {
             }
             let next_token = tokio::task::spawn_blocking(move || reader(&server))
                 .await
-                .map_err(|error| error.to_string())??;
+                .map_err(|error| (true, error.to_string()))?
+                .map_err(|error| (true, error))?;
             if self.0.gate.is_closing() {
-                return Err("Desktop Agent останавливается.".into());
+                return Err((false, "Desktop Agent останавливается.".into()));
             }
             let mut state = self.0.state.lock().expect("hub state");
             if state.token.as_str() != next_token.as_str() {
@@ -553,16 +554,22 @@ impl AgentHub {
         }
         if self.token().is_empty() {
             self.reject_session();
-            return Err(crate::session::REVIEW_LOGIN_REQUIRED.into());
+            return Err((false, crate::session::REVIEW_LOGIN_REQUIRED.into()));
         }
-        self.refresh_account().await
+        self.refresh_account().await.map_err(|e| (false, e))
     }
 
-    /// Periodic 15s account check matching JS `agent-hub.mjs`: re-reads Credential Manager
-    /// at most once per 60s when access is currently denied, otherwise refreshes `/api/auth/me`.
+    pub async fn reload_review_credential(&self) -> Result<(), String> {
+        self.reload_review_credential_inner()
+            .await
+            .map_err(|(_, msg)| msg)
+    }
+
+    /// Periodic 15s account check: re-reads Credential Manager at least once per 60s
+    /// (even when access is currently allowed so missed notifications self-heal),
+    /// otherwise refreshes `/api/auth/me`.
     pub async fn periodic_account_refresh(&self) -> Result<(), String> {
         let should_reload = self.0.token_reader.is_some()
-            && self.review_access_denied()
             && self
                 .0
                 .state
@@ -636,9 +643,27 @@ impl AgentHub {
         method: Method,
         body: Option<String>,
     ) -> Result<Value, String> {
-        let (revision, token) = {
+        let revision = self.revision();
+        self.request_for_revision(revision, route, method, body)
+            .await
+    }
+
+    /// Sends an authenticated Hub HTTP request pinned to `expected_revision`, checking
+    /// revision atomically with token retrieval so an in-flight operation started under
+    /// account A can never execute under account B after a live account switch.
+    pub(crate) async fn request_for_revision(
+        &self,
+        expected_revision: u64,
+        route: &str,
+        method: Method,
+        body: Option<String>,
+    ) -> Result<Value, String> {
+        let token = {
             let state = self.0.state.lock().expect("hub state");
-            (state.revision, state.token.clone())
+            if state.revision != expected_revision {
+                return Err("Сессия Hub изменилась.".into());
+            }
+            state.token.clone()
         };
         let timeout_ms = (method != Method::GET).then_some(40_000);
         let result = request_agent_json(
@@ -654,7 +679,7 @@ impl AgentHub {
             },
         )
         .await;
-        if revision != self.revision() {
+        if expected_revision != self.revision() {
             return Err("Сессия Hub изменилась.".into());
         }
         result.map_err(|error| {
@@ -669,7 +694,7 @@ impl AgentHub {
                 )
             ) || (route == "/api/auth/me" && matches!(error.status, Some(401 | 403)))
             {
-                self.reject_session_if_revision(revision);
+                self.reject_session_if_revision(expected_revision);
             }
             error.message
         })
@@ -965,13 +990,16 @@ impl ReviewHubBackend for AgentHub {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async {
-            let result = self.reload_review_credential().await;
-            if self.review_access_denied() {
-                Err(result
-                    .err()
-                    .unwrap_or_else(|| crate::session::REVIEW_LOGIN_REQUIRED.into()))
-            } else {
-                Ok(())
+            match self.reload_review_credential_inner().await {
+                Ok(()) => Ok(()),
+                Err((true, msg)) => Err(msg),
+                Err((false, msg)) => {
+                    if self.review_access_denied() {
+                        Err(msg)
+                    } else {
+                        Ok(())
+                    }
+                }
             }
         })
     }

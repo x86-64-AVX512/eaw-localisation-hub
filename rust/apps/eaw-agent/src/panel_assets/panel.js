@@ -113,6 +113,8 @@ const I18N = {
     gitNextSoon: 'Следующая: скоро…',
     gitStartAgentHint: 'Запустите Agent для отслеживания ветки Git.',
     gitPickRepoHint: 'Выберите корректный репозиторий EaW.',
+    gitRepoMismatch:
+      'Путь к репозиторию был изменён и ещё не сохранён. Сначала нажмите «Сохранить настройки» на вкладке «Agent и настройки», чтобы загрузить настройки Git для нового репозитория.',
     passwordMismatch: 'Пароль и подтверждение пароля не совпадают.',
     revoke: 'Отозвать',
     noGrants: 'Активных токенов CLI нет.',
@@ -282,6 +284,8 @@ const I18N = {
     gitNextSoon: 'Next: soon…',
     gitStartAgentHint: 'Start Agent to track the Git branch.',
     gitPickRepoHint: 'Select a valid EaW repository.',
+    gitRepoMismatch:
+      'The repository path was changed and has not been saved yet. Click "Save settings" on the "Agent & Settings" tab first so Git settings load for the new repository.',
     passwordMismatch: 'Password and confirmation do not match.',
     revoke: 'Revoke',
     noGrants: 'No active CLI grants.',
@@ -1119,7 +1123,8 @@ function wireEvents() {
       if (epoch !== sensitiveEpoch) return;
       document.getElementById('acc-password').value = '';
       showAccountUser(res);
-      setBanner(t('login'), 'ok');
+      const syncWarn = res?.data?.agentSyncWarning || res?.agentSyncWarning;
+      setBanner(syncWarn ? `${t('login')}: ${syncWarn}` : t('login'), syncWarn ? 'warn' : 'ok');
       await refreshState(true);
     } catch (err) {
       if (epoch === sensitiveEpoch) setBanner(err.message, 'error');
@@ -1155,7 +1160,11 @@ function wireEvents() {
       document.getElementById('acc-password-confirm').value = '';
       document.getElementById('acc-code').value = '';
       showAccountUser(res);
-      setBanner(t('redeemInvite'), 'ok');
+      const syncWarn = res?.data?.agentSyncWarning || res?.agentSyncWarning;
+      setBanner(
+        syncWarn ? `${t('redeemInvite')}: ${syncWarn}` : t('redeemInvite'),
+        syncWarn ? 'warn' : 'ok',
+      );
       await refreshState(true);
     } catch (err) {
       if (epoch === sensitiveEpoch) setBanner(err.message, 'error');
@@ -1191,7 +1200,11 @@ function wireEvents() {
       document.getElementById('acc-password-confirm').value = '';
       document.getElementById('acc-code').value = '';
       showAccountUser(res);
-      setBanner(t('recoverPassword'), 'ok');
+      const syncWarn = res?.data?.agentSyncWarning || res?.agentSyncWarning;
+      setBanner(
+        syncWarn ? `${t('recoverPassword')}: ${syncWarn}` : t('recoverPassword'),
+        syncWarn ? 'warn' : 'ok',
+      );
       await refreshState(true);
     } catch (err) {
       if (epoch === sensitiveEpoch) setBanner(err.message, 'error');
@@ -1271,12 +1284,13 @@ function wireEvents() {
     accountOpInFlight = true;
     setAccountButtonsDisabled(true);
     try {
-      await api('/api/panel/account/logout', {
+      const res = await api('/api/panel/account/logout', {
         method: 'POST',
         body: { server: document.getElementById('cfg-server').value.trim() },
       });
       clearSensitiveAccountState();
-      setBanner(t('logout'), 'ok');
+      const syncWarn = res?.data?.agentSyncWarning || res?.agentSyncWarning;
+      setBanner(syncWarn ? `${t('logout')}: ${syncWarn}` : t('logout'), syncWarn ? 'warn' : 'ok');
       await refreshState(true);
       await runHealthCheck();
     } catch (err) {
@@ -1289,11 +1303,17 @@ function wireEvents() {
 
   // Git Sync settings tab
   document.getElementById('btn-git-save').addEventListener('click', async () => {
+    const typedRepo = document.getElementById('cfg-repo').value.trim();
+    const savedRepo = (hydratedGitRepo || currentState?.config?.Repo || '').trim().toLowerCase();
+    if (!typedRepo || !savedRepo || typedRepo.toLowerCase() !== savedRepo) {
+      setBanner(t('gitRepoMismatch'), 'warn');
+      return;
+    }
     try {
       await api('/api/panel/git-sync/settings', {
         method: 'POST',
         body: {
-          repo: document.getElementById('cfg-repo').value.trim(),
+          repo: typedRepo,
           autoFetch: document.getElementById('git-autofetch').checked,
           autoPull: document.getElementById('git-autopull').checked,
           intervalMinutes: Number(document.getElementById('git-interval').value),

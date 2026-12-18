@@ -51,7 +51,8 @@ use crate::localisation::analysis::inspect_localisation_file;
 use crate::localisation::audit::{audit_cache_key, audit_pair, read_audit_pair};
 use crate::localisation::key_index::{KeyIndexState, LocalisationKeyIndex};
 use crate::localisation::replace_workflow::{
-    ExpectedFileHash, apply_key_replacements_checked, preview_key_replacements,
+    ExpectedFileHash, apply_key_replacements_bound, bind_preview_file_hash,
+    preview_key_replacements,
 };
 use crate::repo_sync::{RepositorySnapshot, RepositorySyncService};
 use crate::review_host::{
@@ -1449,14 +1450,43 @@ async fn handle_authenticated_api(
         if let Err(e) = state.backend.assert_canonical_git_head().await {
             return json_response(StatusCode::BAD_REQUEST, port, &json!({ "error": e }));
         }
+        let repo_snap_before = repo.clone();
+        let snap_before = match tokio::task::spawn_blocking(move || {
+            crate::repo_sync::repository_snapshot(&repo_snap_before)
+        })
+        .await
+        {
+            Ok(Ok(snap)) => snap,
+            Ok(Err(e)) => {
+                return json_response(StatusCode::BAD_REQUEST, port, &json!({ "error": e }));
+            }
+            Err(e) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    port,
+                    &json!({ "error": e.to_string() }),
+                );
+            }
+        };
         let input = parsed
             .get("input")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
         let repo_clone = repo.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            preview_key_replacements(&repo_clone, &input, lang, mode)
+        let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let mut preview = preview_key_replacements(&repo_clone, &input, lang, mode)?;
+            let snap_after = crate::repo_sync::repository_snapshot(&repo_clone)?;
+            if snap_after.branch != snap_before.branch || snap_after.head != snap_before.head {
+                return Err(
+                    "Текущая Git-ветка или коммит изменились во время предпросмотра.".to_owned(),
+                );
+            }
+            for file in &mut preview.files {
+                file.hash =
+                    bind_preview_file_hash(&snap_after.branch, &snap_after.head, &file.hash);
+            }
+            Ok(preview)
         })
         .await;
         return match res {
@@ -1471,8 +1501,9 @@ async fn handle_authenticated_api(
     }
 
     if pathname == "/api/key-replacements/apply" && method == Method::POST {
-        // Read & validate body BEFORE checking session roles and canonical HEAD
-        // so authorization is bound to the live state right before disk writes.
+        // Pin session revision upon accepting the request so an account switch while
+        // reading the body or waiting on CheckoutGate cannot run account A's apply as account B.
+        let verified_session_rev = state.backend.session_revision();
         let parsed = match read_json_body(
             body,
             MAX_KEY_REPLACEMENT_REQUEST_BYTES,
@@ -1507,11 +1538,13 @@ async fn handle_authenticated_api(
         if state.closing.load(Ordering::Acquire) {
             return status_only(StatusCode::SERVICE_UNAVAILABLE);
         }
-        if state.backend.review_access_denied() {
+        if state.backend.review_access_denied()
+            || state.backend.session_revision() != verified_session_rev
+        {
             return json_response(
                 StatusCode::UNAUTHORIZED,
                 port,
-                &json!({ "error": "Требуется подтверждённая сессия Hub." }),
+                &json!({ "error": "Сессия Hub изменилась; повторите операцию." }),
             );
         }
         let Some(roles) = state.backend.actor_roles() else {
@@ -1521,11 +1554,19 @@ async fn handle_authenticated_api(
                 &json!({ "error": "Требуется подтверждённая сессия Hub." }),
             );
         };
-        let verified_session_rev = state.backend.session_revision();
         let canonical_head = match state.backend.assert_canonical_git_head().await {
             Ok(head) => head,
             Err(e) => return json_response(StatusCode::CONFLICT, port, &json!({ "error": e })),
         };
+        if state.backend.review_access_denied()
+            || state.backend.session_revision() != verified_session_rev
+        {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                port,
+                &json!({ "error": "Сессия Hub изменилась; повторите операцию." }),
+            );
+        }
         let repo_for_snap = repo.clone();
         let verified_snapshot = match tokio::task::spawn_blocking(move || {
             crate::repo_sync::repository_snapshot(&repo_for_snap)
@@ -1576,16 +1617,19 @@ async fn handle_authenticated_api(
         let repo_clone = repo.clone();
         let commit_state = Arc::clone(state);
         let branch_for_commit = verified_branch.clone();
+        let branch_for_bind = verified_branch.clone();
+        let head_for_bind = verified_head.clone();
         let res = tokio::task::spawn_blocking(move || {
             let _sync_write_guard = sync_write_guard;
             let repo_for_check = repo_clone.clone();
-            apply_key_replacements_checked(
+            apply_key_replacements_bound(
                 &repo_clone,
                 &roles,
                 &input,
                 &expected_files,
                 lang,
                 mode,
+                Some((&branch_for_bind, &head_for_bind)),
                 move |_canonical_rel| {
                     let current = crate::repo_sync::repository_snapshot(&repo_for_check)?;
                     if current.branch != verified_branch || current.head != verified_head {

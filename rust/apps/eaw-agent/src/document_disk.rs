@@ -30,6 +30,11 @@ impl std::fmt::Display for MaterialiseError {
     }
 }
 
+pub(crate) struct SavedBase {
+    pub text: String,
+    pub head: Option<String>,
+}
+
 pub(crate) struct DocumentDisk {
     repo: PathBuf,
     path: PathBuf,
@@ -70,7 +75,7 @@ impl DocumentDisk {
         }
     }
 
-    pub(crate) async fn saved_base(&self) -> Option<String> {
+    pub(crate) async fn saved_base(&self) -> Option<SavedBase> {
         let value = self
             .read_metadata(
                 &self.snapshot_path,
@@ -84,9 +89,14 @@ impl DocumentDisk {
         if text.len() as u64 > MAX_TRACKED_TEXT_BYTES {
             return None;
         }
-        Some(normalise_line_endings(without_utf8_bom(
-            std::str::from_utf8(&text).ok()?,
-        )))
+        let head = value["head"]
+            .as_str()
+            .filter(|h| !h.is_empty())
+            .map(str::to_owned);
+        Some(SavedBase {
+            text: normalise_line_endings(without_utf8_bom(std::str::from_utf8(&text).ok()?)),
+            head,
+        })
     }
 
     pub(crate) async fn git_mode(&self) -> bool {
@@ -131,7 +141,11 @@ impl DocumentDisk {
         .map_err(|error| error.to_string())?
     }
 
-    pub(crate) async fn save_base_snapshot(&self, text: String) -> Result<(), String> {
+    pub(crate) async fn save_base_snapshot(
+        &self,
+        text: String,
+        head: String,
+    ) -> Result<(), String> {
         let repo = self.repo.clone();
         let relative = self.relative.clone();
         let snapshot_path = self.snapshot_path.clone();
@@ -141,6 +155,7 @@ impl DocumentDisk {
                 "schema": 1,
                 "repository": repo,
                 "workspace": workspace,
+                "head": head,
                 "relativePath": relative,
                 "savedAt": crate::format_utc_iso(std::time::SystemTime::now()),
                 "textBase64": STANDARD.encode(text),
@@ -220,8 +235,15 @@ impl DocumentDisk {
                 TrackedFsError::ExternalChange(msg) => MaterialiseError::ExternalChange(msg),
                 other => MaterialiseError::Other(other.to_string()),
             })?;
-            let snapshot = json!({"schema":1,"repository":repo,"workspace":workspace,"relativePath":relative,
-                "savedAt":crate::format_utc_iso(std::time::SystemTime::now()), "textBase64":STANDARD.encode(text)});
+            let snapshot = json!({
+                "schema": 1,
+                "repository": repo,
+                "workspace": workspace,
+                "head": checkout_head,
+                "relativePath": relative,
+                "savedAt": crate::format_utc_iso(std::time::SystemTime::now()),
+                "textBase64": STANDARD.encode(text),
+            });
             save_atomic(&snapshot_path, snapshot.to_string().as_bytes())
                 .map_err(|error| MaterialiseError::Other(error.to_string()))
         })

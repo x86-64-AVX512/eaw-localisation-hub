@@ -7,8 +7,8 @@ use eaw_core::constants::{DISPLAY_VERSION, PROTOCOL_VERSION};
 use serde_json::{Value, json};
 
 use crate::deployment_core::{
-    DeploymentRequest, RemoteDeploymentParams, create_server_payload, deployment_id,
-    remote_deployment_command, remote_inspection_command, shell_quote,
+    DeploymentRequest, REMOTE_UPLOAD_DIR, RemoteDeploymentParams, create_server_payload,
+    deployment_id, remote_deployment_command, remote_inspection_command, shell_quote,
 };
 use crate::ssh_client::{DEPLOY_EXEC_TIMEOUT, SshConnection};
 
@@ -74,7 +74,7 @@ where
     );
     let payload = create_server_payload(project_root, DISPLAY_VERSION)?;
     let release_id = deployment_id(DISPLAY_VERSION, SystemTime::now())?;
-    let upload_path = format!("/tmp/eaw-hub-{release_id}.tar.gz");
+    let upload_path = format!("{REMOTE_UPLOAD_DIR}/eaw-hub-{release_id}.tar.gz");
 
     emit(
         "progress",
@@ -84,6 +84,17 @@ where
     let fingerprint = conn.fingerprint.clone();
 
     emit("progress", json!({ "message": "Загрузка пакета на VPS…" }));
+    let mkdir_cmd = format!(
+        "mkdir -p -- {dir} && chmod 700 -- {dir}",
+        dir = shell_quote(REMOTE_UPLOAD_DIR)
+    );
+    if let Err(err) = conn
+        .execute_with_timeout(&mkdir_cmd, Duration::from_secs(10), |_, _| {})
+        .await
+    {
+        conn.close().await;
+        return Err(err);
+    }
     if let Err(err) = conn.upload(&payload.archive_path, &upload_path).await {
         let rm_cmd = format!("rm -f -- {}", shell_quote(&upload_path));
         let _ = conn

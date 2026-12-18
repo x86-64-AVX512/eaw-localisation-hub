@@ -24,9 +24,12 @@ pub(crate) async fn execute(
     if !is_cli_uuid(id) {
         return Err("Некорректный идентификатор тикета.".into());
     }
+    let revision = hub.revision();
     let route = format!("/api/tickets/{id}");
     if action == "diff" && requested_file.is_none_or(str::is_empty) {
-        let payload = hub.request(&route, Method::GET, None).await?;
+        let payload = hub
+            .request_for_revision(revision, &route, Method::GET, None)
+            .await?;
         let ticket = &payload["ticket"];
         let paths = ticket["files"]
             .as_array()
@@ -69,9 +72,16 @@ pub(crate) async fn execute(
     } else {
         None
     };
-    let revision = hub.revision();
+    if hub.revision() != revision || hub.review_access_denied() {
+        return Err("Сессия Hub изменилась.".into());
+    }
     let snapshot = hub
-        .request(&format!("{route}/snapshot{query}"), Method::GET, None)
+        .request_for_revision(
+            revision,
+            &format!("{route}/snapshot{query}"),
+            Method::GET,
+            None,
+        )
         .await?;
     let ticket = &snapshot["ticket"];
     let files = snapshot["files"]
@@ -210,7 +220,8 @@ pub(crate) async fn execute(
             body["baseCommit"] = json!(head);
         }
         let payload = hub
-            .request(
+            .request_for_revision(
+                revision,
                 &format!("{route}/{action}"),
                 Method::POST,
                 Some(body.to_string()),
@@ -224,7 +235,8 @@ pub(crate) async fn execute(
         }
     } else {
         let paths: Vec<_> = conflicts.iter().map(|file| file["path"].clone()).collect();
-        hub.request(
+        hub.request_for_revision(
+            revision,
             &format!("{route}/conflict"),
             Method::POST,
             Some(json!({"operation":action,"files":paths}).to_string()),

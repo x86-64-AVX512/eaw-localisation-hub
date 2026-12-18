@@ -28,7 +28,7 @@ use yrs::{Assoc, Doc, GetString, ReadTxn, StateVector, Text, TextRef, Transact, 
 use crate::agent_hub::{AgentHub, NETWORK_TIMEOUT};
 use crate::crdt::{decode_outgoing_text_update, decode_text_update, text_document};
 use crate::document_disk::{DocumentDisk, MaterialiseError};
-use crate::document_recovery::PendingUpdate;
+use crate::document_recovery::{PendingUpdate, PersistError};
 use crate::git::context::current_git_file_blob_async;
 use crate::git::run_git_sync_bounded;
 use crate::tracked_fs::MAX_TRACKED_TEXT_BYTES;
@@ -157,8 +157,10 @@ struct Room {
     doc_corrupted: bool,
     disk: DocumentDisk,
     recovery: PendingUpdate,
+    recovery_sources: Vec<PathBuf>,
     baseline: Option<String>,
     saved_base: bool,
+    ticket_writable: bool,
     git_base: Option<String>,
     git_mode: bool,
     clients: Vec<Client>,
@@ -272,8 +274,10 @@ pub(crate) fn start(
         doc_corrupted: false,
         disk,
         recovery,
+        recovery_sources: Vec::new(),
         baseline: None,
         saved_base: false,
+        ticket_writable: true,
         git_base: None,
         git_mode: false,
         clients: Vec::new(),
@@ -310,12 +314,16 @@ pub(crate) fn start(
 
 impl Room {
     fn update_blocker(&self) {
+        let file_outdated_only = !self.ticket
+            && !self.writable
+            && self.last_git_status["status"].as_str() == Some("file-outdated");
+        let blocks_projection = self.awaiting_projection && !file_outdated_only;
         let dirty = !self.terminal
             && (!self.synced
                 || self.shared_pending
                 || self.pending_projection.is_some()
                 || self.disk_changed
-                || (self.writable && self.awaiting_projection)
+                || blocks_projection
                 || self.pending_materialise.is_some());
         self.dirty.store(dirty, Ordering::Release);
     }
@@ -335,14 +343,16 @@ impl Room {
             client.view_initialized = false;
             client.ready = false;
         }
-        if self.shared_pending
-            && let Some(bytes) = self.recovery.read().await?
-        {
-            let update = decode_text_update(&bytes).map_err(|error| error.to_string())?;
-            self.doc
-                .transact_mut()
-                .apply_update(update)
-                .map_err(|error| error.to_string())?;
+        if self.shared_pending {
+            let loaded = self.recovery.read_all().await?;
+            for bytes in &loaded.updates {
+                let update = decode_text_update(bytes).map_err(|error| error.to_string())?;
+                self.doc
+                    .transact_mut()
+                    .apply_update(update)
+                    .map_err(|error| error.to_string())?;
+            }
+            self.recovery_sources = loaded.sources;
         }
         self.doc_corrupted = false;
         self.server_image = StateVector::default();
@@ -361,7 +371,11 @@ impl Room {
         }
     }
 
-    async fn send_batch_to_reply(reply: &mpsc::Sender<Value>, path: &PathBuf, items: Vec<Value>) {
+    async fn send_batch_to_reply(
+        reply: &mpsc::Sender<Value>,
+        path: &PathBuf,
+        items: Vec<Value>,
+    ) -> bool {
         for mut item in items {
             item["path"] = json!(path);
             match reply.try_send(item) {
@@ -371,12 +385,13 @@ impl Room {
                         .await
                         .is_err()
                     {
-                        break;
+                        return false;
                     }
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                Err(mpsc::error::TrySendError::Closed(_)) => return false,
             }
         }
+        true
     }
 
     async fn send_batch_all(&mut self, items: Vec<Value>) {
@@ -389,8 +404,24 @@ impl Room {
             .iter()
             .map(|c| (c.reply.clone(), c.path.clone()))
             .collect();
+        let mut failed: Vec<mpsc::Sender<Value>> = Vec::new();
         for (reply, path) in recipients {
-            Self::send_batch_to_reply(&reply, &path, items.clone()).await;
+            if !Self::send_batch_to_reply(&reply, &path, items.clone()).await {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    reply.send(json!({
+                        "type": "documentStatus",
+                        "path": path,
+                        "status": "offline",
+                    })),
+                )
+                .await;
+                failed.push(reply);
+            }
+        }
+        if !failed.is_empty() {
+            self.clients
+                .retain(|client| !failed.iter().any(|bad| client.reply.same_channel(bad)));
         }
     }
 
@@ -403,8 +434,20 @@ impl Room {
         self.send_all(json!({"type": "documentStatus", "status": status, "localHead": self.head}));
     }
 
+    fn can_emit_document_ready(&self) -> bool {
+        let ready_writable = self.writable || (self.ticket && !self.ticket_writable);
+        self.synced
+            && ready_writable
+            && !self.shared_pending
+            && self.pending_projection.is_none()
+            && self.pending_materialise.is_none()
+            && !self.disk_changed
+            && !self.awaiting_projection
+    }
+
     fn publish_document(&mut self) {
         self.clients.retain(|client| !client.reply.is_closed());
+        let can_be_ready = self.can_emit_document_ready();
         let full = self
             .clients
             .iter()
@@ -424,16 +467,7 @@ impl Room {
                     "type": "documentSync", "path": client.path, "documentId": self.id, "updateBase64": full,
                 })).is_ok();
             }
-            if client.view_initialized
-                && !client.ready
-                && self.synced
-                && self.writable
-                && !self.shared_pending
-                && self.pending_projection.is_none()
-                && self.pending_materialise.is_none()
-                && !self.disk_changed
-                && !self.awaiting_projection
-            {
+            if client.view_initialized && !client.ready && can_be_ready {
                 client.ready = client
                     .reply
                     .try_send(json!({
@@ -462,17 +496,25 @@ impl Room {
         }
     }
 
-    async fn reset_disk_baseline(&mut self) {
+    async fn reset_disk_baseline(&mut self) -> Result<(), String> {
         if self.ticket {
             self.disk_changed = false;
             self.awaiting_projection = false;
-            if let Some((namespace, _)) = self.id.split_once(':')
-                && let Some(ticket) = namespace.strip_prefix("ticket-")
-                && let Ok(snapshot) = self.hub.ticket_file(ticket, &self.relative).await
-            {
-                self.baseline = snapshot["text"].as_str().map(normalise_line_endings);
-            }
-            return;
+            let ticket = self
+                .id
+                .split_once(':')
+                .and_then(|(namespace, _)| namespace.strip_prefix("ticket-"))
+                .ok_or("Некорректный идентификатор тикетного документа.")?;
+            let snapshot = self.hub.ticket_file(ticket, &self.relative).await?;
+            let ticket_meta = &snapshot["ticket"];
+            self.ticket_writable = if ticket_meta.is_object() {
+                ticket_meta["archivedAt"].is_null()
+                    && !matches!(ticket_meta["status"].as_str(), Some("applied" | "closed"))
+            } else {
+                true
+            };
+            self.baseline = snapshot["text"].as_str().map(normalise_line_endings);
+            return Ok(());
         }
         let repo = self.hub.options().repo.clone();
         let spec = format!("{}:{}", self.head, self.relative);
@@ -487,11 +529,30 @@ impl Room {
         .flatten();
         let actual = self.disk.read().await.ok();
         let saved = self.disk.saved_base().await;
-        self.saved_base = saved.is_some();
-        self.baseline = saved.or_else(|| git.clone().filter(|base| actual.as_ref() == Some(base)));
+        match saved {
+            Some(saved)
+                if saved.head.as_deref().is_some_and(|h| h != self.head)
+                    && actual.is_some()
+                    && actual == git =>
+            {
+                // Checkout moved to a newer HEAD and the file on disk matches Git HEAD cleanly:
+                // discard the stale merge-base from the previous commit.
+                self.saved_base = false;
+                self.baseline = git.clone();
+            }
+            Some(saved) => {
+                self.saved_base = true;
+                self.baseline = Some(saved.text);
+            }
+            None => {
+                self.saved_base = false;
+                self.baseline = git.clone().filter(|base| actual.as_ref() == Some(base));
+            }
+        }
         self.git_base = git;
         self.git_mode = self.disk.git_mode().await;
         self.disk_changed = self.baseline.is_none() || self.baseline != actual;
+        Ok(())
     }
 
     async fn run(mut self, mut rx: mpsc::Receiver<DocumentRequest>) {
@@ -509,29 +570,56 @@ impl Room {
                 self.attach(req);
             }
         }
-        match self.recovery.read().await.and_then(|bytes| {
-            if let Some(bytes) = bytes {
-                let update = decode_text_update(&bytes).map_err(|error| error.to_string())?;
+        match self.recovery.read_all().await.and_then(|loaded| {
+            for bytes in &loaded.updates {
+                let update = decode_text_update(bytes).map_err(|error| error.to_string())?;
                 self.doc
                     .transact_mut()
                     .apply_update(update)
                     .map_err(|error| error.to_string())?;
+            }
+            if !loaded.sources.is_empty() {
+                self.recovery_sources = loaded.sources;
                 self.shared_pending = true;
             }
             Ok(())
         }) {
             Ok(()) => {}
             Err(error) => {
-                if let Some(request) = rx.recv().await {
-                    let _ = request.reply.try_send(json!({
-                        "type": "error", "path": request.path,
-                        "message": format!("Не удалось прочитать восстановление документа: {error}"),
-                    }));
+                let msg = format!("Не удалось прочитать восстановление документа: {error}");
+                if self.clients.is_empty()
+                    && let Ok(Some(req)) =
+                        tokio::time::timeout(Duration::from_millis(250), rx.recv()).await
+                {
+                    if req.message["type"] == "open" {
+                        self.attach(req);
+                    } else {
+                        let _ = req.reply.try_send(json!({
+                            "type": "error", "path": req.path, "message": msg,
+                        }));
+                    }
                 }
+                while let Ok(req) = rx.try_recv() {
+                    if req.message["type"] == "open" {
+                        self.attach(req);
+                    } else {
+                        let _ = req.reply.try_send(json!({
+                            "type": "error", "path": req.path, "message": msg,
+                        }));
+                    }
+                }
+                self.send_all(json!({
+                    "type": "documentStatus", "status": "error", "message": msg,
+                }));
+                self.send_all(json!({
+                    "type": "error", "message": msg,
+                }));
                 return;
             }
         }
-        self.reset_disk_baseline().await;
+        if !self.ticket {
+            let _ = self.reset_disk_baseline().await;
+        }
         let mut retry = Duration::from_millis(500);
         loop {
             if self.hub.checkout_gate().is_closing()
@@ -539,6 +627,37 @@ impl Room {
                 || self.workspace != self.hub.workspace()
             {
                 break;
+            }
+            if self.ticket
+                && let Err(error) = self.reset_disk_baseline().await
+            {
+                self.status("offline");
+                self.send_all(json!({
+                    "type": "error",
+                    "message": format!("Не удалось загрузить базовый снимок тикета: {error}"),
+                }));
+                tokio::select! {
+                    _ = lifecycle.changed() => {}
+                    _ = tokio::time::sleep(retry) => {
+                        retry = (retry * 2).min(Duration::from_secs(5));
+                    }
+                    _ = self.force_resync.changed() => {
+                        retry = Duration::from_millis(500);
+                    }
+                    request = rx.recv() => {
+                        let Some(request) = request else { break; };
+                        self.register_offline(request);
+                    }
+                }
+                self.clients.retain(|client| !client.reply.is_closed());
+                if self.clients.is_empty()
+                    && rx.is_empty()
+                    && !self.shared_pending
+                    && self.pending_projection.is_none()
+                {
+                    break;
+                }
+                continue;
             }
             if self.doc_corrupted
                 && let Err(error) = self.reset_corrupted_doc().await
@@ -606,7 +725,9 @@ impl Room {
             if head != self.head {
                 self.head = head;
                 self.awaiting_projection = !self.ticket;
-                self.reset_disk_baseline().await;
+                if !self.ticket {
+                    let _ = self.reset_disk_baseline().await;
+                }
                 retry = Duration::from_millis(500);
                 continue;
             }
@@ -733,6 +854,9 @@ impl Room {
                             let message = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
                             validate_server_message(&message)?;
                             self.receive(socket, message).await?;
+                            if self.terminal {
+                                return Ok(());
+                            }
                         }
                         Message::Close(frame) => {
                             if let Some(frame) = frame {
@@ -747,7 +871,8 @@ impl Room {
                                 {
                                     self.terminal = true;
                                     if self.hub.consume_ticket_removal(&self.id, &frame.reason) {
-                                        self.recovery.clear().await?;
+                                        self.recovery.clear_confirmed(&self.recovery_sources).await?;
+                                        self.recovery_sources.clear();
                                     }
                                     let ticket_id = self.id.split_once(':').and_then(|(namespace, _)| namespace.strip_prefix("ticket-"));
                                     self.send_all(json!({"type":"ticketUnavailable","ticketId":ticket_id,
@@ -1010,9 +1135,10 @@ impl Room {
                 .clients
                 .retain(|client| !client.reply.same_channel(&request.reply)),
             Some(command @ ("reviewUpdate" | "edit" | "snapshot" | "undo" | "redo")) => {
-                // Run pure input validation BEFORE checking write permissions or waiting on
-                // CheckoutGate so read-only no-op `replay()` updates from `apps/review` are
-                // ignored silently instead of producing spurious write errors.
+                // Run pure input validation and scratch-doc delta inspection BEFORE checking
+                // write permissions or waiting on CheckoutGate so no-op `replay()` frames
+                // (including >8 MiB full-state replays up to 12 MiB) are ignored silently
+                // without spurious errors for either read-only or editor clients.
                 let prepared_review = if command == "reviewUpdate" {
                     if request.message["documentId"] != self.id {
                         let _ = request.reply.try_send(json!({
@@ -1028,10 +1154,10 @@ impl Room {
                         }));
                         return Ok(());
                     };
-                    if encoded.len() > MAX_CRDT_UPDATE_BYTES.div_ceil(3) * 4 {
+                    if encoded.len() > MAX_MESSAGE_BYTES.div_ceil(3) * 4 {
                         let _ = request.reply.try_send(json!({
                             "type": "error", "path": request.path,
-                            "message": "CRDT-апдейт превышает допустимый лимит сервера (8 МиБ).",
+                            "message": "CRDT-апдейт превышает допустимый лимит сообщения (12 МиБ).",
                         }));
                         return Ok(());
                     }
@@ -1045,17 +1171,38 @@ impl Room {
                             return Ok(());
                         }
                     };
-                    if bytes.len() > MAX_CRDT_UPDATE_BYTES {
+                    if bytes.len() > MAX_MESSAGE_BYTES {
                         let _ = request.reply.try_send(json!({
                             "type": "error", "path": request.path,
-                            "message": "CRDT-апдейт превышает допустимый лимит сервера (8 МиБ).",
+                            "message": "CRDT-апдейт превышает допустимый лимит сообщения (12 МиБ).",
                         }));
                         return Ok(());
                     }
                     if bytes == [0, 0] {
                         return Ok(());
                     }
-                    let decoded = match decode_outgoing_text_update(&bytes) {
+                    let preview = match self.preview_review_update(&bytes) {
+                        Ok(preview) => preview,
+                        Err(message) => {
+                            let _ = request.reply.try_send(json!({
+                                "type": "error", "path": request.path,
+                                "message": message,
+                            }));
+                            return Ok(());
+                        }
+                    };
+                    let Some(diff) = preview else {
+                        // No-op replay against current room state: ignore silently.
+                        return Ok(());
+                    };
+                    if diff.len() > MAX_CRDT_UPDATE_BYTES {
+                        let _ = request.reply.try_send(json!({
+                            "type": "error", "path": request.path,
+                            "message": "CRDT-апдейт превышает допустимый лимит сервера (8 МиБ).",
+                        }));
+                        return Ok(());
+                    }
+                    let decoded_diff = match decode_outgoing_text_update(&diff) {
                         Ok(decoded) => decoded,
                         Err(error) => {
                             let _ = request.reply.try_send(json!({
@@ -1065,11 +1212,7 @@ impl Room {
                             return Ok(());
                         }
                     };
-                    if !self.hub.can_edit(&self.relative) && self.is_noop_update_against_doc(&bytes)
-                    {
-                        return Ok(());
-                    }
-                    Some((bytes, decoded))
+                    Some((diff, decoded_diff))
                 } else {
                     None
                 };
@@ -1103,15 +1246,16 @@ impl Room {
                 }
                 let permit = self.hub.checkout_gate().document_write().await;
                 let attached = permit.as_ref().and_then(|_| can_write_now());
-                let Some(client) = attached.and_then(|index| self.clients.get_mut(index)) else {
+                let Some(client_index) = attached else {
                     let _ = request.reply.try_send(json!({
                         "type": "error", "path": request.path, "message": "Запись документа сейчас недоступна.",
                     }));
                     return Ok(());
                 };
-                let update = if let Some((bytes, decoded)) = prepared_review {
-                    let mut txn = self.doc.transact_mut_with(client.origin.as_str());
-                    if let Err(error) = txn.apply_update(decoded) {
+                let client_origin = self.clients[client_index].origin.clone();
+                let update = if let Some((diff, decoded_diff)) = prepared_review {
+                    let mut txn = self.doc.transact_mut_with(client_origin.as_str());
+                    if let Err(error) = txn.apply_update(decoded_diff) {
                         self.doc_corrupted = true;
                         return Err(format!("Не удалось применить CRDT-апдейт: {error}"));
                     }
@@ -1122,7 +1266,7 @@ impl Room {
                     {
                         return Ok(());
                     }
-                    bytes
+                    diff
                 } else if command == "edit" {
                     let applied = (|| -> Result<Option<Vec<u8>>, String> {
                         let position_byte = request.message["positionByte"]
@@ -1158,7 +1302,8 @@ impl Room {
                         if end == start && inserted.is_empty() {
                             return Ok(None);
                         }
-                        let mut txn = self.doc.transact_mut_with(client.origin.as_str());
+                        self.ensure_text_mutation_within_limits(start, end, &inserted)?;
+                        let mut txn = self.doc.transact_mut_with(client_origin.as_str());
                         if end > start {
                             self.text
                                 .remove_range(&mut txn, start as u32, (end - start) as u32);
@@ -1201,7 +1346,8 @@ impl Room {
                             edit.position_byte + edit.delete_bytes,
                         )
                         .map_err(|e| e.to_string())?;
-                        let mut txn = self.doc.transact_mut_with(client.origin.as_str());
+                        self.ensure_text_mutation_within_limits(start, end, &edit.insert_text)?;
+                        let mut txn = self.doc.transact_mut_with(client_origin.as_str());
                         if end > start {
                             self.text
                                 .remove_range(&mut txn, start as u32, (end - start) as u32);
@@ -1225,14 +1371,34 @@ impl Room {
                 } else {
                     let before = self.doc.transact().state_vector();
                     let changed = if command == "undo" {
-                        client.undo.undo_blocking()
+                        self.clients[client_index].undo.undo_blocking()
                     } else {
-                        client.undo.redo_blocking()
+                        self.clients[client_index].undo.redo_blocking()
                     };
                     if !changed {
                         return Ok(());
                     }
-                    self.doc.transact().encode_diff_v1(&before)
+                    let diff = self.doc.transact().encode_diff_v1(&before);
+                    let full_len = self
+                        .doc
+                        .transact()
+                        .encode_state_as_update_v1(&StateVector::default())
+                        .len();
+                    if diff.len() > MAX_CRDT_UPDATE_BYTES || full_len > MAX_MESSAGE_BYTES {
+                        // Roll back the undo/redo step immediately so the document remains
+                        // within server and recovery limits without triggering a reconnect loop.
+                        let _ = if command == "undo" {
+                            self.clients[client_index].undo.redo_blocking()
+                        } else {
+                            self.clients[client_index].undo.undo_blocking()
+                        };
+                        let _ = request.reply.try_send(json!({
+                            "type": "error", "path": request.path,
+                            "message": "Операция отмены/повтора превышает допустимый лимит CRDT.",
+                        }));
+                        return Ok(());
+                    }
+                    diff
                 };
                 if update.len() > MAX_CRDT_UPDATE_BYTES {
                     self.doc_corrupted = true;
@@ -1240,12 +1406,25 @@ impl Room {
                         "Размер CRDT-апдейта превышает допустимый лимит сервера (8 МиБ).".into(),
                     );
                 }
+                match self.persist_pending().await {
+                    Ok(()) => {}
+                    Err(PersistError::Oversized(message)) => {
+                        self.doc_corrupted = true;
+                        drop(permit);
+                        let _ = request.reply.try_send(json!({
+                            "type": "error", "path": request.path, "message": message,
+                        }));
+                        return Err(message);
+                    }
+                    Err(PersistError::Io(error)) => {
+                        return Err(error);
+                    }
+                }
                 if let Some(permit) = &permit {
                     self.hub.edit_started(permit);
                 }
                 self.shared_pending = true;
                 self.update_blocker();
-                self.persist_pending().await?;
                 drop(permit);
                 self.publish_update(
                     &update,
@@ -1296,8 +1475,12 @@ impl Room {
                 if let Some(next) = next {
                     self.disk.save_mode(git_mode).await?;
                     self.git_mode = git_mode;
-                    let _ = self.materialise(next).await;
-                    let status_message = if git_mode {
+                    let external_change = self.materialise(next).await;
+                    let deferred =
+                        external_change || self.pending_materialise.is_some() || self.disk_changed;
+                    let status_message = if deferred {
+                        "Файл временно занят или изменён; запись будет повторена автоматически."
+                    } else if git_mode {
                         "В рабочий файл записывается чистая версия Git HEAD."
                     } else {
                         "Рабочий файл содержит Git HEAD и только ваши изменения."
@@ -1305,6 +1488,7 @@ impl Room {
                     self.send_all(json!({
                         "type": "personalFileStatus",
                         "mode": request.message["mode"],
+                        "deferred": deferred,
                         "message": status_message,
                     }));
                     self.publish_variants();
@@ -1452,6 +1636,7 @@ impl Room {
                 )),
                 Some("reservationDeleteAt") => {
                     let caret = request.message["positionByte"].as_u64().unwrap_or(0) as usize;
+                    let index = crate::document_actions::Utf16ByteIndex::new(&source);
                     let id = self
                         .reservations
                         .iter()
@@ -1459,16 +1644,16 @@ impl Room {
                             if reservation["orphaned"] == true {
                                 return None;
                             }
-                            let start = crate::document_actions::resolve_anchor(
+                            let start = crate::document_actions::resolve_anchor_indexed(
                                 &self.text,
                                 &txn,
-                                &source,
+                                &index,
                                 &reservation["startRelative"],
                             )?;
-                            let end = crate::document_actions::resolve_anchor(
+                            let end = crate::document_actions::resolve_anchor_indexed(
                                 &self.text,
                                 &txn,
-                                &source,
+                                &index,
                                 &reservation["endRelative"],
                             )?;
                             (start.min(end)..=start.max(end))
@@ -1586,12 +1771,53 @@ impl Room {
         send_json(socket, json!({"type": "sync-flush", "requestId": id})).await
     }
 
-    async fn persist_pending(&self) -> Result<(), String> {
+    async fn persist_pending(&self) -> Result<(), PersistError> {
         let full = self
             .doc
             .transact()
             .encode_state_as_update_v1(&StateVector::default());
         self.recovery.save(full).await
+    }
+
+    async fn quarantine_oversized_recovery(&mut self, reason: &str) {
+        let msg = match self
+            .recovery
+            .quarantine_oversized(&self.recovery_sources)
+            .await
+        {
+            Ok(moved) => {
+                self.recovery_sources.clear();
+                self.shared_pending = false;
+                if moved.is_empty() {
+                    format!("{reason} Файлов восстановления на диске не обнаружено.")
+                } else {
+                    let list = moved
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{reason} Файлы отложены в резервную копию: {list}")
+                }
+            }
+            Err(error) => {
+                format!(
+                    "{reason} Не удалось переместить файл восстановления в .oversized.bak: {error}"
+                )
+            }
+        };
+        self.writable = false;
+        self.terminal = true;
+        self.terminal_error = Some(msg.clone());
+        self.update_blocker();
+        self.send_all(json!({
+            "type": "documentStatus",
+            "status": "error",
+            "message": msg,
+        }));
+        self.send_all(json!({
+            "type": "error",
+            "message": msg,
+        }));
     }
 
     async fn trigger_projection_refresh(&mut self, socket: &mut RoomSocket) -> Result<(), String> {
@@ -1664,26 +1890,24 @@ impl Room {
                             .encode_state_as_update_v1(&self.server_image);
                         if diff.len() > MAX_CRDT_UPDATE_BYTES {
                             drop(permit);
-                            let _ = self.recovery.quarantine_oversized().await;
-                            self.shared_pending = false;
-                            self.writable = false;
-                            self.terminal = true;
-                            let msg = "Неподтверждённое восстановление превышает лимит сервера (8 МиБ) и отложено в .oversized.bak.";
-                            self.terminal_error = Some(msg.to_owned());
-                            self.update_blocker();
-                            self.send_all(json!({
-                                "type": "documentStatus",
-                                "status": "error",
-                                "message": msg,
-                            }));
-                            self.send_all(json!({
-                                "type": "error",
-                                "message": msg,
-                            }));
+                            self.quarantine_oversized_recovery(
+                                "Неподтверждённое восстановление превышает лимит сервера (8 МиБ).",
+                            )
+                            .await;
                             return Ok(());
                         }
+                        match self.persist_pending().await {
+                            Ok(()) => {}
+                            Err(PersistError::Oversized(reason)) => {
+                                drop(permit);
+                                self.quarantine_oversized_recovery(&reason).await;
+                                return Ok(());
+                            }
+                            Err(PersistError::Io(error)) => {
+                                return Err(error);
+                            }
+                        }
                         self.hub.edit_started(&permit);
-                        self.persist_pending().await?;
                         drop(permit);
                         send(socket, Message::Binary(diff.into())).await?;
                         self.request_flush(socket).await?;
@@ -1741,23 +1965,33 @@ impl Room {
                         }
                     };
                     if can_seed_base {
-                        if base.len() > MAX_CRDT_UPDATE_BYTES {
+                        if let Err(msg) = self.ensure_text_mutation_within_limits(0, 0, &base) {
                             drop(permit);
                             self.send_all(json!({
                                 "type": "error",
-                                "message": "Размер исходного файла превышает допустимый лимит инициализации CRDT (8 МиБ).",
+                                "message": msg,
                             }));
                             return Ok(());
                         }
-                        self.hub.edit_started(&permit);
                         let update = {
                             let mut txn = self.doc.transact_mut();
                             self.text.insert(&mut txn, 0, &base);
                             txn.encode_update_v1()
                         };
+                        match self.persist_pending().await {
+                            Ok(()) => {}
+                            Err(PersistError::Oversized(msg)) => {
+                                self.doc_corrupted = true;
+                                drop(permit);
+                                return Err(msg);
+                            }
+                            Err(PersistError::Io(error)) => {
+                                return Err(error);
+                            }
+                        }
+                        self.hub.edit_started(&permit);
                         self.shared_pending = true;
                         self.update_blocker();
-                        self.persist_pending().await?;
                         drop(permit);
                         self.publish_update(&update, None);
                         send(socket, Message::Binary(update.into())).await?;
@@ -1827,13 +2061,36 @@ impl Room {
                     })
                     .collect();
                 self.last_git_status = message["git"].clone();
-                self.writable = self.ticket
-                    || matches!(
+                self.writable = if self.ticket {
+                    self.ticket_writable
+                } else {
+                    matches!(
                         message["git"]["status"].as_str(),
                         None | Some("current" | "branch-outdated"),
-                    );
-                self.can_seed = message["canSeed"] == true;
+                    )
+                };
+                self.can_seed = if self.ticket && !self.ticket_writable {
+                    false
+                } else {
+                    message["canSeed"] == true
+                };
+                if self.ticket
+                    && !self.ticket_writable
+                    && !self.shared_pending
+                    && self.text.get_string(&self.doc.transact()).is_empty()
+                    && let Some(base) = self.baseline.clone()
+                    && !base.is_empty()
+                {
+                    // Archived / applied / closed tickets are strictly read-only: hydrate
+                    // the local CRDT view from the verified ticket snapshot without seeding
+                    // or mutating server state.
+                    let mut txn = self.doc.transact_mut();
+                    self.text.insert(&mut txn, 0, &base);
+                }
                 self.resume_pending_if_writable(socket).await?;
+                if self.terminal {
+                    return Ok(());
+                }
                 self.update_blocker();
                 self.publish_git_status(&message["git"]);
                 self.publish_document();
@@ -1844,15 +2101,29 @@ impl Room {
                 self.request_projection(socket).await?;
             }
             Some("git-status") => {
+                let prev_writable = self.writable;
                 self.last_git_status = message.clone();
                 self.writable = matches!(
                     message["status"].as_str(),
                     Some("current" | "branch-outdated")
                 );
                 self.resume_pending_if_writable(socket).await?;
+                if self.terminal {
+                    return Ok(());
+                }
                 self.update_blocker();
                 self.publish_git_status(&message);
                 self.publish_document();
+                if self.writable != prev_writable {
+                    let (output, _) = self.build_collaboration_messages(true, false, false);
+                    let txn = self.doc.transact();
+                    let source = self.text.get_string(&txn);
+                    let index = crate::document_actions::Utf16ByteIndex::new(&source);
+                    self.anchor_fingerprint =
+                        self.compute_anchor_fingerprint(&source, &txn, &index);
+                    drop(txn);
+                    self.send_batch_all(output).await;
+                }
                 self.request_projection(socket).await?;
             }
             Some("sync-flushed")
@@ -1869,7 +2140,10 @@ impl Room {
                     );
                 }
                 if self.shared_pending {
-                    self.recovery.clear().await?;
+                    self.recovery
+                        .clear_confirmed(&self.recovery_sources)
+                        .await?;
+                    self.recovery_sources.clear();
                     self.shared_pending = false;
                 }
                 if let Some(pending) = self.pending_projection.take() {
@@ -2024,7 +2298,12 @@ impl Room {
                     let disk = self.disk.read().await?;
                     if disk == text {
                         self.baseline = Some(disk);
-                        if self.disk.save_base_snapshot(text).await.is_ok() {
+                        if self
+                            .disk
+                            .save_base_snapshot(text, self.head.clone())
+                            .await
+                            .is_ok()
+                        {
                             self.saved_base = true;
                         }
                         self.disk_changed = false;
@@ -2045,7 +2324,12 @@ impl Room {
                     let clean_disk = self.baseline.as_deref() == Some(disk.as_str());
                     if clean_disk {
                         if disk == text {
-                            if !self.saved_base && self.disk.save_base_snapshot(text).await.is_ok()
+                            if !self.saved_base
+                                && self
+                                    .disk
+                                    .save_base_snapshot(text, self.head.clone())
+                                    .await
+                                    .is_ok()
                             {
                                 self.saved_base = true;
                             }
@@ -2064,7 +2348,12 @@ impl Room {
                         }
                     } else if disk == text {
                         self.baseline = Some(disk);
-                        if self.disk.save_base_snapshot(text).await.is_ok() {
+                        if self
+                            .disk
+                            .save_base_snapshot(text, self.head.clone())
+                            .await
+                            .is_ok()
+                        {
                             self.saved_base = true;
                         }
                         self.disk_changed = false;
@@ -2167,29 +2456,116 @@ impl Room {
         Ok(())
     }
 
-    fn is_noop_update_against_doc(&self, bytes: &[u8]) -> bool {
-        let Ok(update) = decode_outgoing_text_update(bytes) else {
-            return false;
+    /// Validates an incoming `reviewUpdate` (up to `MAX_MESSAGE_BYTES` for full-state
+    /// replays) on a scratch copy of `self.doc` BEFORE mutating live state.
+    /// Returns `Ok(None)` when the update is a no-op against `self.doc`, `Ok(Some(diff))`
+    /// when it introduces changes within server (8 MiB) and full-state (12 MiB) limits,
+    /// or `Err(reason)` if malformed or exceeding limits.
+    fn preview_review_update(&self, bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let update = decode_text_update(bytes)
+            .map_err(|error| format!("Некорректный CRDT-апдейт: {error}"))?;
+        let (before_sv, current_state) = {
+            let txn = self.doc.transact();
+            (
+                txn.state_vector(),
+                txn.encode_state_as_update_v1(&StateVector::default()),
+            )
         };
+        let (scratch, _) = text_document();
+        let base = decode_text_update(&current_state)
+            .map_err(|error| format!("Не удалось проверить CRDT-состояние: {error}"))?;
+        scratch
+            .transact_mut()
+            .apply_update(base)
+            .map_err(|error| format!("Не удалось проверить CRDT-состояние: {error}"))?;
+        {
+            let mut txn = scratch.transact_mut();
+            txn.apply_update(update)
+                .map_err(|error| format!("Не удалось применить CRDT-апдейт: {error}"))?;
+            let store = ReadTxn::store(&txn);
+            if txn.encode_update_v1() == [0, 0]
+                && store.pending_update().is_none()
+                && store.pending_ds().is_none()
+            {
+                return Ok(None);
+            }
+        }
+        let txn = scratch.transact();
+        let diff = txn.encode_state_as_update_v1(&before_sv);
+        if diff == [0, 0] {
+            return Ok(None);
+        }
+        if diff.len() > MAX_CRDT_UPDATE_BYTES {
+            return Err("CRDT-апдейт превышает допустимый лимит сервера (8 МиБ).".into());
+        }
+        let resulting_full = txn.encode_state_as_update_v1(&StateVector::default());
+        if resulting_full.len() > MAX_MESSAGE_BYTES {
+            return Err(
+                "Полное состояние документа превышает допустимый лимит восстановления (12 МиБ)."
+                    .into(),
+            );
+        }
+        Ok(Some(diff))
+    }
+
+    /// Pre-checks that applying a text range replacement on `self.doc` keeps the outgoing
+    /// CRDT diff <= 8 MiB and full recovery state <= 12 MiB before mutating `self.doc`.
+    fn ensure_text_mutation_within_limits(
+        &self,
+        start_utf16: usize,
+        end_utf16: usize,
+        inserted: &str,
+    ) -> Result<(), String> {
+        if inserted.len() > MAX_CRDT_UPDATE_BYTES {
+            return Err("Размер правки превышает допустимый лимит сервера (8 МиБ).".into());
+        }
         let current_state = self
             .doc
             .transact()
             .encode_state_as_update_v1(&StateVector::default());
-        let (scratch, _) = text_document();
-        let Ok(base) = decode_text_update(&current_state) else {
-            return false;
+        let estimated_next = current_state
+            .len()
+            .saturating_add(inserted.len())
+            .saturating_add(65_536);
+        if estimated_next <= MAX_MESSAGE_BYTES
+            && inserted.len().saturating_add(65_536) <= MAX_CRDT_UPDATE_BYTES
+        {
+            return Ok(());
+        }
+        let (scratch, scratch_text) = text_document();
+        let base = decode_text_update(&current_state)
+            .map_err(|error| format!("Не удалось проверить CRDT-состояние: {error}"))?;
+        scratch
+            .transact_mut()
+            .apply_update(base)
+            .map_err(|error| format!("Не удалось проверить CRDT-состояние: {error}"))?;
+        let diff = {
+            let mut txn = scratch.transact_mut();
+            if end_utf16 > start_utf16 {
+                scratch_text.remove_range(
+                    &mut txn,
+                    start_utf16 as u32,
+                    (end_utf16 - start_utf16) as u32,
+                );
+            }
+            if !inserted.is_empty() {
+                scratch_text.insert(&mut txn, start_utf16 as u32, inserted);
+            }
+            txn.encode_update_v1()
         };
-        if scratch.transact_mut().apply_update(base).is_err() {
-            return false;
+        if diff.len() > MAX_CRDT_UPDATE_BYTES {
+            return Err("Размер CRDT-апдейта превышает допустимый лимит сервера (8 МиБ).".into());
         }
-        let mut txn = scratch.transact_mut();
-        if txn.apply_update(update).is_err() {
-            return false;
+        let full = scratch
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        if full.len() > MAX_MESSAGE_BYTES {
+            return Err(
+                "Полное состояние документа превышает допустимый лимит восстановления (12 МиБ)."
+                    .into(),
+            );
         }
-        let store = ReadTxn::store(&txn);
-        txn.encode_update_v1() == [0, 0]
-            && store.pending_update().is_none()
-            && store.pending_ds().is_none()
+        Ok(())
     }
 
     fn build_git_status_messages(&self, git: &Value) -> (String, Vec<Value>) {
@@ -2248,10 +2624,11 @@ impl Room {
         let presences = {
             let txn = self.doc.transact();
             let source = self.text.get_string(&txn);
+            let index = crate::document_actions::Utf16ByteIndex::new(&source);
             self.presences.iter().filter_map(|(id, item)| {
                 if id == &self.presence_id { return None; }
-                let caret = crate::document_actions::resolve_anchor(&self.text, &txn, &source, &item["caretRelative"])?;
-                let anchor = crate::document_actions::resolve_anchor(&self.text, &txn, &source, &item["anchorRelative"])?;
+                let caret = crate::document_actions::resolve_anchor_indexed(&self.text, &txn, &index, &item["caretRelative"])?;
+                let anchor = crate::document_actions::resolve_anchor_indexed(&self.text, &txn, &index, &item["anchorRelative"])?;
                 Some(json!({
                     "clientId":id,"user":item["user"],"userId":item["userId"].as_str().unwrap_or(""),
                     "color":item["color"],"positionByte":caret,"anchorByte":anchor,
@@ -2366,24 +2743,83 @@ impl Room {
         }
     }
 
-    fn resolve_anchor_range(&self, source: &str, item: &Value) -> Option<(usize, usize)> {
-        let txn = self.doc.transact();
+    fn resolve_anchor_range_indexed<T: ReadTxn>(
+        &self,
+        txn: &T,
+        index: &crate::document_actions::Utf16ByteIndex,
+        item: &Value,
+    ) -> Option<(usize, usize)> {
         if item["orphaned"] == true {
             return None;
         }
-        let start = crate::document_actions::resolve_anchor(
+        let start = crate::document_actions::resolve_anchor_indexed(
             &self.text,
-            &txn,
-            source,
+            txn,
+            index,
             &item["startRelative"],
         )?;
-        let end = crate::document_actions::resolve_anchor(
+        let end = crate::document_actions::resolve_anchor_indexed(
             &self.text,
-            &txn,
-            source,
+            txn,
+            index,
             &item["endRelative"],
         )?;
         Some((start.min(end), start.max(end)))
+    }
+
+    fn compute_anchor_fingerprint<T: ReadTxn>(
+        &self,
+        source: &str,
+        txn: &T,
+        index: &crate::document_actions::Utf16ByteIndex,
+    ) -> String {
+        use std::fmt::Write as _;
+        let mut fp = String::new();
+        let _ = write!(
+            fp,
+            "w:{}:{};",
+            u8::from(self.writable),
+            u8::from(self.reservation_updates && self.synced && self.writable)
+        );
+        for item in &self.reservations {
+            let range = self.resolve_anchor_range_indexed(txn, index, item);
+            let (start, end) = range.unwrap_or_default();
+            let status = match range {
+                None => "orphaned",
+                Some((s, e)) if s == e => "empty",
+                _ => "active",
+            };
+            let _ = write!(
+                fp,
+                "r:{}:{start}:{end}:{status};",
+                item["id"].as_str().unwrap_or("")
+            );
+        }
+        for (kind, items) in [
+            ("commentThread", &self.comment_threads),
+            ("suggestion", &self.suggestions),
+        ] {
+            for item in items {
+                let range = self.resolve_anchor_range_indexed(txn, index, item);
+                let (start, end) = range.unwrap_or_default();
+                let mut resolved_status = item["status"].as_str().unwrap_or("");
+                if resolved_status == "open" {
+                    if range.is_none() {
+                        resolved_status = "orphaned";
+                    } else if kind == "suggestion"
+                        && source.get(start..end) != item["originalText"].as_str()
+                    {
+                        resolved_status = "stale";
+                    }
+                }
+                let _ = write!(
+                    fp,
+                    "{kind}:{}:{start}:{end}:{resolved_status};",
+                    item["id"].as_str().unwrap_or("")
+                );
+            }
+        }
+        fp
     }
 
     fn build_collaboration_messages(
@@ -2392,26 +2828,24 @@ impl Room {
         include_comments: bool,
         include_suggestions: bool,
     ) -> (Vec<Value>, String) {
-        let source = self.text.get_string(&self.doc.transact());
+        let txn = self.doc.transact();
+        let source = self.text.get_string(&txn);
+        let index = crate::document_actions::Utf16ByteIndex::new(&source);
+        let fp = self.compute_anchor_fingerprint(&source, &txn, &index);
         let mut output = Vec::new();
-        let mut fp = String::new();
         if include_reservations {
             let records: Vec<_> = self
                 .reservations
                 .iter()
                 .map(|item| {
                     let mut record = item.clone();
-                    let range = self.resolve_anchor_range(&source, item);
+                    let range = self.resolve_anchor_range_indexed(&txn, &index, item);
                     let (start, end) = range.unwrap_or_default();
                     let status = match range {
                         None => "orphaned",
                         Some((start, end)) if start == end => "empty",
                         _ => "active",
                     };
-                    fp.push_str(&format!(
-                        "r:{}:{start}:{end}:{status};",
-                        item["id"].as_str().unwrap_or("")
-                    ));
                     record["startByte"] = json!(start);
                     record["endByte"] = json!(end);
                     record["keyCount"] = json!(item["initialKeys"].as_array().map_or(0, Vec::len));
@@ -2448,7 +2882,7 @@ impl Room {
             output.push(json!({"type":reset, "canUpdate":self.discussion_updates}));
             for item in items {
                 let mut record = item.clone();
-                let range = self.resolve_anchor_range(&source, item);
+                let range = self.resolve_anchor_range_indexed(&txn, &index, item);
                 let (start, end) = range.unwrap_or_default();
                 let messages: Vec<_> = item["messages"]
                     .as_array()
@@ -2488,22 +2922,15 @@ impl Room {
                             .join("\n\n")
                     )
                 );
-                let mut resolved_status = item["status"].as_str().unwrap_or("").to_owned();
                 if item["status"] == "open" {
                     if range.is_none() {
-                        resolved_status = "orphaned".to_owned();
                         record["status"] = json!("orphaned");
                     } else if kind == "suggestion"
                         && source.get(start..end) != item["originalText"].as_str()
                     {
-                        resolved_status = "stale".to_owned();
                         record["status"] = json!("stale");
                     }
                 }
-                fp.push_str(&format!(
-                    "{kind}:{}:{start}:{end}:{resolved_status};",
-                    item["id"].as_str().unwrap_or("")
-                ));
                 output.push(record);
                 for message in messages {
                     let mut record = message.clone();
@@ -2541,9 +2968,8 @@ impl Room {
         } else {
             false
         };
-        let (output, _) =
+        let (output, full_fp) =
             self.build_collaboration_messages(has_reservations, has_comments, has_suggestions);
-        let (_, full_fp) = self.build_collaboration_messages(true, true, true);
         self.anchor_fingerprint = full_fp;
         self.send_batch_all(output).await;
     }
@@ -2555,15 +2981,21 @@ impl Room {
         {
             return;
         }
-        let (output, next_fp) = self.build_collaboration_messages(
+        let next_fp = {
+            let txn = self.doc.transact();
+            let source = self.text.get_string(&txn);
+            let index = crate::document_actions::Utf16ByteIndex::new(&source);
+            self.compute_anchor_fingerprint(&source, &txn, &index)
+        };
+        if next_fp == self.anchor_fingerprint {
+            return;
+        }
+        let (output, full_fp) = self.build_collaboration_messages(
             !self.reservations.is_empty(),
             !self.comment_threads.is_empty(),
             !self.suggestions.is_empty(),
         );
-        if next_fp == self.anchor_fingerprint {
-            return;
-        }
-        self.anchor_fingerprint = next_fp;
+        self.anchor_fingerprint = full_fp;
         self.send_batch_all(output).await;
     }
 
@@ -2603,13 +3035,7 @@ impl Room {
                 batch.push(output);
             }
         }
-        let can_be_ready = self.synced
-            && self.writable
-            && !self.shared_pending
-            && self.pending_projection.is_none()
-            && self.pending_materialise.is_none()
-            && !self.disk_changed
-            && !self.awaiting_projection;
+        let can_be_ready = self.can_emit_document_ready();
         if can_be_ready {
             batch.push(json!({
                 "type": "documentReady",
@@ -2617,16 +3043,30 @@ impl Room {
                 "workspace": self.workspace,
             }));
         }
-        Self::send_batch_to_reply(reply, path, batch).await;
-        if let Some(client) = self
-            .clients
-            .iter_mut()
-            .find(|client| client.reply.same_channel(reply))
-        {
-            client.view_initialized = true;
-            if can_be_ready {
-                client.ready = true;
+        let delivered = Self::send_batch_to_reply(reply, path, batch).await;
+        if delivered {
+            if let Some(client) = self
+                .clients
+                .iter_mut()
+                .find(|client| client.reply.same_channel(reply))
+            {
+                client.view_initialized = true;
+                if can_be_ready {
+                    client.ready = true;
+                }
             }
+        } else {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(100),
+                reply.send(json!({
+                    "type": "documentStatus",
+                    "path": path,
+                    "status": "offline",
+                })),
+            )
+            .await;
+            self.clients
+                .retain(|client| !client.reply.same_channel(reply));
         }
     }
 
@@ -2808,22 +3248,19 @@ impl Room {
                 self.disk_changed = true;
                 self.disk_merge_retry_at =
                     Some(tokio::time::Instant::now() + self.hub.materialise_retry_delay());
+                self.update_blocker();
             } else {
                 self.disk_changed = false;
+                self.update_blocker();
+                if self.awaiting_projection {
+                    self.request_projection(socket).await?;
+                } else {
+                    self.publish_document();
+                }
             }
-            self.update_blocker();
             return Ok(());
         }
         let update = if let Some(edit) = compute_single_replace(&merge.snapshot.shared, &shared) {
-            if edit.insert_text.len() > MAX_CRDT_UPDATE_BYTES {
-                drop(permit);
-                self.disk_resolution = None;
-                self.send_all(json!({
-                    "type": "error",
-                    "message": "Результат сверки файла превышает допустимый лимит CRDT-апдейта (8 МиБ).",
-                }));
-                return Ok(());
-            }
             let start = utf8_byte_offset_to_utf16_index(&merge.snapshot.shared, edit.position_byte)
                 .map_err(|err| err.to_string())?;
             let end = utf8_byte_offset_to_utf16_index(
@@ -2831,7 +3268,16 @@ impl Room {
                 edit.position_byte + edit.delete_bytes,
             )
             .map_err(|err| err.to_string())?;
-            self.hub.edit_started(&permit);
+            if let Err(msg) = self.ensure_text_mutation_within_limits(start, end, &edit.insert_text)
+            {
+                drop(permit);
+                self.disk_resolution = None;
+                self.send_all(json!({
+                    "type": "error",
+                    "message": msg,
+                }));
+                return Ok(());
+            }
             let bytes = {
                 let mut txn = self.doc.transact_mut();
                 self.text
@@ -2839,9 +3285,21 @@ impl Room {
                 self.text.insert(&mut txn, start as u32, &edit.insert_text);
                 txn.encode_update_v1()
             };
+            match self.persist_pending().await {
+                Ok(()) => {}
+                Err(PersistError::Oversized(msg)) => {
+                    self.doc_corrupted = true;
+                    drop(permit);
+                    self.disk_resolution = None;
+                    return Err(msg);
+                }
+                Err(PersistError::Io(error)) => {
+                    return Err(error);
+                }
+            }
+            self.hub.edit_started(&permit);
             self.shared_pending = true;
             self.update_blocker();
-            self.persist_pending().await?;
             Some(bytes)
         } else {
             None
@@ -3132,8 +3590,10 @@ mod tests {
             doc_corrupted: false,
             disk,
             recovery,
+            recovery_sources: Vec::new(),
             baseline: None,
             saved_base: false,
+            ticket_writable: true,
             git_base: None,
             git_mode: false,
             clients: Vec::new(),

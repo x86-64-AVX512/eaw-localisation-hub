@@ -279,9 +279,100 @@ async fn file_outdated_does_not_block_git_sync_and_closed_room_clears_dirty() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(hub.review_blocker_reason(), None);
 
+    // Also verify a genuinely dirty room (`checking` / awaiting projection) blocks Git Sync
+    // with `Some("syncing")` and clears to `None` when closed.
     server.close().await;
     hub.close().await;
     srv_task.abort();
+
+    let rel2 = "localisation/russian/checking_l_russian.yml";
+    let tmp2 = TempDir::new("checking-dirty");
+    let (repo2, state2, web2, file2) = init_repo(&tmp2, rel2, "l_russian:\n k1:0 \"Привет\"\n");
+    let head2 = git_ok(&repo2, &["rev-parse", "HEAD"]);
+    let app2 = Router::new()
+        .route(
+            "/api/auth/me",
+            get(|| async {
+                Json(json!({
+                    "user": { "id": "u1", "displayName": "Tester", "roles": ["translator"] }
+                }))
+            }),
+        )
+        .route(
+            "/health",
+            get(|| async { Json(json!({ "ok": true, "version": "0.8.9-beta.7" })) }),
+        )
+        .route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let head2 = head2.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let _ = socket
+                            .send(ServerWsMsg::Text(
+                                json!({
+                                    "type": "synced",
+                                    "protocol": 21,
+                                    "version": "test",
+                                    "documentId": format!("main:{rel2}"),
+                                    "canSeed": false,
+                                    "reservations": [],
+                                    "commentThreads": [],
+                                    "suggestions": [],
+                                    "presences": [],
+                                    "directory": [],
+                                    "identity": { "id": "u1", "displayName": "Tester", "roles": ["translator"] },
+                                    "git": {
+                                        "status": "checking",
+                                        "branch": "main",
+                                        "localHead": head2,
+                                        "remoteHead": "",
+                                        "checkedAt": 1700000000000u64
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        while let Some(Ok(_)) = socket.next().await {}
+                    })
+                }
+            }),
+        );
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    let srv_task2 = tokio::spawn(async move {
+        let _ = axum::serve(listener2, app2).await;
+    });
+    let (hub2, server2) = start_agent(format!("ws://127.0.0.1:{port2}"), repo2, state2, web2).await;
+    let mut ws2 = connect_review_ws(&server2).await;
+    let _ = recv_json_matching(&mut ws2, |v| v["type"] == "agentHello").await;
+    ws2.send(ClientWsMsg::Text(
+        json!({ "type": "open", "path": file2, "textBase64": "", "crdt": "yjs-v1" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_json_matching(&mut ws2, |v| {
+        v["type"] == "documentStatus" && v["status"] == "git-checking"
+    })
+    .await;
+    assert_eq!(
+        hub2.review_blocker_reason(),
+        Some("syncing"),
+        "git-checking room with awaiting_projection must block Git Sync"
+    );
+    let _ = ws2.close(None).await;
+    drop(ws2);
+    server2.close().await;
+    hub2.close().await;
+    assert_eq!(
+        hub2.review_blocker_reason(),
+        None,
+        "closing a dirty room must clear the blocker"
+    );
+    srv_task2.abort();
 }
 
 /// Regressions #8 & #18: New ticket room (`canSeed=true`) fetches `/snapshot?file=<encoded>`

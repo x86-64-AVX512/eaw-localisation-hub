@@ -319,18 +319,26 @@ pub(crate) async fn call_hub_api(
     read_bounded_json(resp).await
 }
 
-async fn notify_running_agent_credential_changed(state_dir: &Path) {
-    let Some(session) = live_session(state_dir).await else {
-        return;
-    };
+async fn notify_running_agent_credential_changed(state_dir: &Path) -> Option<String> {
+    let session = live_session(state_dir).await?;
     let Ok(client) = build_http_client(true) else {
-        return;
+        return Some("Не удалось уведомить запущенный Desktop Agent о смене аккаунта.".into());
     };
-    let _ = client
+    match client
         .post(format!("{}/api/review-access", session.origin))
         .bearer_auth(&session.token)
         .send()
-        .await;
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => None,
+        Ok(resp) => Some(format!(
+            "Запущенный Desktop Agent вернул статус {} при обновлении сессии; при необходимости перезапустите Agent.",
+            resp.status().as_u16()
+        )),
+        Err(err) => Some(format!(
+            "Не удалось уведомить запущенный Desktop Agent о смене аккаунта ({err}); при необходимости перезапустите Agent."
+        )),
+    }
 }
 
 // --- Static asset & owner probe handlers ---
@@ -1011,7 +1019,12 @@ async fn save_auth_token_and_sanitize(
     if let Some(obj) = body.as_object_mut() {
         obj.remove("token");
     }
-    notify_running_agent_credential_changed(&state.state_dir).await;
+    let mut body = body;
+    if let Some(warning) = notify_running_agent_credential_changed(&state.state_dir).await
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("agentSyncWarning".into(), json!(warning));
+    }
     Ok(body)
 }
 
@@ -1269,8 +1282,11 @@ async fn account_logout(
     if let Some(old_admin) = displaced_admin {
         panel_admin::revoke_displaced_admin_session(old_admin).await;
     }
-    notify_running_agent_credential_changed(&state.state_dir).await;
-    ok_json(json!({ "ok": true }))
+    let warning = notify_running_agent_credential_changed(&state.state_dir).await;
+    ok_json(match warning {
+        Some(w) => json!({ "ok": true, "agentSyncWarning": w }),
+        None => json!({ "ok": true }),
+    })
 }
 
 // --- Git Sync ---
@@ -1902,14 +1918,27 @@ pub async fn run(args: &[String]) -> Result<()> {
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
     if !native_tray && load_config(&state_dir).keep_in_tray {
-        let _ = Command::new(&panel_cleanup_state.exe)
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .arg("tray")
-            .current_dir(&panel_cleanup_state.root)
-            .spawn();
+        let allow_tray_respawn = eaw_win::desktop::MutexGuard::acquire_timeout(
+            crate::desktop_commands::AGENT_START_GATE_MUTEX,
+            2_000,
+        )
+        .ok()
+        .flatten()
+        .is_some_and(|_gate| {
+            !eaw_win::desktop::NamedEvent::is_open_and_signaled(
+                crate::desktop_commands::UPDATE_STOPPING_EVENT,
+            )
+        });
+        if allow_tray_respawn {
+            let _ = Command::new(&panel_cleanup_state.exe)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .args(["tray", "--ensure-running"])
+                .current_dir(&panel_cleanup_state.root)
+                .spawn();
+        }
     }
     Ok(())
 }

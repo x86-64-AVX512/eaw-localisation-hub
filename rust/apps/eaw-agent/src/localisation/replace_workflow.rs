@@ -380,6 +380,13 @@ pub fn apply_key_replacements(
     )
 }
 
+/// Binds a file's raw content hash to a `(branch, head)` checkout pair so a preview
+/// computed on branch A cannot be confirmed onto branch B even at the same commit SHA.
+pub fn bind_preview_file_hash(branch: &str, head: &str, content_hash: &str) -> String {
+    let payload = serde_json::json!(["eaw-preview-v1", branch, head, content_hash]).to_string();
+    sha256_hex(&payload)
+}
+
 /// Applies key replacements while invoking:
 /// - `verify_checkout`: slower checkout/HEAD check run BEFORE the final target
 ///   handle identity verification (so concurrent edits while Git runs are caught);
@@ -393,6 +400,35 @@ pub fn apply_key_replacements_checked<C, F>(
     expected_files: &[ExpectedFileHash],
     language: ReplacementLanguage,
     mode: ReplacementMode,
+    verify_checkout: C,
+    authorize_commit: F,
+) -> Result<KeyReplacementApplyResult, String>
+where
+    C: Fn(&str) -> Result<(), String>,
+    F: Fn(&str) -> Result<(), String>,
+{
+    apply_key_replacements_bound(
+        repo,
+        actor_roles,
+        input,
+        expected_files,
+        language,
+        mode,
+        None,
+        verify_checkout,
+        authorize_commit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_key_replacements_bound<C, F>(
+    repo: &Path,
+    actor_roles: &[String],
+    input: &str,
+    expected_files: &[ExpectedFileHash],
+    language: ReplacementLanguage,
+    mode: ReplacementMode,
+    checkout_binding: Option<(&str, &str)>,
     verify_checkout: C,
     authorize_commit: F,
 ) -> Result<KeyReplacementApplyResult, String>
@@ -424,10 +460,13 @@ where
         .collect();
     if expected_files.len() != preview.files.len()
         || expected_map.len() != preview.files.len()
-        || preview
-            .files
-            .iter()
-            .any(|f| expected_map.get(f.path.as_str()).copied() != Some(f.hash.as_str()))
+        || preview.files.iter().any(|f| {
+            let wanted_hash = match checkout_binding {
+                Some((branch, head)) => bind_preview_file_hash(branch, head, &f.hash),
+                None => f.hash.clone(),
+            };
+            expected_map.get(f.path.as_str()).copied() != Some(wanted_hash.as_str())
+        })
     {
         return Err(
             "Файлы изменились после предпросмотра. Обновите предпросмотр и повторите операцию."

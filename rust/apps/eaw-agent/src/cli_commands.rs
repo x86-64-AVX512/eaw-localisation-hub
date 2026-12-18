@@ -289,6 +289,17 @@ pub(crate) async fn read_document(
                 503,
             )
         })?;
+        if head != pinned_head {
+            return Err(if plan.is_some() {
+                CliError::new(
+                    "STALE_REVISION",
+                    "The Git workspace or HEAD changed since preview. Preview again.",
+                    409,
+                )
+            } else {
+                workspace_busy()
+            });
+        }
         let blob = blob.map_err(|_| {
             CliError::new(
                 "GIT_UNAVAILABLE",
@@ -608,20 +619,19 @@ pub(crate) async fn read_document(
             .ok_or_else(workspace_busy)?;
         if !hub.workspace_ready()
             || workspace != hub.workspace()
-            || verified_head
-                .as_ref()
-                .is_some_and(|head| *head != hub.head())
+            || (ticket.is_empty()
+                && (hub.head() != pinned_head
+                    || verified_head.as_deref() != Some(pinned_head.as_str())))
         {
             return Err(workspace_busy());
         }
         if ticket.is_empty() {
             let repo = hub.options().repo.clone();
             let expected_workspace = workspace.clone();
-            let expected_head = verified_head.clone();
+            let expected_head = pinned_head.clone();
             let checkout_matches = tokio::task::spawn_blocking(move || {
                 crate::repo_sync::repository_snapshot(&repo).is_ok_and(|snap| {
-                    snap.branch == expected_workspace
-                        && expected_head.as_deref() == Some(snap.head.as_str())
+                    snap.branch == expected_workspace && snap.head == expected_head
                 })
             })
             .await
