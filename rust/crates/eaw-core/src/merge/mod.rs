@@ -1606,23 +1606,21 @@ fn restore_bulk_key_placeholders(
                 {
                     let gap_keys: Vec<String> =
                         projected_gap.iter().filter_map(|r| r.key.clone()).collect();
-                    if !gap_keys.is_empty() {
-                        plans.push(BulkGroupPlan {
-                            git_start,
-                            git_end,
-                            projected_start,
-                            projected_end,
-                            keys: gap_keys,
-                            mode: BulkGroupMode::OnlyDeletedSpacing {
-                                prefix_len: first_key,
-                                suffix_start: last_key + 1,
-                            },
-                        });
-                        continue;
-                    }
-                    // When restored keys were appended outside `projected_gap` (e.g. at EOF by
-                    // `render_with_choices`), fall through to `General` so they are pulled into
-                    // the gap and placed cleanly relative to `git_gap`.
+                    // Match `merge.mts:364-376`: always handle this proven deletion footprint
+                    // inside `OnlyDeletedSpacing` (even when `gap_keys` is empty, emitting
+                    // `[...prefix, ...suffix]` and NOT falling through to `General`).
+                    plans.push(BulkGroupPlan {
+                        git_start,
+                        git_end,
+                        projected_start,
+                        projected_end,
+                        keys: gap_keys,
+                        mode: BulkGroupMode::OnlyDeletedSpacing {
+                            prefix_len: first_key,
+                            suffix_start: last_key + 1,
+                        },
+                    });
+                    continue;
                 }
             }
         }

@@ -425,6 +425,32 @@ fn differential_restored_placeholder_and_duplicate_selection() {
     );
     assert_eq!(json!(rust_ov), js_ov);
 
+    // Regression 3E-8 #2: `P A Q R C S D` vs `X P R Q S` (no trailing newline) with
+    // `Local: X P A Q R C S D` must match `merge.mts:364-376` byte-for-byte and never glue `S` and `D`.
+    let ov_eol_git = "l_russian:\n P:0 \"P\"\n A:0 \"A\"\n Q:0 \"Q\"\n R:0 \"R\"\n C:0 \"C\"\n S:0 \"S\"\n D:0 \"D\"";
+    let ov_eol_shared = "l_russian:\n X:0 \"X\"\n P:0 \"P\"\n R:0 \"R\"\n Q:0 \"Q\"\n S:0 \"S\"";
+    let ov_eol_local = "l_russian:\n X:0 \"X\"\n P:0 \"P\"\n A:0 \"A\"\n Q:0 \"Q\"\n R:0 \"R\"\n C:0 \"C\"\n S:0 \"S\"\n D:0 \"D\"";
+    let rust_ov_eol = set_localisation_selection(
+        ov_eol_git,
+        ov_eol_shared,
+        ov_eol_local,
+        "__file_structure__",
+        true,
+    )
+    .unwrap();
+    let js_ov_eol = oracle(
+        "set_selection",
+        json!({
+            "git": ov_eol_git,
+            "shared": ov_eol_shared,
+            "local": ov_eol_local,
+            "changeId": "__file_structure__",
+            "include": true,
+        }),
+    );
+    assert_eq!(json!(rust_ov_eol), js_ov_eol);
+    assert!(!rust_ov_eol.contains("\"S\" D:0"));
+
     // Duplicate-key occurrence toggle (occ:2:DUP).
     let dup_git = "l_russian:\n DUP:0 \"Один\"\n DUP:0 \"Два\"\n";
     let dup_shared = "l_russian:\n DUP:0 \"Один (нов)\"\n DUP:0 \"Два (нов)\"\n";

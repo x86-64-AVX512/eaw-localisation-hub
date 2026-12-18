@@ -64,7 +64,7 @@ struct HubState {
     clients: Vec<ClientRooms>,
     stall_aborts: Vec<(mpsc::WeakSender<Value>, watch::Sender<bool>)>,
     ticket_removals: HashMap<String, Vec<TicketRemoval>>,
-    pending_seeds: HashMap<String, String>,
+    pending_seeds: HashMap<String, (u64, String)>,
     tasks: Vec<JoinHandle<()>>,
     flush_timeout: Duration,
     projection_timeout: Duration,
@@ -485,32 +485,40 @@ impl AgentHub {
             .map(str::to_owned)
     }
 
-    pub(crate) fn record_pending_seed(&self, document: &str, text: &str) {
-        self.0
-            .state
-            .lock()
-            .expect("hub state")
-            .pending_seeds
-            .insert(document.to_owned(), text.to_owned());
+    pub(crate) fn record_pending_seed(&self, expected_revision: u64, document: &str, text: &str) {
+        let mut state = self.0.state.lock().expect("hub state");
+        if state.revision == expected_revision {
+            state
+                .pending_seeds
+                .insert(document.to_owned(), (expected_revision, text.to_owned()));
+        }
     }
 
-    pub(crate) fn get_pending_seed(&self, document: &str) -> Option<String> {
-        self.0
-            .state
-            .lock()
-            .expect("hub state")
+    pub(crate) fn get_pending_seed(
+        &self,
+        expected_revision: u64,
+        document: &str,
+    ) -> Option<String> {
+        let state = self.0.state.lock().expect("hub state");
+        if state.revision != expected_revision {
+            return None;
+        }
+        state
             .pending_seeds
             .get(document)
-            .cloned()
+            .filter(|(rev, _)| *rev == expected_revision)
+            .map(|(_, text)| text.clone())
     }
 
-    pub(crate) fn clear_pending_seed(&self, document: &str) {
-        self.0
-            .state
-            .lock()
-            .expect("hub state")
+    pub(crate) fn clear_pending_seed(&self, expected_revision: u64, document: &str) {
+        let mut state = self.0.state.lock().expect("hub state");
+        if state
             .pending_seeds
-            .remove(document);
+            .get(document)
+            .is_some_and(|(rev, _)| *rev == expected_revision)
+        {
+            state.pending_seeds.remove(document);
+        }
     }
 
     pub(crate) fn consume_ticket_removal(&self, document: &str, reason: &str) -> bool {
@@ -529,6 +537,7 @@ impl AgentHub {
 
     pub fn reject_session(&self) {
         let mut state = self.0.state.lock().expect("hub state");
+        state.pending_seeds.clear();
         if state.identity.take().is_some() {
             state.rooms.clear();
             state.clients.clear();
@@ -547,6 +556,7 @@ impl AgentHub {
         if state.revision != expected_revision {
             return;
         }
+        state.pending_seeds.clear();
         if state.identity.take().is_some() {
             state.rooms.clear();
             state.clients.clear();
@@ -586,6 +596,7 @@ impl AgentHub {
                 state.identity = None;
                 state.rooms.clear();
                 state.clients.clear();
+                state.pending_seeds.clear();
                 state.revision = state.revision.wrapping_add(1);
                 self.0
                     .lifecycle
@@ -653,8 +664,8 @@ impl AgentHub {
             self.reject_session_if_revision(revision);
             return Err("Требуется подтверждённая сессия Hub.".into());
         };
-        let migrate_info = {
-            let state = self.0.state.lock().expect("hub state");
+        let (expected_rev_after, migrate_info) = {
+            let mut state = self.0.state.lock().expect("hub state");
             if state.revision != revision
                 || state.token.as_str() != used_token.as_str()
                 || self.0.gate.is_closing()
@@ -666,7 +677,22 @@ impl AgentHub {
                 .as_ref()
                 .is_some_and(|old| old["id"] != user["id"] || old["roles"] != user["roles"]);
             let first_or_replaced = state.identity.is_none() || replaced;
-            first_or_replaced.then(|| {
+            if replaced {
+                // Immediately revoke old identity/roles and close rooms BEFORE running
+                // legacy recovery migration so downgraded permissions cannot linger.
+                state.identity = None;
+                state.rooms.clear();
+                state.clients.clear();
+                state.pending_seeds.clear();
+                state.revision = state.revision.wrapping_add(1);
+                self.0
+                    .lifecycle
+                    .send_modify(|rev| *rev = rev.wrapping_add(1));
+                self.0
+                    .access_lost
+                    .send_modify(|rev| *rev = rev.wrapping_add(1));
+            }
+            let info = first_or_replaced.then(|| {
                 (
                     self.0.options.state.clone(),
                     self.0.options.repo.clone(),
@@ -674,7 +700,8 @@ impl AgentHub {
                     self.0.options.server.clone(),
                     user["id"].as_str().unwrap_or("").to_owned(),
                 )
-            })
+            });
+            (state.revision, info)
         };
         // Complete legacy native recovery migration BEFORE publishing `state.identity`
         // so no newly opened document room can race with file renames.
@@ -694,27 +721,11 @@ impl AgentHub {
         }
         {
             let mut state = self.0.state.lock().expect("hub state");
-            if state.revision != revision
+            if state.revision != expected_rev_after
                 || state.token.as_str() != used_token.as_str()
                 || self.0.gate.is_closing()
             {
                 return Err("Сессия Hub изменилась.".into());
-            }
-            let replaced = state
-                .identity
-                .as_ref()
-                .is_some_and(|old| old["id"] != user["id"] || old["roles"] != user["roles"]);
-            if replaced {
-                state.rooms.clear();
-                state.clients.clear();
-                state.pending_seeds.clear();
-                state.revision = state.revision.wrapping_add(1);
-                self.0
-                    .lifecycle
-                    .send_modify(|rev| *rev = rev.wrapping_add(1));
-                self.0
-                    .access_lost
-                    .send_modify(|rev| *rev = rev.wrapping_add(1));
             }
             state.identity = Some(user.clone());
             if let Ok(health) = health {
@@ -846,9 +857,9 @@ impl AgentHub {
             let text = String::from_utf8(bytes).map_err(|error| error.to_string())?;
             eaw_core::text::without_utf8_bom(&text).to_owned()
         } else {
-            base
+            base.clone()
         };
-        Ok(json!({"ticket": ticket, "text": text}))
+        Ok(json!({"ticket": ticket, "text": text, "gitBase": base}))
     }
 
     pub async fn close(&self) {

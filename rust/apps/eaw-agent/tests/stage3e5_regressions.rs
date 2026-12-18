@@ -1162,6 +1162,27 @@ async fn rejected_oversized_review_update_desyncs_tab_and_blocks_dependent_edits
             .contains("недоступна"),
         "desynced tab must not execute snapshot writes, got: {err3}"
     );
+    // Follow-up control commands like `historyRestore` from the desynced tab MUST ALSO be rejected (3E-8 #4).
+    ws.send(ClientWsMsg::Text(
+        json!({
+            "type": "historyRestore",
+            "path": file,
+            "id": "rev-1",
+            "headId": "head-1"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let err4 = recv_json_matching(&mut ws, |v| v["type"] == "error").await;
+    assert!(
+        err4["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("рассинхронизирована"),
+        "desynced tab must not execute historyRestore, got: {err4}"
+    );
     assert_eq!(binary_received.load(Ordering::Acquire), 0);
 
     server.close().await;
@@ -1257,31 +1278,50 @@ async fn cli_grant_http_request_rejects_account_switch_during_delayed_body() {
     .await
     .unwrap();
 
-    // Open a raw TCP connection and send ONLY HTTP headers first so Axum enters
-    // `handle_cli_route`, pins Alice's session revision, and pauses awaiting the body.
+    // Open a raw TCP connection with `Expect: 100-continue` so hyper/axum sends
+    // `HTTP/1.1 100 Continue` ONLY after entering `handle_cli_route`, pinning Alice's
+    // session revision, and beginning to poll the JSON body.
     let body = r#"{"minutes":15,"label":"DelayedGrant"}"#;
     let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", server.port))
         .await
         .unwrap();
     let headers_part = format!(
-        "POST /api/cli/v1/grants HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /api/cli/v1/grants HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
         server.port,
         server.token,
         body.len()
     );
     stream.write_all(headers_part.as_bytes()).await.unwrap();
     stream.flush().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let mut interim = Vec::new();
+    let mut chunk = [0u8; 256];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !interim.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "connection closed before 100 Continue");
+            interim.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await
+    .expect("timed out waiting for HTTP/1.1 100 Continue barrier");
+    let interim_str = String::from_utf8_lossy(&interim);
+    assert!(
+        interim_str.starts_with("HTTP/1.1 100 Continue\r\n"),
+        "expected deterministic 100 Continue barrier, got:\n{interim_str}"
+    );
 
     // Switch account to Bob BEFORE sending the JSON body.
     *active_token.lock().unwrap() = "token-B".to_owned();
     hub.reload_review_credential().await.unwrap();
 
-    // Now finish transmitting the body.
+    // Now finish transmitting the body and read the final response with a timeout.
     stream.write_all(body.as_bytes()).await.unwrap();
     stream.flush().await.unwrap();
     let mut raw_resp = String::new();
-    stream.read_to_string(&mut raw_resp).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut raw_resp))
+        .await
+        .expect("timed out reading final 409 response")
+        .unwrap();
     assert!(
         raw_resp.starts_with("HTTP/1.1 409 "),
         "delayed-body grant request across account switch must fail with 409, got:\n{raw_resp}"
@@ -1407,14 +1447,35 @@ async fn ambiguous_unseeded_ticket_blocks_document_ready_until_seeded() {
     .await
     .unwrap();
 
-    let err = recv_json_matching(&mut ws, |v| v["type"] == "error").await;
-    assert!(
-        err["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Инициализация тикета ещё не завершена"),
-        "expected unfinished-seed warning instead of ready on empty doc, got: {err}"
-    );
+    // Inspect EVERY frame from `open` onwards so no premature `documentReady` before
+    // `error` can ever be silently skipped (3E-8 #13).
+    let mut saw_error = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let ClientWsMsg::Text(txt) = frame
+                && let Ok(val) = serde_json::from_str::<Value>(&txt)
+            {
+                assert_ne!(
+                    val["type"], "documentReady",
+                    "ambiguous unseeded ticket emitted premature documentReady before error: {val}"
+                );
+                if val["type"] == "error" {
+                    assert!(
+                        val["message"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("Инициализация тикета ещё не завершена"),
+                        "expected unfinished-seed warning instead of ready on empty doc, got: {val}"
+                    );
+                    saw_error = true;
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for unfinished-seed error");
+    assert!(saw_error, "expected unfinished-seed error frame");
     let got_ready = tokio::time::timeout(Duration::from_millis(350), async {
         while let Some(Ok(frame)) = ws.next().await {
             if let ClientWsMsg::Text(txt) = frame
