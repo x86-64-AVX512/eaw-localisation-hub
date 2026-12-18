@@ -460,6 +460,13 @@ impl AgentHub {
         })
     }
 
+    pub(crate) fn identity_id(&self) -> Option<String> {
+        self.0.state.lock().expect("hub state").identity.as_ref()?["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    }
+
     pub(crate) fn consume_ticket_removal(&self, document: &str, reason: &str) -> bool {
         self.0
             .state
@@ -691,8 +698,14 @@ impl AgentHub {
         if !crate::cli_api::is_cli_uuid(id) {
             return Err("Некорректный идентификатор тикета.".into());
         }
+        let encoded_file: String =
+            url::form_urlencoded::byte_serialize(relative.as_bytes()).collect();
         let snapshot = self
-            .request(&format!("/api/tickets/{id}/snapshot"), Method::GET, None)
+            .request(
+                &format!("/api/tickets/{id}/snapshot?file={encoded_file}"),
+                Method::GET,
+                None,
+            )
             .await?;
         let ticket = &snapshot["ticket"];
         if !ticket["files"]
@@ -1203,7 +1216,12 @@ impl ReviewHubBackend for AgentHub {
             .iter()
             .filter(|client| client.session_id.as_deref() == Some(session_id))
             .flat_map(|client| client.paths.values())
-            .all(|id| state.rooms.get(id).is_none_or(|room| !room.is_dirty()));
+            .all(|id| {
+                state
+                    .rooms
+                    .get(id)
+                    .is_none_or(|room| room.tx.is_closed() || !room.is_dirty())
+            });
         Box::pin(std::future::ready(can_sleep))
     }
 
@@ -1405,7 +1423,7 @@ impl SyncHubBridge for AgentHub {
             .expect("hub state")
             .rooms
             .values()
-            .any(RoomEndpoint::is_dirty)
+            .any(|room| !room.tx.is_closed() && room.is_dirty())
             .then_some("syncing")
     }
 

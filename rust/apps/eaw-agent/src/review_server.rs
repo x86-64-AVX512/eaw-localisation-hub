@@ -63,8 +63,8 @@ use crate::tracked_fs::{MAX_TRACKED_TEXT_BYTES, normalise_tracked_path, read_tra
 
 const MAX_STATIC_LIST_FILES: usize = 10_000;
 const MAX_MULTIPLEX_CHANNELS: usize = 20;
-const WS_OUTBOUND_CAPACITY: usize = 256;
-const WS_MUX_CHANNEL_CAPACITY: usize = 128;
+const WS_OUTBOUND_CAPACITY: usize = 4096;
+const WS_MUX_CHANNEL_CAPACITY: usize = 4096;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const WS_SLEEP_PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
