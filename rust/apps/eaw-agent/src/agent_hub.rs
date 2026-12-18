@@ -29,22 +29,28 @@ use crate::review_server::ReviewHubBackend;
 use crate::session::{AgentHttpRequest, build_agent_http_client, request_agent_json};
 use crate::tracked_fs::normalise_tracked_path;
 
+type TokenReader = Arc<dyn Fn(&str) -> Result<Zeroizing<String>, String> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct AgentHub(Arc<Inner>);
 
 struct Inner {
     options: AgentOptions,
-    token: Zeroizing<String>,
+    token_reader: Option<TokenReader>,
     http: reqwest::Client,
     gate: CheckoutGate,
     state: Mutex<HubState>,
+    reload_lock: tokio::sync::Mutex<()>,
     lifecycle: watch::Sender<u64>,
     access_lost: watch::Sender<u64>,
+    credential_changes: watch::Sender<u64>,
     cli_plans: crate::cli_commands::CliPlans,
     session_connected: AtomicBool,
 }
 
 struct HubState {
+    token: Zeroizing<String>,
+    last_credential_read: Option<Instant>,
     identity: Option<Value>,
     revision: u64,
     server_version: String,
@@ -77,7 +83,32 @@ struct TicketRemoval {
 }
 
 impl AgentHub {
-    pub fn new(mut options: AgentOptions) -> Result<Self, String> {
+    pub fn new(options: AgentOptions) -> Result<Self, String> {
+        let reader: Option<TokenReader> = if options.use_windows_credentials {
+            #[cfg(windows)]
+            {
+                Some(Arc::new(|server: &str| {
+                    crate::session::read_windows_agent_token(server).map_err(|e| e.to_string())
+                }))
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        } else {
+            None
+        };
+        Self::build(options, reader)
+    }
+
+    pub fn with_token_reader<F>(options: AgentOptions, reader: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Result<Zeroizing<String>, String> + Send + Sync + 'static,
+    {
+        Self::build(options, Some(Arc::new(reader)))
+    }
+
+    fn build(mut options: AgentOptions, token_reader: Option<TokenReader>) -> Result<Self, String> {
         let checkout = crate::repo_sync::repository_snapshot(&options.repo)?;
         let head = checkout.head;
         let workspace = options.workspace.clone();
@@ -85,12 +116,15 @@ impl AgentHub {
         let token = Zeroizing::new(std::mem::take(&mut options.token));
         let (lifecycle, _) = watch::channel(0);
         let (access_lost, _) = watch::channel(0);
+        let (credential_changes, _) = watch::channel(0);
         Ok(Self(Arc::new(Inner {
             options,
-            token,
+            token_reader,
             http: build_agent_http_client()?,
             gate: CheckoutGate::default(),
             state: Mutex::new(HubState {
+                token,
+                last_credential_read: None,
                 identity: None,
                 revision: 0,
                 server_version: String::new(),
@@ -109,8 +143,10 @@ impl AgentHub {
                 disk_merge_timeout: Duration::from_secs(10),
                 materialise_retry_delay: Duration::from_millis(500),
             }),
+            reload_lock: tokio::sync::Mutex::new(()),
             lifecycle,
             access_lost,
+            credential_changes,
             cli_plans: Default::default(),
             session_connected: AtomicBool::new(false),
         })))
@@ -124,6 +160,14 @@ impl AgentHub {
         self.0.access_lost.subscribe()
     }
 
+    pub fn credential_changes(&self) -> watch::Receiver<u64> {
+        self.0.credential_changes.subscribe()
+    }
+
+    pub fn has_token_reader(&self) -> bool {
+        self.0.token_reader.is_some()
+    }
+
     pub(crate) fn lifecycle(&self) -> watch::Receiver<u64> {
         self.0.lifecycle.subscribe()
     }
@@ -132,24 +176,62 @@ impl AgentHub {
         &self.0.options
     }
 
-    pub(crate) fn token(&self) -> &str {
-        &self.0.token
+    pub(crate) fn token(&self) -> Zeroizing<String> {
+        self.0.state.lock().expect("hub state").token.clone()
     }
 
     pub async fn watch_session(
         &self,
-        shutdown: watch::Receiver<bool>,
+        mut shutdown: watch::Receiver<bool>,
     ) -> crate::session::SessionWatchEvent {
-        if self.token().is_empty() {
+        let mut cred_rx = self.credential_changes();
+        let (token, revision) = {
+            let state = self.0.state.lock().expect("hub state");
+            (state.token.clone(), state.revision)
+        };
+        if token.is_empty() {
             return crate::session::SessionWatchEvent::Unsupported;
         }
-        crate::session::watch_agent_session_once_observed(
+        let (stop_tx, stop_rx) = watch::channel(*shutdown.borrow());
+        let relay = tokio::spawn(async move {
+            loop {
+                if *shutdown.borrow() {
+                    let _ = stop_tx.send(true);
+                    break;
+                }
+                tokio::select! {
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow() {
+                            let _ = stop_tx.send(true);
+                            break;
+                        }
+                    }
+                    res = cred_rx.changed() => {
+                        if res.is_err() {
+                            let _ = stop_tx.send(true);
+                            break;
+                        }
+                        let _ = stop_tx.send(true);
+                        break;
+                    }
+                }
+            }
+        });
+        let event = crate::session::watch_agent_session_once_observed(
             &self.options().server,
-            self.token(),
-            shutdown,
+            token.as_str(),
+            stop_rx,
             Some(&self.0.session_connected),
         )
-        .await
+        .await;
+        relay.abort();
+        if matches!(event, crate::session::SessionWatchEvent::Rejected { .. }) {
+            // Only reject if this token is still active (avoid rejecting a freshly loaded account).
+            if self.token().as_str() == token.as_str() {
+                self.reject_session_if_revision(revision);
+            }
+        }
+        event
     }
 
     pub(crate) fn head(&self) -> String {
@@ -407,8 +489,96 @@ impl AgentHub {
         }
     }
 
+    pub(crate) fn reject_session_if_revision(&self, expected_revision: u64) {
+        let mut state = self.0.state.lock().expect("hub state");
+        if state.revision != expected_revision {
+            return;
+        }
+        if state.identity.take().is_some() {
+            state.rooms.clear();
+            state.clients.clear();
+            state.revision = state.revision.wrapping_add(1);
+            self.0
+                .lifecycle
+                .send_modify(|rev| *rev = rev.wrapping_add(1));
+            self.0
+                .access_lost
+                .send_modify(|rev| *rev = rev.wrapping_add(1));
+        }
+    }
+
+    /// Re-reads the stored Windows Credential Manager token (when enabled), invalidates
+    /// active rooms/grants/session-watcher if the token changed or was removed, and
+    /// refreshes the signed-in identity against `/api/auth/me`.
+    pub async fn reload_review_credential(&self) -> Result<(), String> {
+        let _reload = self.0.reload_lock.lock().await;
+        if self.0.gate.is_closing() {
+            return Err("Desktop Agent останавливается.".into());
+        }
+        if let Some(reader) = self.0.token_reader.clone() {
+            let server = self.options().server.clone();
+            {
+                self.0.state.lock().expect("hub state").last_credential_read = Some(Instant::now());
+            }
+            let next_token = tokio::task::spawn_blocking(move || reader(&server))
+                .await
+                .map_err(|error| error.to_string())??;
+            if self.0.gate.is_closing() {
+                return Err("Desktop Agent останавливается.".into());
+            }
+            let mut state = self.0.state.lock().expect("hub state");
+            if state.token.as_str() != next_token.as_str() {
+                state.token = next_token;
+                state.identity = None;
+                state.rooms.clear();
+                state.clients.clear();
+                state.revision = state.revision.wrapping_add(1);
+                self.0
+                    .lifecycle
+                    .send_modify(|rev| *rev = rev.wrapping_add(1));
+                self.0
+                    .access_lost
+                    .send_modify(|rev| *rev = rev.wrapping_add(1));
+                self.0
+                    .credential_changes
+                    .send_modify(|rev| *rev = rev.wrapping_add(1));
+            }
+        }
+        if self.token().is_empty() {
+            self.reject_session();
+            return Err(crate::session::REVIEW_LOGIN_REQUIRED.into());
+        }
+        self.refresh_account().await
+    }
+
+    /// Periodic 15s account check matching JS `agent-hub.mjs`: re-reads Credential Manager
+    /// at most once per 60s when access is currently denied, otherwise refreshes `/api/auth/me`.
+    pub async fn periodic_account_refresh(&self) -> Result<(), String> {
+        let should_reload = self.0.token_reader.is_some()
+            && self.review_access_denied()
+            && self
+                .0
+                .state
+                .lock()
+                .expect("hub state")
+                .last_credential_read
+                .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(60));
+        if should_reload {
+            self.reload_review_credential().await
+        } else {
+            self.refresh_account().await
+        }
+    }
+
     pub async fn refresh_account(&self) -> Result<(), String> {
-        let revision = self.revision();
+        let (revision, used_token) = {
+            let state = self.0.state.lock().expect("hub state");
+            (state.revision, state.token.clone())
+        };
+        if used_token.is_empty() {
+            self.reject_session_if_revision(revision);
+            return Err(crate::session::REVIEW_LOGIN_REQUIRED.into());
+        }
         let (account, health) = tokio::join!(
             self.request("/api/auth/me", Method::GET, None),
             self.request("/health", Method::GET, None),
@@ -420,13 +590,14 @@ impl AgentHub {
                 && user["temporaryPassword"] != true
         });
         let Some(user) = user else {
-            if self.revision() == revision {
-                self.reject_session();
-            }
+            self.reject_session_if_revision(revision);
             return Err("Требуется подтверждённая сессия Hub.".into());
         };
         let mut state = self.0.state.lock().expect("hub state");
-        if state.revision != revision || self.0.gate.is_closing() {
+        if state.revision != revision
+            || state.token.as_str() != used_token.as_str()
+            || self.0.gate.is_closing()
+        {
             return Err("Сессия Hub изменилась.".into());
         }
         let replaced = state
@@ -458,12 +629,15 @@ impl AgentHub {
         method: Method,
         body: Option<String>,
     ) -> Result<Value, String> {
-        let revision = self.revision();
+        let (revision, token) = {
+            let state = self.0.state.lock().expect("hub state");
+            (state.revision, state.token.clone())
+        };
         let timeout_ms = (method != Method::GET).then_some(40_000);
         let result = request_agent_json(
             &self.0.http,
             &self.options().server,
-            self.token(),
+            token.as_str(),
             route,
             AgentHttpRequest {
                 method,
@@ -488,7 +662,7 @@ impl AgentHub {
                 )
             ) || (route == "/api/auth/me" && matches!(error.status, Some(401 | 403)))
             {
-                self.reject_session();
+                self.reject_session_if_revision(revision);
             }
             error.message
         })
@@ -714,13 +888,31 @@ impl AgentHub {
             id
         };
         let room = state.rooms.get(&id).ok_or("Сначала откройте документ.")?;
-        room.tx
-            .try_send(DocumentRequest {
-                path: path.clone(),
-                message,
-                reply: reply.clone(),
-            })
-            .map_err(|_| "Очередь документа занята.".to_owned())?;
+        let msg_type = message["type"].as_str().unwrap_or("");
+        // Drop ephemeral cursor/presence pings before they can crowd out CRDT updates.
+        if matches!(msg_type, "cursor" | "activate") && room.tx.capacity() < 256 {
+            return Ok(());
+        }
+        let is_mutating_crdt = matches!(
+            msg_type,
+            "reviewUpdate" | "edit" | "snapshot" | "undo" | "redo"
+        );
+        if let Err(err) = room.tx.try_send(DocumentRequest {
+            path: path.clone(),
+            message,
+            reply: reply.clone(),
+        }) {
+            if is_mutating_crdt && matches!(err, mpsc::error::TrySendError::Full(_)) {
+                room.request_resync();
+                let _ = reply.try_send(json!({
+                    "type": "documentStatus",
+                    "path": path,
+                    "status": "offline",
+                    "message": "Очередь документа переполнена; выполняется повторная синхронизация.",
+                }));
+            }
+            return Err("Очередь документа занята.".to_owned());
+        }
         if open {
             if let Some(previous) = previous.as_deref().filter(|old| *old != id)
                 && let Some(room) = state.rooms.get(previous)
@@ -760,8 +952,11 @@ impl ReviewHubBackend for AgentHub {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async {
+            let result = self.reload_review_credential().await;
             if self.review_access_denied() {
-                self.refresh_account().await
+                Err(result
+                    .err()
+                    .unwrap_or_else(|| crate::session::REVIEW_LOGIN_REQUIRED.into()))
             } else {
                 Ok(())
             }
@@ -1197,6 +1392,10 @@ impl CliHubAccess for AgentHub {
 impl SyncHubBridge for AgentHub {
     fn active_workspace(&self) -> Option<String> {
         Some(self.workspace())
+    }
+
+    fn server_url(&self) -> Option<String> {
+        Some(self.options().server.clone())
     }
 
     fn review_blocker_reason(&self) -> Option<&'static str> {

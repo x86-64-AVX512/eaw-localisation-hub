@@ -297,10 +297,15 @@ pub fn read_tracked_text_file_with_relative(
             "Tracked file exceeds maximum allowed size.".into(),
         ));
     }
-    Ok((relative, String::from_utf8_lossy(&raw).into_owned()))
+    let text = String::from_utf8(raw).map_err(|_| {
+        TrackedFsError::Io(format!(
+            "Файл локализации содержит некорректные байты UTF-8: {relative}"
+        ))
+    })?;
+    Ok((relative, text))
 }
 
-/// Securely reads a tracked UTF-8 localisation file (bounded, lossy UTF-8 matching Node.js).
+/// Securely reads a tracked strict-UTF-8 localisation file (bounded).
 pub fn read_tracked_text_file(
     repo_root: &Path,
     absolute_path: &Path,
@@ -480,7 +485,11 @@ where
             "Tracked file exceeds maximum allowed size.".into(),
         ));
     }
-    let current = String::from_utf8_lossy(&raw_current).into_owned();
+    let current = String::from_utf8(raw_current).map_err(|_| {
+        TrackedFsError::Io(format!(
+            "Файл локализации содержит некорректные байты UTF-8 и не может быть безопасно перезаписан: {canonical_rel}"
+        ))
+    })?;
 
     if let Some(expected) = expected_text
         && normalise_line_endings(without_utf8_bom(&current)) != expected

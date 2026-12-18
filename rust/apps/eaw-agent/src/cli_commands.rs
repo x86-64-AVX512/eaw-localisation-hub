@@ -7,7 +7,9 @@ use std::time::{Duration, SystemTime};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use eaw_core::constants::{MAX_MESSAGE_BYTES, PROTOCOL_VERSION, is_tracked_relative_path};
-use eaw_core::localisation::records::{localisation_language, read_localisation_line};
+use eaw_core::localisation::records::{
+    is_valid_record_key, localisation_language, read_localisation_line,
+};
 use eaw_core::localisation::replace::scan_localisation_entries;
 use eaw_core::protocol::validate_server_message;
 use futures_util::{SinkExt, StreamExt};
@@ -31,6 +33,8 @@ struct CliPlan {
     grant: String,
     file: String,
     ticket: String,
+    workspace: String,
+    head: String,
     revision: String,
     expires: SystemTime,
     entry: eaw_core::localisation::replace::LocalisationEntry,
@@ -105,13 +109,7 @@ pub(crate) async fn search(
 ) -> Result<Value, CliError> {
     let key = input["key"]
         .as_str()
-        .filter(|key| {
-            !key.is_empty()
-                && key.len() <= 512
-                && key
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
-        })
+        .filter(|key| key.len() <= 512 && is_valid_record_key(key))
         .ok_or_else(|| CliError::new("INVALID_ARGUMENT", "Invalid localisation key.", 400))?;
     let language = match input["lang"].as_str().unwrap_or("") {
         "ru" | "russian" => Some("russian"),
@@ -177,6 +175,8 @@ pub(crate) async fn read_document(
     if !hub.workspace_ready() {
         return Err(workspace_busy());
     }
+    let workspace = hub.workspace();
+    let pinned_head = hub.head();
     if !hub.cli_supported()
         && hub
             .request("/health", axum::http::Method::GET, None)
@@ -202,6 +202,16 @@ pub(crate) async fn read_document(
         .then(|| request_uuid(&input["plan"], "plan ID"))
         .transpose()?;
     let plan = plan_id.map(|id| plans.get(id, &grant.id)).transpose()?;
+    if let Some(plan) = &plan
+        && plan.ticket.is_empty()
+        && (plan.workspace != workspace || plan.head != pinned_head)
+    {
+        return Err(CliError::new(
+            "STALE_REVISION",
+            "The Git workspace or HEAD changed since preview. Preview again.",
+            409,
+        ));
+    }
     let relative = plan
         .as_ref()
         .map(|plan| plan.file.clone())
@@ -242,13 +252,7 @@ pub(crate) async fn read_document(
         .get("key")
         .map(|key| {
             key.as_str()
-                .filter(|key| {
-                    !key.is_empty()
-                        && key.len() <= 512
-                        && key.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
-                        })
-                })
+                .filter(|key| key.len() <= 512 && is_valid_record_key(key))
                 .ok_or_else(|| CliError::new("INVALID_ARGUMENT", "Invalid localisation key.", 400))
         })
         .transpose()?;
@@ -262,7 +266,6 @@ pub(crate) async fn read_document(
     } else {
         None
     };
-    let workspace = hub.workspace();
     let document_id = if ticket.is_empty() {
         format!("{workspace}:{relative}")
     } else {
@@ -304,7 +307,7 @@ pub(crate) async fn read_document(
         .map_err(|_| unavailable())?;
     request.headers_mut().insert(
         axum::http::header::AUTHORIZATION,
-        format!("Bearer {}", hub.token())
+        format!("Bearer {}", hub.token().as_str())
             .parse()
             .map_err(|_| unavailable())?,
     );
@@ -507,6 +510,8 @@ pub(crate) async fn read_document(
                     grant: grant.id.clone(),
                     file: relative.clone(),
                     ticket: ticket.into(),
+                    workspace: workspace.clone(),
+                    head: pinned_head.clone(),
                     expires,
                     revision: revision.into(),
                     anchors: anchors(entry.start_byte, entry.end_byte)?,
@@ -515,6 +520,13 @@ pub(crate) async fn read_document(
                     submitted: false,
                 },
             )?;
+            if ticket.is_empty()
+                && (!hub.workspace_ready()
+                    || hub.workspace() != workspace
+                    || hub.head() != pinned_head)
+            {
+                return Err(workspace_busy());
+            }
             guard.ensure_authorized()?;
             result["key"] = json!(entry.key);
             result["line"] = json!(entry.line);
@@ -703,7 +715,10 @@ pub(crate) async fn read_document(
         let source = if initialised {
             shared
         } else if ticket.is_empty() {
-            hub.git_text(&hub.head(), &relative)
+            if !hub.workspace_ready() || hub.workspace() != workspace || hub.head() != pinned_head {
+                return Err(workspace_busy());
+            }
+            hub.git_text(&pinned_head, &relative)
                 .await
                 .map_err(|error| CliError::new("GIT_UNAVAILABLE", error, 503))?
         } else {
@@ -738,11 +753,25 @@ pub(crate) async fn read_document(
             result["line"] = json!(entry.line);
             result["text"] = json!(entry.text);
             if localisation_language(&relative, "") != "english" {
-                use crate::review_server::ReviewHubBackend;
-                result["english"] = hub.english_original(hub.options().repo.clone(), key.to_owned(), ticket.to_owned())
-                    .await.ok().map_or(Value::Null, |original| {
-                        json!({"commit":original.commit,"matches":original.matches.into_iter().take(20).collect::<Vec<_>>()})
-                    });
+                let english_res = if ticket.is_empty() {
+                    crate::git::context::english_original_at_commit(
+                        &hub.options().repo,
+                        key,
+                        &pinned_head,
+                    )
+                    .await
+                } else {
+                    use crate::review_server::ReviewHubBackend;
+                    hub.english_original(
+                        hub.options().repo.clone(),
+                        key.to_owned(),
+                        ticket.to_owned(),
+                    )
+                    .await
+                };
+                result["english"] = english_res.ok().map_or(Value::Null, |original| {
+                    json!({"commit":original.commit,"matches":original.matches.into_iter().take(20).collect::<Vec<_>>()})
+                });
             }
         } else {
             result["text"] = json!(source);
@@ -767,6 +796,11 @@ pub(crate) async fn read_document(
                 .expect("CLI response is an object")
                 .extend(fields.clone());
         }
+    }
+    if ticket.is_empty()
+        && (!hub.workspace_ready() || hub.workspace() != workspace || hub.head() != pinned_head)
+    {
+        return Err(workspace_busy());
     }
     guard.ensure_authorized()?;
     Ok(result)

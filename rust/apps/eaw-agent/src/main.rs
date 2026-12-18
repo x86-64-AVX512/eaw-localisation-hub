@@ -247,25 +247,56 @@ async fn run(mut options: AgentOptions) -> Result<(), String> {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
         loop {
             tick.tick().await;
-            let _ = account_hub.refresh_account().await;
+            let _ = account_hub.periodic_account_refresh().await;
         }
     });
     let watcher_hub = Arc::clone(&hub);
-    let (stop_session, session_stop_rx) = tokio::sync::watch::channel(false);
+    let (stop_session, mut session_stop_rx) = tokio::sync::watch::channel(false);
+    let mut credential_changes = hub.credential_changes();
     let session_task = tokio::spawn(async move {
         loop {
-            match watcher_hub.watch_session(session_stop_rx.clone()).await {
-                SessionWatchEvent::Rejected { .. } => {
-                    watcher_hub.reject_session();
-                    break;
-                }
-                SessionWatchEvent::Unsupported => break,
-                SessionWatchEvent::Disconnected => {}
-            }
             if *session_stop_rx.borrow() {
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            let event = watcher_hub.watch_session(session_stop_rx.clone()).await;
+            if *session_stop_rx.borrow() {
+                break;
+            }
+            match event {
+                SessionWatchEvent::Rejected { .. } | SessionWatchEvent::Unsupported => {
+                    if !watcher_hub.has_token_reader() {
+                        break;
+                    }
+                    // Wait until Control Panel loads a new credential or the agent shuts down.
+                    tokio::select! {
+                        res = session_stop_rx.changed() => {
+                            if res.is_err() || *session_stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        res = credential_changes.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                SessionWatchEvent::Disconnected => {
+                    tokio::select! {
+                        res = session_stop_rx.changed() => {
+                            if res.is_err() || *session_stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        res = credential_changes.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                }
+            }
         }
     });
     let checkout_hub = Arc::clone(&hub);

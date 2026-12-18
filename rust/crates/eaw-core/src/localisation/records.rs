@@ -44,7 +44,7 @@ fn is_language_header(body: &str) -> bool {
     is_trailing_comment_or_whitespace(after_colon)
 }
 
-fn is_valid_record_key(key: &str) -> bool {
+pub fn is_valid_record_key(key: &str) -> bool {
     !key.is_empty()
         && key
             .bytes()

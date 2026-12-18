@@ -19,8 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::tracked_fs::{
     MAX_TRACKED_TEXT_BYTES, TrackedFsError, WrittenReceipt, assert_canonical_containment,
-    read_tracked_bytes_bounded, read_tracked_text_file_with_relative, restore_tracked_raw_bytes,
-    write_tracked_text_file_checked,
+    read_tracked_bytes_bounded, restore_tracked_raw_bytes, write_tracked_text_file_checked,
 };
 
 const MAX_BATCH_ENTRIES: usize = 500;
@@ -212,8 +211,39 @@ pub fn preview_key_replacements(
     let mut source_errors = Vec::new();
 
     for absolute_path in collect_localisation_files(repo, language).map_err(|e| e.to_string())? {
-        let (relative, raw) = read_tracked_text_file_with_relative(repo, &absolute_path)
-            .map_err(|e| e.to_string())?;
+        let (relative, raw_bytes) =
+            read_tracked_bytes_bounded(repo, &absolute_path, MAX_TRACKED_TEXT_BYTES)
+                .map_err(|e| e.to_string())?;
+        let raw = match String::from_utf8(raw_bytes) {
+            Ok(text) => text,
+            Err(utf8_err) => {
+                // Only fail preview if this non-UTF-8 file actually holds one of the requested keys;
+                // never silently decode lossy UTF-8 into a write candidate.
+                let lossy = String::from_utf8_lossy(utf8_err.as_bytes());
+                let scanned = scan_localisation_entries(without_utf8_bom(&lossy));
+                let matched_key = scanned
+                    .entries
+                    .iter()
+                    .find(|e| wanted.contains_key(&e.key))
+                    .map(|e| (e.key.clone(), e.line))
+                    .or_else(|| {
+                        scanned
+                            .ambiguous_entries
+                            .iter()
+                            .find(|e| wanted.contains_key(&e.key))
+                            .map(|e| (e.key.clone(), e.line))
+                    });
+                if let Some((key, line)) = matched_key {
+                    source_errors.push(WorkflowErrorItem {
+                        file: Some(relative),
+                        key: Some(key),
+                        line,
+                        message: "Файл содержит некорректные байты UTF-8; пакетная замена невозможна без потери символов.".into(),
+                    });
+                }
+                continue;
+            }
+        };
         let text = without_utf8_bom(&raw).to_owned();
         let scanned = scan_localisation_entries(&text);
         for amb in scanned.ambiguous_entries {
@@ -437,7 +467,12 @@ where
                 ));
             }
             require_document_edit(Some(actor_roles), &canonical_rel)?;
-            let original_file = String::from_utf8_lossy(&original_bytes);
+            let original_file = String::from_utf8(original_bytes.clone()).map_err(|_| {
+                format!(
+                    "Файл {} содержит некорректные байты UTF-8; запись отменена.",
+                    file.path
+                )
+            })?;
             let original = without_utf8_bom(&original_file).to_owned();
             if sha256_hex(&original) != file.hash {
                 return Err(format!("Файл {} изменился во время применения.", file.path));

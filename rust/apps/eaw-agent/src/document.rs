@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use eaw_core::constants::{MAX_MESSAGE_BYTES, MAX_ROOM_STATE_BYTES, PROTOCOL_VERSION};
+use eaw_core::constants::{
+    MAX_CRDT_UPDATE_BYTES, MAX_MESSAGE_BYTES, MAX_ROOM_STATE_BYTES, PROTOCOL_VERSION,
+};
 use eaw_core::merge::wire::{decode_merge_text, encode_merge_text};
 use eaw_core::merge::{localisation_selection_changes, set_localisation_selection};
 use eaw_core::protocol::validate_server_message;
@@ -24,7 +26,7 @@ use uuid::Uuid;
 use yrs::{Assoc, Doc, GetString, ReadTxn, StateVector, Text, TextRef, Transact, UndoManager};
 
 use crate::agent_hub::{AgentHub, NETWORK_TIMEOUT};
-use crate::crdt::{decode_text_update, text_document};
+use crate::crdt::{decode_outgoing_text_update, decode_text_update, text_document};
 use crate::document_disk::{DocumentDisk, MaterialiseError};
 use crate::document_recovery::PendingUpdate;
 use crate::git::context::current_git_file_blob_async;
@@ -47,6 +49,7 @@ pub(crate) struct RoomEndpoint {
     pub ticket: bool,
     dirty: Arc<AtomicBool>,
     projection_refresh: tokio::sync::watch::Sender<u64>,
+    force_resync: tokio::sync::watch::Sender<u64>,
 }
 
 impl RoomEndpoint {
@@ -61,6 +64,11 @@ impl RoomEndpoint {
 
     pub(crate) fn projection_refresh_generation(&self) -> u64 {
         *self.projection_refresh.borrow()
+    }
+
+    pub(crate) fn request_resync(&self) {
+        self.force_resync
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 }
 
@@ -164,6 +172,7 @@ struct Room {
     projection_deferrals: u8,
     projection_generation: u64,
     projection_refresh: tokio::sync::watch::Receiver<u64>,
+    force_resync: tokio::sync::watch::Receiver<u64>,
     pending_projection: Option<PendingProjection>,
     pending_materialise: Option<PendingMaterialise>,
     personal: Option<String>,
@@ -176,6 +185,7 @@ struct Room {
     synced: bool,
     writable: bool,
     terminal: bool,
+    terminal_error: Option<String>,
     disk_changed: bool,
     awaiting_projection: bool,
     dirty: Arc<AtomicBool>,
@@ -204,15 +214,17 @@ pub(crate) fn start(
     ticket: bool,
     context: BindingContext<'_>,
 ) -> (RoomEndpoint, JoinHandle<()>) {
-    let (tx, rx) = mpsc::channel(32);
+    let (tx, rx) = mpsc::channel(1024);
     let dirty = Arc::new(AtomicBool::new(true));
     let (projection_refresh_tx, projection_refresh_rx) = tokio::sync::watch::channel(0u64);
+    let (force_resync_tx, force_resync_rx) = tokio::sync::watch::channel(0u64);
     let endpoint = RoomEndpoint {
         tx,
         relative: relative.clone(),
         ticket,
         dirty: Arc::clone(&dirty),
         projection_refresh: projection_refresh_tx,
+        force_resync: force_resync_tx,
     };
     let (doc, text) = text_document();
     let disk = DocumentDisk::new(
@@ -265,6 +277,7 @@ pub(crate) fn start(
         projection_deferrals: 0,
         projection_generation: 0,
         projection_refresh: projection_refresh_rx,
+        force_resync: force_resync_rx,
         pending_projection: None,
         pending_materialise: None,
         personal: None,
@@ -277,6 +290,7 @@ pub(crate) fn start(
         synced: false,
         writable: false,
         terminal: false,
+        terminal_error: None,
         disk_changed: false,
         awaiting_projection: !ticket,
         dirty,
@@ -439,6 +453,11 @@ impl Room {
     async fn run(mut self, mut rx: mpsc::Receiver<DocumentRequest>) {
         let mut lifecycle = self.hub.lifecycle();
         let mut disk_watch = (!self.ticket).then(|| self.disk.watch().ok()).flatten();
+        while let Ok(req) = rx.try_recv() {
+            if req.message["type"] == "open" {
+                self.attach(req);
+            }
+        }
         match self.recovery.read().await.and_then(|bytes| {
             if let Some(bytes) = bytes {
                 let update = decode_text_update(&bytes).map_err(|error| error.to_string())?;
@@ -546,6 +565,9 @@ impl Room {
                 _ = tokio::time::sleep(retry) => {
                     retry = (retry * 2).min(Duration::from_secs(5));
                 }
+                _ = self.force_resync.changed() => {
+                    retry = Duration::from_millis(500);
+                }
                 request = rx.recv() => {
                     let Some(request) = request else { break; };
                     self.register_offline(request);
@@ -593,7 +615,7 @@ impl Room {
             .map_err(|error| error.to_string())?;
         request.headers_mut().insert(
             axum::http::header::AUTHORIZATION,
-            format!("Bearer {}", self.hub.token())
+            format!("Bearer {}", self.hub.token().as_str())
                 .parse()
                 .map_err(|_| "Некорректный токен Hub.")?,
         );
@@ -606,7 +628,7 @@ impl Room {
             Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response)))
                 if matches!(response.status().as_u16(), 401 | 403) =>
             {
-                self.hub.reject_session();
+                self.hub.reject_session_if_revision(self.revision);
                 Err("Сервер отклонил сессию Hub.".into())
             }
             _ => Err("Не удалось подключиться к документу.".into()),
@@ -663,7 +685,7 @@ impl Room {
                             if let Some(frame) = frame {
                                 let code = u16::from(frame.code);
                                 if crate::session::is_session_rejected(code, &frame.reason) {
-                                    self.hub.reject_session();
+                                    self.hub.reject_session_if_revision(self.revision);
                                 } else if code == 4002 && !self.ticket {
                                     self.terminal = true;
                                     self.status("git-branch-merged");
@@ -683,6 +705,11 @@ impl Room {
                         }
                         Message::Ping(payload) => send(socket, Message::Pong(payload)).await?,
                         _ => {}
+                    }
+                }
+                changed = self.force_resync.changed() => {
+                    if changed.is_ok() {
+                        return Err("Очередь документа была переполнена; выполняется повторная синхронизация.".into());
                     }
                 }
                 request = rx.recv() => {
@@ -907,8 +934,22 @@ impl Room {
     ) -> Result<(), String> {
         match request.message["type"].as_str() {
             Some("open") => {
+                let path = request.path.clone();
+                let reply = request.reply.clone();
                 self.attach(request);
-                if self.synced {
+                if let Some(msg) = &self.terminal_error {
+                    let _ = reply.try_send(json!({
+                        "type": "documentStatus",
+                        "path": path,
+                        "status": "error",
+                        "message": msg,
+                    }));
+                    let _ = reply.try_send(json!({
+                        "type": "error",
+                        "path": path,
+                        "message": msg,
+                    }));
+                } else if self.synced {
                     self.status(if self.writable {
                         "online"
                     } else {
@@ -966,6 +1007,13 @@ impl Room {
                         }));
                         return Ok(());
                     };
+                    if encoded.len() > MAX_CRDT_UPDATE_BYTES.div_ceil(3) * 4 {
+                        let _ = request.reply.try_send(json!({
+                            "type": "error", "path": request.path,
+                            "message": "CRDT-апдейт превышает допустимый лимит сервера (8 МиБ).",
+                        }));
+                        return Ok(());
+                    }
                     let bytes = match STANDARD.decode(encoded) {
                         Ok(bytes) => bytes,
                         Err(error) => {
@@ -976,7 +1024,14 @@ impl Room {
                             return Ok(());
                         }
                     };
-                    let decoded = match decode_text_update(&bytes) {
+                    if bytes.len() > MAX_CRDT_UPDATE_BYTES {
+                        let _ = request.reply.try_send(json!({
+                            "type": "error", "path": request.path,
+                            "message": "CRDT-апдейт превышает допустимый лимит сервера (8 МиБ).",
+                        }));
+                        return Ok(());
+                    }
+                    let decoded = match decode_outgoing_text_update(&bytes) {
                         Ok(decoded) => decoded,
                         Err(error) => {
                             let _ = request.reply.try_send(json!({
@@ -1027,7 +1082,7 @@ impl Room {
                         };
                         let inserted = decode_base64_utf8_bounded(
                             &request.message["insertBase64"],
-                            MAX_ROOM_STATE_BYTES,
+                            MAX_CRDT_UPDATE_BYTES,
                         )?;
                         let source = self.text.get_string(&self.doc.transact());
                         let end_byte = position_byte
@@ -1078,6 +1133,11 @@ impl Room {
                         let Some(edit) = compute_single_replace(&source, &next_text) else {
                             return Ok(None);
                         };
+                        if edit.insert_text.len() > MAX_CRDT_UPDATE_BYTES {
+                            return Err(
+                                "Размер правки превышает допустимый лимит сервера (8 МиБ).".into(),
+                            );
+                        }
                         let start = utf8_byte_offset_to_utf16_index(&source, edit.position_byte)
                             .map_err(|e| e.to_string())?;
                         let end = utf8_byte_offset_to_utf16_index(
@@ -1118,6 +1178,12 @@ impl Room {
                     }
                     self.doc.transact().encode_diff_v1(&before)
                 };
+                if update.len() > MAX_CRDT_UPDATE_BYTES {
+                    self.doc_corrupted = true;
+                    return Err(
+                        "Размер CRDT-апдейта превышает допустимый лимит сервера (8 МиБ).".into(),
+                    );
+                }
                 if let Some(permit) = &permit {
                     self.hub.edit_started(permit);
                 }
@@ -1528,12 +1594,32 @@ impl Room {
                 }
                 match self.checkout_matches_room().await {
                     CheckoutMatch::Current => {
-                        self.hub.edit_started(&permit);
-                        self.persist_pending().await?;
                         let diff = self
                             .doc
                             .transact()
                             .encode_state_as_update_v1(&self.server_image);
+                        if diff.len() > MAX_CRDT_UPDATE_BYTES {
+                            drop(permit);
+                            let _ = self.recovery.quarantine_oversized().await;
+                            self.shared_pending = false;
+                            self.writable = false;
+                            self.terminal = true;
+                            let msg = "Неподтверждённое восстановление превышает лимит сервера (8 МиБ) и отложено в .oversized.bak.";
+                            self.terminal_error = Some(msg.to_owned());
+                            self.update_blocker();
+                            self.send_all(json!({
+                                "type": "documentStatus",
+                                "status": "error",
+                                "message": msg,
+                            }));
+                            self.send_all(json!({
+                                "type": "error",
+                                "message": msg,
+                            }));
+                            return Ok(());
+                        }
+                        self.hub.edit_started(&permit);
+                        self.persist_pending().await?;
                         drop(permit);
                         send(socket, Message::Binary(diff.into())).await?;
                         self.request_flush(socket).await?;
@@ -1575,6 +1661,14 @@ impl Room {
                     self.can_seed = false;
                     let actual = self.disk.read().await.ok();
                     if actual.as_deref() == Some(base.as_str()) {
+                        if base.len() > MAX_CRDT_UPDATE_BYTES {
+                            drop(permit);
+                            self.send_all(json!({
+                                "type": "error",
+                                "message": "Размер исходного файла превышает допустимый лимит инициализации CRDT (8 МиБ).",
+                            }));
+                            return Ok(());
+                        }
                         self.hub.edit_started(&permit);
                         let update = {
                             let mut txn = self.doc.transact_mut();
@@ -2343,7 +2437,45 @@ impl Room {
                 ));
             }
         }
+        // Re-verify disk contents, shared text, and personal/git base AFTER acquiring
+        // the CheckoutGate permit so concurrent batch replacements or external edits
+        // that landed while awaiting the gate are never overwritten by a stale merge.
+        let actual_disk = self.disk.read().await?;
+        let current_shared = self.text.get_string(&self.doc.transact());
+        let personal_still_matches = (if self.git_mode {
+            &self.git_base
+        } else {
+            &self.personal
+        })
+        .as_ref()
+            == Some(&merge.snapshot.personal);
+        if actual_disk != merge.snapshot.external
+            || current_shared != merge.snapshot.shared
+            || !personal_still_matches
+        {
+            drop(permit);
+            self.disk_resolution = None;
+            self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
+            if self.baseline.as_deref() != Some(actual_disk.as_str()) {
+                self.disk_changed = true;
+                self.disk_merge_retry_at =
+                    Some(tokio::time::Instant::now() + self.hub.materialise_retry_delay());
+            } else {
+                self.disk_changed = false;
+            }
+            self.update_blocker();
+            return Ok(());
+        }
         let update = if let Some(edit) = compute_single_replace(&merge.snapshot.shared, &shared) {
+            if edit.insert_text.len() > MAX_CRDT_UPDATE_BYTES {
+                drop(permit);
+                self.disk_resolution = None;
+                self.send_all(json!({
+                    "type": "error",
+                    "message": "Результат сверки файла превышает допустимый лимит CRDT-апдейта (8 МиБ).",
+                }));
+                return Ok(());
+            }
             let start = utf8_byte_offset_to_utf16_index(&merge.snapshot.shared, edit.position_byte)
                 .map_err(|err| err.to_string())?;
             let end = utf8_byte_offset_to_utf16_index(
@@ -2623,6 +2755,7 @@ mod tests {
             "main:localisation/russian/test_l_russian.yml",
         );
         let (_, projection_refresh) = tokio::sync::watch::channel(0u64);
+        let (_, force_resync) = tokio::sync::watch::channel(0u64);
         let mut room = Room {
             head: hub.head(),
             revision: hub.revision(),
@@ -2658,6 +2791,7 @@ mod tests {
             projection_deferrals: 0,
             projection_generation: 0,
             projection_refresh,
+            force_resync,
             pending_projection: None,
             pending_materialise: None,
             personal: None,
@@ -2670,6 +2804,7 @@ mod tests {
             synced: false,
             writable: false,
             terminal: false,
+            terminal_error: None,
             disk_changed: false,
             awaiting_projection: false,
             dirty: Arc::new(AtomicBool::new(false)),

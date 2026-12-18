@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::checkout_gate::{BatchWrite, CheckoutGate, CheckoutPermit, RepositorySync};
+use crate::checkout_gate::{BatchWrite, CheckoutGate, CheckoutPermit};
 use crate::format_utc_iso;
 use crate::git::context::current_git_commit;
 use crate::git::{GitOutput, run_git_async_non_interactive, run_git_sync_non_interactive};
@@ -281,6 +281,15 @@ pub fn repository_worktree_reason(repo: &Path) -> Result<&'static str, String> {
 }
 
 pub fn has_pending_workspace_recovery(state_dir: &Path, repo: &Path, workspace: &str) -> bool {
+    has_pending_workspace_recovery_for_server(state_dir, repo, workspace, None)
+}
+
+pub fn has_pending_workspace_recovery_for_server(
+    state_dir: &Path,
+    repo: &Path,
+    workspace: &str,
+    server: Option<&str>,
+) -> bool {
     if crate::document_recovery::has_pending_update(state_dir, repo, workspace) {
         return true;
     }
@@ -299,11 +308,21 @@ pub fn has_pending_workspace_recovery(state_dir: &Path, repo: &Path, workspace: 
     let Ok(raw) = run_sync_git(repo, &["ls-files", "-z", "--", "localisation"]) else {
         return false;
     };
+    let repo_candidates = crate::document_recovery::legacy_repo_candidates(repo);
     raw.split('\0').any(|rel| {
         if !is_tracked_relative_path(rel) {
             return false;
         }
         let doc_id = format!("{workspace}:{rel}");
+        if let Some(srv) = server
+            && repo_candidates.iter().any(|candidate| {
+                names.contains(&crate::document_recovery::legacy_update_filename(
+                    candidate, srv, &doc_id,
+                ))
+            })
+        {
+            return true;
+        }
         let digest = hex::encode(Sha256::digest(doc_id.as_bytes()));
         names.contains(&format!("{digest}.update"))
     })
@@ -381,6 +400,9 @@ pub trait SyncHubBridge: Send + Sync {
     fn is_workspace_transitioning(&self) -> bool {
         false
     }
+    fn server_url(&self) -> Option<String> {
+        None
+    }
     /// Acquires an exclusive/coordinated permit right before invoking
     /// `git merge --ff-only`, atomically verifying that shutdown has not started,
     /// `edit_epoch()` still matches `expected_epoch`, and no review blockers exist.
@@ -435,6 +457,7 @@ pub struct RepositorySyncService {
     workspace: String,
     bridge: Arc<dyn SyncHubBridge>,
     inner: Arc<Mutex<SyncInner>>,
+    sync_op_lock: Arc<tokio::sync::Mutex<()>>,
     checkout_gate: CheckoutGate,
 }
 
@@ -513,6 +536,7 @@ impl RepositorySyncService {
                 in_flight: false,
                 stopped: false,
             })),
+            sync_op_lock: Arc::new(tokio::sync::Mutex::new(())),
             checkout_gate,
         }
     }
@@ -531,6 +555,7 @@ impl RepositorySyncService {
     /// Marks the service stopped and waits until any in-flight Git operation completes.
     pub async fn close(&self) {
         self.stop();
+        let _sync_drained = self.sync_op_lock.lock().await;
         self.checkout_gate.shutdown().await;
     }
 
@@ -759,25 +784,29 @@ impl RepositorySyncService {
     }
 
     pub async fn tick(&self) -> Result<(), String> {
-        let Some(op_guard) = self.checkout_gate.try_repository_sync() else {
+        let Ok(sync_guard) = Arc::clone(&self.sync_op_lock).try_lock_owned() else {
             return Ok(());
         };
-        self.run_owned_tick(op_guard).await
+        self.run_owned_tick(sync_guard, false).await
     }
 
     async fn tick_wait(&self) -> Result<(), String> {
-        let Some(op_guard) = self.checkout_gate.repository_sync().await else {
-            return Ok(());
-        };
-        self.run_owned_tick(op_guard).await
+        let sync_guard = Arc::clone(&self.sync_op_lock).lock_owned().await;
+        self.run_owned_tick(sync_guard, true).await
     }
 
     /// Runs the tick inside a service-owned task so cancelling an external caller
-    /// cannot release the checkout or leave `in_flight` wedged while Git is executing.
-    async fn run_owned_tick(&self, op_guard: CheckoutPermit<RepositorySync>) -> Result<(), String> {
+    /// cannot release `sync_op_lock` or leave `in_flight` wedged while Git is executing.
+    /// Network `git fetch` runs outside `CheckoutGate`; the gate is acquired only when
+    /// actually verifying worktree blockers and performing a fast-forward merge.
+    async fn run_owned_tick(
+        &self,
+        sync_guard: tokio::sync::OwnedMutexGuard<()>,
+        wait_for_gate: bool,
+    ) -> Result<(), String> {
         let svc = self.clone();
         let handle = tokio::spawn(async move {
-            let _op_guard = op_guard;
+            let _sync_guard = sync_guard;
             {
                 let mut g = svc.inner.lock().expect("sync inner lock");
                 if g.stopped || svc.bridge.is_closing() {
@@ -814,7 +843,9 @@ impl RepositorySyncService {
                 inner: Arc::clone(&svc.inner),
                 handled_manual_id: None,
             };
-            let outcome = svc.run_check(&mut guard.handled_manual_id).await;
+            let outcome = svc
+                .run_check(&mut guard.handled_manual_id, wait_for_gate)
+                .await;
             if outcome.is_err() {
                 svc.publish("error", None, Some("error"), None, None);
             }
@@ -832,7 +863,11 @@ impl RepositorySyncService {
             .map_err(|_| "Git snapshot task failed".to_owned())?
     }
 
-    async fn run_check(&self, handled_manual_id: &mut Option<String>) -> Result<(), String> {
+    async fn run_check(
+        &self,
+        handled_manual_id: &mut Option<String>,
+        wait_for_gate: bool,
+    ) -> Result<(), String> {
         let settings = RepositorySyncSettings::from_json(
             read_json_file(&self.directory.join("settings.json")).as_ref(),
         );
@@ -1114,6 +1149,29 @@ impl RepositorySyncService {
             return Ok(());
         }
 
+        // Acquire the exclusive CheckoutGate only after `git fetch` and rev-list
+        // have finished so slow network fetches never block CRDT or batch edits.
+        let Some(_checkout_permit) = (if wait_for_gate {
+            self.checkout_gate.repository_sync().await
+        } else {
+            self.checkout_gate.try_repository_sync()
+        }) else {
+            if self.is_stopped() || self.bridge.is_closing() {
+                return Ok(());
+            }
+            self.publish(
+                "blocked",
+                Some(&checkout),
+                Some("syncing"),
+                Some(ahead),
+                Some(behind),
+            );
+            return Ok(());
+        };
+        if self.is_stopped() || self.bridge.is_closing() {
+            return Ok(());
+        }
+
         // Capture `edit_epoch` BEFORE checking blockers so any CRDT edit started
         // while `current_blocker()` runs is caught before merging.
         let epoch = self.bridge.edit_epoch();
@@ -1336,7 +1394,12 @@ impl RepositorySyncService {
         if let Some(reason) = self.bridge.review_blocker_reason() {
             return Ok(reason);
         }
-        if has_pending_workspace_recovery(&self.state_dir, &self.repo, &self.workspace()) {
+        if has_pending_workspace_recovery_for_server(
+            &self.state_dir,
+            &self.repo,
+            &self.workspace(),
+            self.bridge.server_url().as_deref(),
+        ) {
             return Ok("recovery");
         }
         Ok("")

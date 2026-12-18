@@ -755,6 +755,7 @@ fn remove_restored_key_placeholder_in_place(
         }
     }
 
+    let mut adjusted_projected_end = projected_end;
     if let Some(target_extra) = extra_index {
         let mut seen = 0usize;
         for index in projected_start..projected.records.len() {
@@ -763,10 +764,65 @@ fn remove_restored_key_placeholder_in_place(
             }
             if seen == target_extra {
                 projected.records.remove(index);
+                if index < adjusted_projected_end {
+                    adjusted_projected_end -= 1;
+                }
                 break;
             }
             seen += 1;
         }
+    }
+
+    // Linear-time group restoration when all non-keys match Git (including gaps with
+    // internal comments such as `# split` where `only_deleted_spacing` is false) and
+    // every key inside the gap belongs to the restored Git group.
+    if !group_keys.is_empty()
+        && group_keys.iter().all(|cand| {
+            !template.lines.contains_key(cand)
+                && !git.duplicates.contains(cand)
+                && !projected.duplicates.contains(cand)
+        })
+        && template_gap.iter().all(|r| r.key.is_none())
+        && projected.records[projected_start..adjusted_projected_end]
+            .iter()
+            .all(|r| r.key.as_deref().is_none_or(|k| group_key_set.contains(k)))
+    {
+        let mut restored_records: std::collections::HashMap<String, LineRecord> =
+            std::collections::HashMap::new();
+        let mut new_records = Vec::with_capacity(projected.records.len());
+        let mut new_start: Option<usize> = None;
+        let mut new_end: Option<usize> = None;
+        let old_records = std::mem::take(&mut projected.records);
+        for (idx, rec) in old_records.into_iter().enumerate() {
+            if idx == projected_start {
+                new_start = Some(new_records.len());
+            }
+            if idx == adjusted_projected_end {
+                new_end = Some(new_records.len());
+            }
+            if let Some(ref k) = rec.key
+                && group_key_set.contains(k.as_str())
+            {
+                restored_records.insert(k.clone(), rec);
+                continue;
+            }
+            new_records.push(rec);
+        }
+        let new_start = new_start.unwrap_or(new_records.len());
+        let new_end = new_end.unwrap_or(new_records.len());
+        let replacement: Vec<LineRecord> = git_gap
+            .iter()
+            .filter_map(|r| match &r.key {
+                None => Some(r.clone()),
+                Some(k) => restored_records.remove(k),
+            })
+            .collect();
+        new_records.splice(new_start..new_end, replacement);
+        projected.records = new_records;
+        for group_key in group_keys {
+            handled_group_keys.insert(group_key);
+        }
+        return;
     }
 
     let Some(restored_index) = projected
@@ -789,35 +845,33 @@ fn remove_restored_key_placeholder_in_place(
         .as_deref()
         .and_then(|a| anchor_index(a, &projected.records))
         .unwrap_or(projected.records.len());
-    let non_key_positions: Vec<usize> = projected
+    let mut non_key_positions: Vec<usize> = Vec::new();
+    let mut key_positions: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    let scan_start = (projected_before + 1) as usize;
+    for (pos, rec) in projected
         .records
         .iter()
         .enumerate()
-        .filter_map(|(pos, rec)| {
-            ((pos as isize) > projected_before && pos < projected_end && rec.key.is_none())
-                .then_some(pos)
-        })
-        .collect();
+        .take(projected_end)
+        .skip(scan_start)
+    {
+        if let Some(rec_key) = rec.key.as_deref() {
+            key_positions.entry(rec_key).or_default().push(pos);
+        } else {
+            non_key_positions.push(pos);
+        }
+    }
 
     let mut insertion_index = projected_before;
     let mut non_key_ordinal = 0usize;
-    let mut key_ordinals: IndexMap<String, usize> = IndexMap::new();
+    let mut key_ordinals: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for rec in &git_gap[..git_key_index] {
-        if let Some(rec_key) = &rec.key {
-            let ordinal = *key_ordinals.get(rec_key).unwrap_or(&0);
-            key_ordinals.insert(rec_key.clone(), ordinal + 1);
-            let found = projected
-                .records
-                .iter()
-                .enumerate()
-                .filter_map(|(pos, cand)| {
-                    ((pos as isize) > projected_before
-                        && pos < projected_end
-                        && cand.key.as_deref() == Some(rec_key.as_str()))
-                    .then_some(pos)
-                })
-                .nth(ordinal);
-            if let Some(pos) = found {
+        if let Some(rec_key) = rec.key.as_deref() {
+            let ordinal = key_ordinals.entry(rec_key).or_insert(0);
+            let idx = *ordinal;
+            *ordinal += 1;
+            if let Some(&pos) = key_positions.get(rec_key).and_then(|list| list.get(idx)) {
                 insertion_index = insertion_index.max(pos as isize);
             }
         } else {
@@ -1686,5 +1740,51 @@ pub fn set_localisation_selection(
         ))
     } else {
         Ok(projected)
+    }
+}
+
+#[cfg(test)]
+mod stage3e2_perf_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn restores_thousands_of_keys_with_internal_comments_in_linear_time() {
+        let mut git_lines = vec![
+            "l_russian:".to_owned(),
+            " anchor_before:0 \"Before\"".to_owned(),
+        ];
+        for i in 0..1200 {
+            git_lines.push(format!(" k_a_{i:04}:0 \"ValA {i}\""));
+        }
+        git_lines.push(" # split comment inside gap".to_owned());
+        for i in 0..1200 {
+            git_lines.push(format!(" k_b_{i:04}:0 \"ValB {i}\""));
+        }
+        git_lines.push(" anchor_after:0 \"After\"".to_owned());
+        let git_text = git_lines.join("\n");
+
+        // Template deleted all 2400 keys in the gap while keeping the internal `# split` comment.
+        let template_text = [
+            "l_russian:",
+            " anchor_before:0 \"Before\"",
+            " # split comment inside gap",
+            " anchor_after:0 \"After\"",
+        ]
+        .join("\n");
+
+        // Variant restores all 2400 keys via `apply_personal_variant` (empty variant keeps Git values).
+        let mut variant = LocalisationVariant::new();
+        variant.insert(FILE_STRUCTURE_KEY.to_owned(), Some(template_text));
+
+        let started = Instant::now();
+        let projected = project_localisation_variant(&git_text, Some(&variant));
+        let elapsed = started.elapsed();
+
+        assert_eq!(projected, git_text);
+        assert!(
+            elapsed.as_secs() < 5,
+            "restoring 2400 keys with an internal comment must run in linear time, took {elapsed:?}"
+        );
     }
 }

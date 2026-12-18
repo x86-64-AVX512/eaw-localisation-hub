@@ -43,7 +43,7 @@ use crate::codex::assistant::CodexLocalisationAssistant;
 use crate::diff_cache::DiffCache;
 use crate::format_utc_iso;
 use crate::git::context::{
-    EnglishOriginalResult, current_git_commit, current_git_commit_async, english_original_at_commit,
+    EnglishOriginalResult, current_git_commit_async, english_original_at_commit,
 };
 use crate::git::history::{file_history_diff, is_valid_commit_sha, list_file_history};
 use crate::git::run_git_sync_bounded;
@@ -727,7 +727,15 @@ async fn handle_request(
         if !origin_matches_optional(&headers, port) || !token_matches(bearer, &state.token) {
             return status_only(StatusCode::FORBIDDEN);
         }
-        return match state.backend.require_review_access().await {
+        let rev_before = state.backend.session_revision();
+        let outcome = state.backend.require_review_access().await;
+        if state.backend.session_revision() != rev_before {
+            state.cli.clear_grants();
+            state
+                .access_epoch_tx
+                .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        }
+        return match outcome {
             Ok(()) => json_response(StatusCode::OK, port, &json!({ "allowed": true })),
             Err(err) => json_response(
                 StatusCode::OK,
@@ -1518,13 +1526,44 @@ async fn handle_authenticated_api(
             Ok(head) => head,
             Err(e) => return json_response(StatusCode::CONFLICT, port, &json!({ "error": e })),
         };
-        let verified_head = match canonical_head {
-            Some(sha) => sha,
-            None => match current_git_commit_async(repo).await {
-                Ok(head) => head,
-                Err(e) => return json_response(StatusCode::CONFLICT, port, &json!({ "error": e })),
-            },
+        let repo_for_snap = repo.clone();
+        let verified_snapshot = match tokio::task::spawn_blocking(move || {
+            crate::repo_sync::repository_snapshot(&repo_for_snap)
+        })
+        .await
+        {
+            Ok(Ok(snap)) => snap,
+            Ok(Err(e)) => {
+                return json_response(StatusCode::CONFLICT, port, &json!({ "error": e }));
+            }
+            Err(e) => {
+                return json_response(
+                    StatusCode::CONFLICT,
+                    port,
+                    &json!({ "error": e.to_string() }),
+                );
+            }
         };
+        if let Some(sha) = canonical_head
+            && verified_snapshot.head != sha
+        {
+            return json_response(
+                StatusCode::CONFLICT,
+                port,
+                &json!({ "error": "Текущий Git-коммит изменился во время проверки." }),
+            );
+        }
+        if let Some(active_ws) = state.backend.active_workspace()
+            && verified_snapshot.branch != active_ws
+        {
+            return json_response(
+                StatusCode::CONFLICT,
+                port,
+                &json!({ "error": "Текущая Git-ветка изменилась во время проверки." }),
+            );
+        }
+        let verified_head = verified_snapshot.head;
+        let verified_branch = verified_snapshot.branch;
         let input = parsed
             .get("input")
             .and_then(Value::as_str)
@@ -1536,6 +1575,7 @@ async fn handle_authenticated_api(
             .unwrap_or_default();
         let repo_clone = repo.clone();
         let commit_state = Arc::clone(state);
+        let branch_for_commit = verified_branch.clone();
         let res = tokio::task::spawn_blocking(move || {
             let _sync_write_guard = sync_write_guard;
             let repo_for_check = repo_clone.clone();
@@ -1547,10 +1587,11 @@ async fn handle_authenticated_api(
                 lang,
                 mode,
                 move |_canonical_rel| {
-                    let current_head = current_git_commit(&repo_for_check)?;
-                    if current_head != verified_head {
+                    let current = crate::repo_sync::repository_snapshot(&repo_for_check)?;
+                    if current.branch != verified_branch || current.head != verified_head {
                         return Err(
-                            "Текущий Git-коммит изменился во время применения замен.".into()
+                            "Текущая Git-ветка или коммит изменились во время применения замен."
+                                .into(),
                         );
                     }
                     Ok(())
@@ -1566,6 +1607,11 @@ async fn handle_authenticated_api(
                         return Err(
                             "Сессия Hub была завершена или изменена перед записью файла.".into(),
                         );
+                    }
+                    if let Some(active_ws) = backend.active_workspace()
+                        && active_ws != branch_for_commit
+                    {
+                        return Err("Текущая Git-ветка изменилась перед записью файла.".into());
                     }
                     let live_roles = backend
                         .actor_roles()

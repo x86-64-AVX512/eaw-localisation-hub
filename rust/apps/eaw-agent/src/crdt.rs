@@ -1,6 +1,6 @@
 //! Preflight for EHSP's lib0 v1 updates to Y.Text("content").
 
-use eaw_core::constants::MAX_MESSAGE_BYTES;
+use eaw_core::constants::{MAX_CRDT_UPDATE_BYTES, MAX_MESSAGE_BYTES};
 use yrs::block::{
     BLOCK_GC_REF_NUMBER, BLOCK_ITEM_ANY_REF_NUMBER, BLOCK_ITEM_DELETED_REF_NUMBER,
     BLOCK_ITEM_EMBED_REF_NUMBER, BLOCK_ITEM_FORMAT_REF_NUMBER, BLOCK_ITEM_STRING_REF_NUMBER,
@@ -28,7 +28,17 @@ pub fn text_document() -> (Doc, TextRef) {
 /// Check the wire representation before Yrs reserves memory or decodes content.
 /// Only text items, formatting, embeds, GC/skip and delete records are accepted.
 pub fn decode_text_update(bytes: &[u8]) -> Result<Update, Error> {
-    if bytes.len() > MAX_MESSAGE_BYTES {
+    decode_text_update_bounded(bytes, MAX_MESSAGE_BYTES)
+}
+
+/// Validates an outgoing client-originated CRDT update against the server's
+/// `MAX_CRDT_UPDATE_BYTES` (8 MiB) per-message limit before applying it locally.
+pub fn decode_outgoing_text_update(bytes: &[u8]) -> Result<Update, Error> {
+    decode_text_update_bounded(bytes, MAX_CRDT_UPDATE_BYTES)
+}
+
+pub fn decode_text_update_bounded(bytes: &[u8], max_bytes: usize) -> Result<Update, Error> {
+    if bytes.len() > max_bytes {
         return Err(Error::UnexpectedValue);
     }
     let mut input = Cursor::new(bytes);
@@ -337,5 +347,26 @@ mod tests {
         let mut tiny_budget = 3;
         let many_elements: serde_json::Value = serde_json::from_str("[1,2,3]").unwrap();
         assert!(check_json_budget(&many_elements, &mut tiny_budget).is_err());
+    }
+
+    #[test]
+    fn splits_incoming_12mib_limit_from_outgoing_8mib_crdt_limit() {
+        let oversized = "x".repeat(MAX_CRDT_UPDATE_BYTES + 1024);
+        let (doc, text) = text_document();
+        let bytes = {
+            let mut txn = doc.transact_mut();
+            text.insert(&mut txn, 0, &oversized);
+            txn.encode_state_as_update_v1(&StateVector::default())
+        };
+        assert!(bytes.len() > MAX_CRDT_UPDATE_BYTES);
+        assert!(bytes.len() <= MAX_MESSAGE_BYTES);
+        assert!(
+            decode_text_update(&bytes).is_ok(),
+            "full-state incoming update up to 12 MiB must be accepted"
+        );
+        assert!(
+            decode_outgoing_text_update(&bytes).is_err(),
+            "outgoing client update above 8 MiB must be rejected before local apply"
+        );
     }
 }
