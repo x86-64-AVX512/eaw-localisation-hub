@@ -138,6 +138,7 @@ const requiredFields: Readonly<Record<AgentMessage['type'], Shape>> = {
 };
 
 const optionalFields: Partial<Readonly<Record<AgentMessage['type'], Shape>>> = {
+  documentSync: { reset: 'boolean' },
   ticketCatalogChanged: { revision: 'string' },
   ticketUnavailable: { reason: 'string' },
   commentReset: { canUpdate: 'boolean' },

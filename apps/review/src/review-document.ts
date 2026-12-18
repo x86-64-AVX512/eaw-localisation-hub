@@ -19,6 +19,7 @@ export interface ReviewDocumentUpdate {
   documentId: string;
   path: string;
   updateBase64: string;
+  reset?: boolean;
 }
 
 export interface ReviewTextEdit {
@@ -96,7 +97,7 @@ export function createReviewDocument({ send, onText, beforeChange = () => {} }: 
       return { ...message, reviewAnchors: JSON.stringify(anchors) };
     },
     receive(message: ReviewDocumentUpdate): void {
-      if (!document || message.documentId !== documentId) {
+      if (!document || message.documentId !== documentId || message.reset) {
         document?.destroy();
         document = new Y.Doc();
         documentId = message.documentId;

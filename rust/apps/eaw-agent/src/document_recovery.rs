@@ -189,6 +189,12 @@ pub(crate) fn migrate_legacy_native_updates(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SaveOutcome {
+    Saved(LoadedSource),
+    ChangedOnDisk,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ClearOutcome {
     Cleared,
     ChangedOnDisk,
@@ -215,12 +221,13 @@ pub(crate) struct LoadedPendingUpdates {
 pub(crate) enum PersistError {
     Oversized(String),
     Io(String),
+    MergedNeedResync(String),
 }
 
 impl std::fmt::Display for PersistError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Oversized(msg) | Self::Io(msg) => f.write_str(msg),
+            Self::Oversized(msg) | Self::Io(msg) | Self::MergedNeedResync(msg) => f.write_str(msg),
         }
     }
 }
@@ -317,7 +324,15 @@ impl PendingUpdate {
         .map_err(|error| error.to_string())?
     }
 
-    pub(crate) async fn save(&self, bytes: Vec<u8>) -> Result<LoadedSource, PersistError> {
+    /// Saves a recovery update atomically ONLY if the on-disk file (when present) still
+    /// matches the SHA-256 digest in `expected_sources`. If an external update replaced
+    /// the file on disk since it was loaded or saved, returns `SaveOutcome::ChangedOnDisk`
+    /// without overwriting so the caller can merge both updates first.
+    pub(crate) async fn save_checked(
+        &self,
+        bytes: Vec<u8>,
+        expected_sources: &[LoadedSource],
+    ) -> Result<SaveOutcome, PersistError> {
         if bytes.len() > MAX_MESSAGE_BYTES {
             return Err(PersistError::Oversized(
                 "CRDT-апдейт для восстановления превышает лимит (12 МиБ).".into(),
@@ -325,15 +340,26 @@ impl PendingUpdate {
         }
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
         let path = self.native_path.clone();
-        let saved_path = path.clone();
-        tokio::task::spawn_blocking(move || save_atomic(&path, &bytes))
-            .await
-            .map_err(|error| PersistError::Io(error.to_string()))?
-            .map_err(|error| PersistError::Io(error.to_string()))?;
-        Ok(LoadedSource {
-            path: saved_path,
-            digest,
+        let expected_digest = expected_sources
+            .iter()
+            .find(|src| src.path == path)
+            .map(|src| src.digest);
+        tokio::task::spawn_blocking(move || {
+            match fs::read(&path) {
+                Ok(current) => {
+                    let current_digest: [u8; 32] = Sha256::digest(&current).into();
+                    if expected_digest != Some(current_digest) {
+                        return Ok(SaveOutcome::ChangedOnDisk);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(PersistError::Io(error.to_string())),
+            }
+            save_atomic(&path, &bytes).map_err(|error| PersistError::Io(error.to_string()))?;
+            Ok(SaveOutcome::Saved(LoadedSource { path, digest }))
         })
+        .await
+        .map_err(|error| PersistError::Io(error.to_string()))?
     }
 
     /// Deletes ONLY confirmed recovery files whose on-disk contents still match the

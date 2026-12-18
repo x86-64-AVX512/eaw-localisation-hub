@@ -64,6 +64,7 @@ struct HubState {
     clients: Vec<ClientRooms>,
     stall_aborts: Vec<(mpsc::WeakSender<Value>, watch::Sender<bool>)>,
     ticket_removals: HashMap<String, Vec<TicketRemoval>>,
+    pending_seeds: HashMap<String, String>,
     tasks: Vec<JoinHandle<()>>,
     flush_timeout: Duration,
     projection_timeout: Duration,
@@ -139,6 +140,7 @@ impl AgentHub {
                 clients: Vec::new(),
                 stall_aborts: Vec::new(),
                 ticket_removals: HashMap::new(),
+                pending_seeds: HashMap::new(),
                 tasks: Vec::new(),
                 flush_timeout: Duration::from_secs(10),
                 projection_timeout: Duration::from_secs(10),
@@ -483,6 +485,34 @@ impl AgentHub {
             .map(str::to_owned)
     }
 
+    pub(crate) fn record_pending_seed(&self, document: &str, text: &str) {
+        self.0
+            .state
+            .lock()
+            .expect("hub state")
+            .pending_seeds
+            .insert(document.to_owned(), text.to_owned());
+    }
+
+    pub(crate) fn get_pending_seed(&self, document: &str) -> Option<String> {
+        self.0
+            .state
+            .lock()
+            .expect("hub state")
+            .pending_seeds
+            .get(document)
+            .cloned()
+    }
+
+    pub(crate) fn clear_pending_seed(&self, document: &str) {
+        self.0
+            .state
+            .lock()
+            .expect("hub state")
+            .pending_seeds
+            .remove(document);
+    }
+
     pub(crate) fn consume_ticket_removal(&self, document: &str, reason: &str) -> bool {
         self.0
             .state
@@ -624,6 +654,45 @@ impl AgentHub {
             return Err("Требуется подтверждённая сессия Hub.".into());
         };
         let migrate_info = {
+            let state = self.0.state.lock().expect("hub state");
+            if state.revision != revision
+                || state.token.as_str() != used_token.as_str()
+                || self.0.gate.is_closing()
+            {
+                return Err("Сессия Hub изменилась.".into());
+            }
+            let replaced = state
+                .identity
+                .as_ref()
+                .is_some_and(|old| old["id"] != user["id"] || old["roles"] != user["roles"]);
+            let first_or_replaced = state.identity.is_none() || replaced;
+            first_or_replaced.then(|| {
+                (
+                    self.0.options.state.clone(),
+                    self.0.options.repo.clone(),
+                    state.workspace.clone(),
+                    self.0.options.server.clone(),
+                    user["id"].as_str().unwrap_or("").to_owned(),
+                )
+            })
+        };
+        // Complete legacy native recovery migration BEFORE publishing `state.identity`
+        // so no newly opened document room can race with file renames.
+        if let Some((state_dir, repo, workspace, server, account_id)) = migrate_info
+            && !account_id.is_empty()
+        {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::document_recovery::migrate_legacy_native_updates(
+                    &state_dir,
+                    &repo,
+                    &workspace,
+                    &server,
+                    &account_id,
+                );
+            })
+            .await;
+        }
+        {
             let mut state = self.0.state.lock().expect("hub state");
             if state.revision != revision
                 || state.token.as_str() != used_token.as_str()
@@ -638,6 +707,7 @@ impl AgentHub {
             if replaced {
                 state.rooms.clear();
                 state.clients.clear();
+                state.pending_seeds.clear();
                 state.revision = state.revision.wrapping_add(1);
                 self.0
                     .lifecycle
@@ -646,36 +716,11 @@ impl AgentHub {
                     .access_lost
                     .send_modify(|rev| *rev = rev.wrapping_add(1));
             }
-            let first_or_replaced = state.identity.is_none() || replaced;
             state.identity = Some(user.clone());
-            let info = first_or_replaced.then(|| {
-                (
-                    self.0.options.state.clone(),
-                    self.0.options.repo.clone(),
-                    state.workspace.clone(),
-                    self.0.options.server.clone(),
-                    user["id"].as_str().unwrap_or("").to_owned(),
-                )
-            });
             if let Ok(health) = health {
                 state.server_version = health["version"].as_str().unwrap_or("").into();
                 state.cli_supported = health["cliAutomation"] == true;
             }
-            info
-        };
-        if let Some((state_dir, repo, workspace, server, account_id)) = migrate_info
-            && !account_id.is_empty()
-        {
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::document_recovery::migrate_legacy_native_updates(
-                    &state_dir,
-                    &repo,
-                    &workspace,
-                    &server,
-                    &account_id,
-                );
-            })
-            .await;
         }
         Ok(())
     }

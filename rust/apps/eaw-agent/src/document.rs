@@ -28,7 +28,9 @@ use yrs::{Assoc, Doc, GetString, ReadTxn, StateVector, Text, TextRef, Transact, 
 use crate::agent_hub::{AgentHub, NETWORK_TIMEOUT};
 use crate::crdt::{decode_outgoing_text_update, decode_text_update, text_document};
 use crate::document_disk::{DocumentDisk, MaterialiseError};
-use crate::document_recovery::{ClearOutcome, LoadedSource, PendingUpdate, PersistError};
+use crate::document_recovery::{
+    ClearOutcome, LoadedSource, PendingUpdate, PersistError, SaveOutcome,
+};
 use crate::git::context::current_git_file_blob_async;
 use crate::git::run_git_sync_bounded;
 use crate::tracked_fs::MAX_TRACKED_TEXT_BYTES;
@@ -80,6 +82,7 @@ struct Client {
     view_initialized: bool,
     ready: bool,
     desynced: bool,
+    force_reset_sync: bool,
 }
 
 struct FlushPending {
@@ -183,6 +186,7 @@ struct Room {
     shared_pending: bool,
     can_seed: bool,
     pending_seed_text: Option<String>,
+    seed_ambiguous: bool,
     flush: Option<FlushPending>,
     projection: Option<ProjectionPending>,
     projection_retries: u8,
@@ -305,6 +309,7 @@ pub(crate) fn start(
         shared_pending: false,
         can_seed: false,
         pending_seed_text: None,
+        seed_ambiguous: false,
         flush: None,
         projection: None,
         projection_retries: 0,
@@ -351,6 +356,7 @@ impl Room {
                 || git_blocked
                 || self.shared_pending
                 || self.pending_seed_text.is_some()
+                || self.seed_ambiguous
                 || self.pending_projection.is_some()
                 || self.disk_changed
                 || blocks_projection
@@ -372,6 +378,7 @@ impl Room {
             client.undo = undo;
             client.view_initialized = false;
             client.ready = false;
+            client.force_reset_sync = true;
         }
         for bytes in updates {
             let update = decode_text_update(bytes).map_err(|error| error.to_string())?;
@@ -468,6 +475,8 @@ impl Room {
         self.synced
             && ready_writable
             && !self.shared_pending
+            && self.pending_seed_text.is_none()
+            && !self.seed_ambiguous
             && self.pending_projection.is_none()
             && self.pending_materialise.is_none()
             && !self.disk_changed
@@ -480,7 +489,7 @@ impl Room {
         let full = self
             .clients
             .iter()
-            .any(|client| !client.view_initialized)
+            .any(|client| !client.desynced && !client.view_initialized)
             .then(|| {
                 let update = self
                     .doc
@@ -489,12 +498,22 @@ impl Room {
                 STANDARD.encode(update)
             });
         for client in &mut self.clients {
+            if client.desynced {
+                continue;
+            }
             if !client.view_initialized
                 && let Some(full) = &full
             {
-                client.view_initialized = client.reply.try_send(json!({
+                let mut sync_msg = json!({
                     "type": "documentSync", "path": client.path, "documentId": self.id, "updateBase64": full,
-                })).is_ok();
+                });
+                if client.force_reset_sync {
+                    sync_msg["reset"] = json!(true);
+                }
+                if client.reply.try_send(sync_msg).is_ok() {
+                    client.view_initialized = true;
+                    client.force_reset_sync = false;
+                }
             }
             if client.view_initialized && !client.ready && can_be_ready {
                 client.ready = client
@@ -514,7 +533,8 @@ impl Room {
         }
         let encoded = STANDARD.encode(bytes);
         for client in &mut self.clients {
-            if client.view_initialized && !origin.is_some_and(|sender| client.reply.same_channel(sender))
+            if client.view_initialized
+                && !origin.is_some_and(|sender| client.reply.same_channel(sender))
                 && client.reply.try_send(json!({
                     "type": "documentSync", "path": client.path, "documentId": self.id, "updateBase64": encoded,
                 })).is_err()
@@ -550,6 +570,28 @@ impl Room {
                 true
             };
             self.baseline = snapshot["text"].as_str().map(normalise_line_endings);
+            self.git_base = if let Some(base_commit) = ticket_meta["baseCommit"]
+                .as_str()
+                .filter(|s| crate::git::history::is_valid_commit_sha(s))
+            {
+                let repo = self.hub.options().repo.clone();
+                let spec = format!("{base_commit}:{}", self.relative);
+                tokio::task::spawn_blocking(move || {
+                    let output = run_git_sync_bounded(
+                        &["show", &spec],
+                        &repo,
+                        MAX_TRACKED_TEXT_BYTES as usize,
+                    )
+                    .ok()?;
+                    (output.status == 0)
+                        .then(|| normalise_line_endings(without_utf8_bom(&output.stdout)))
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
             return Ok(());
         }
         let repo = self.hub.options().repo.clone();
@@ -601,6 +643,7 @@ impl Room {
             }
         }
         let _clear_dirty = ClearDirtyOnDrop(Arc::clone(&self.dirty));
+        self.pending_seed_text = self.hub.get_pending_seed(&self.id);
         let mut lifecycle = self.hub.lifecycle();
         let mut disk_watch = (!self.ticket).then(|| self.disk.watch().ok()).flatten();
         while let Ok(req) = rx.try_recv() {
@@ -710,6 +753,7 @@ impl Room {
             self.synced = false;
             self.writable = false;
             self.can_seed = false;
+            self.seed_ambiguous = false;
             if !self.ticket {
                 self.awaiting_projection = true;
             }
@@ -1180,10 +1224,14 @@ impl Room {
             .iter_mut()
             .find(|client| client.reply.same_channel(&request.reply))
         {
+            let was_desynced = existing.desynced;
             existing.path = request.path;
             existing.view_initialized = false;
             existing.ready = false;
             existing.desynced = false;
+            if was_desynced {
+                existing.force_reset_sync = true;
+            }
             return;
         }
         let origin = Uuid::new_v4().to_string();
@@ -1201,6 +1249,7 @@ impl Room {
             view_initialized: false,
             ready: false,
             desynced: false,
+            force_reset_sync: false,
         });
     }
 
@@ -1351,13 +1400,14 @@ impl Room {
                     None
                 };
                 let can_write_now = || {
-                    let attached = self
-                        .clients
-                        .iter()
-                        .position(|client| client.reply.same_channel(&request.reply));
+                    let attached = self.clients.iter().position(|client| {
+                        client.reply.same_channel(&request.reply) && !client.desynced
+                    });
                     if attached.is_none()
                         || !self.synced
                         || !self.writable
+                        || self.seed_ambiguous
+                        || self.pending_seed_text.is_some()
                         || self.awaiting_projection
                         || self.disk_changed
                         || self.hub.checkout_gate().is_closing()
@@ -1551,6 +1601,13 @@ impl Room {
                         let _ = request.reply.try_send(json!({
                             "type": "error", "path": request.path, "message": message,
                         }));
+                        return Err(message);
+                    }
+                    Err(PersistError::MergedNeedResync(message)) => {
+                        if let Some(permit) = &permit {
+                            self.hub.edit_started(permit);
+                        }
+                        drop(permit);
                         return Err(message);
                     }
                     Err(PersistError::Io(error)) => {
@@ -1928,17 +1985,84 @@ impl Room {
             .doc
             .transact()
             .encode_state_as_update_v1(&StateVector::default());
-        let saved = self.recovery.save(full).await?;
-        if let Some(existing) = self
-            .recovery_sources
-            .iter_mut()
-            .find(|src| src.path == saved.path)
+        match self
+            .recovery
+            .save_checked(full, &self.recovery_sources)
+            .await?
         {
-            existing.digest = saved.digest;
-        } else {
-            self.recovery_sources.push(saved);
+            SaveOutcome::Saved(saved) => {
+                if let Some(existing) = self
+                    .recovery_sources
+                    .iter_mut()
+                    .find(|src| src.path == saved.path)
+                {
+                    existing.digest = saved.digest;
+                } else {
+                    self.recovery_sources.push(saved);
+                }
+                Ok(())
+            }
+            SaveOutcome::ChangedOnDisk => {
+                // Recovery file on disk changed since we loaded/saved it: merge the external
+                // update into our Doc before saving so no edits are overwritten.
+                let loaded = self.recovery.read_all().await.map_err(PersistError::Io)?;
+                let before_sv = self.doc.transact().state_vector();
+                for bytes in &loaded.updates {
+                    let update =
+                        decode_text_update(bytes).map_err(|e| PersistError::Io(e.to_string()))?;
+                    self.doc
+                        .transact_mut()
+                        .apply_update(update)
+                        .map_err(|e| PersistError::Io(e.to_string()))?;
+                }
+                let merged_delta = self.doc.transact().encode_state_as_update_v1(&before_sv);
+                if merged_delta != [0, 0] {
+                    self.publish_update(&merged_delta, None);
+                }
+                for src in loaded.sources {
+                    if let Some(existing) = self
+                        .recovery_sources
+                        .iter_mut()
+                        .find(|item| item.path == src.path)
+                    {
+                        existing.digest = src.digest;
+                    } else {
+                        self.recovery_sources.push(src);
+                    }
+                }
+                let merged_full = self
+                    .doc
+                    .transact()
+                    .encode_state_as_update_v1(&StateVector::default());
+                match self
+                    .recovery
+                    .save_checked(merged_full, &self.recovery_sources)
+                    .await?
+                {
+                    SaveOutcome::Saved(saved) => {
+                        if let Some(existing) = self
+                            .recovery_sources
+                            .iter_mut()
+                            .find(|src| src.path == saved.path)
+                        {
+                            existing.digest = saved.digest;
+                        } else {
+                            self.recovery_sources.push(saved);
+                        }
+                        self.shared_pending = true;
+                        self.doc_corrupted = true;
+                        self.update_blocker();
+                        Err(PersistError::MergedNeedResync(
+                            "Файл восстановления обновлён на диске; повторная синхронизация объединённого состояния."
+                                .into(),
+                        ))
+                    }
+                    SaveOutcome::ChangedOnDisk => Err(PersistError::Io(
+                        "Файл восстановления изменился во время сохранения.".into(),
+                    )),
+                }
+            }
         }
-        Ok(())
     }
 
     async fn quarantine_oversized_recovery(&mut self, reason: &str) {
@@ -2117,6 +2241,11 @@ impl Room {
                                 self.quarantine_oversized_recovery(&reason).await;
                                 return Ok(());
                             }
+                            Err(PersistError::MergedNeedResync(msg)) => {
+                                self.hub.edit_started(&permit);
+                                drop(permit);
+                                return Err(msg);
+                            }
                             Err(PersistError::Io(error)) => {
                                 return Err(error);
                             }
@@ -2156,6 +2285,7 @@ impl Room {
         {
             // Another peer already populated the document while we reconnected.
             self.pending_seed_text = None;
+            self.hub.clear_pending_seed(&self.id);
         }
         if (self.can_seed || self.pending_seed_text.is_some())
             && !self.disk_changed
@@ -2187,6 +2317,7 @@ impl Room {
                                 self.disk_changed = true;
                             }
                             self.pending_seed_text = None;
+                            self.hub.clear_pending_seed(&self.id);
                             false
                         }
                     };
@@ -2194,6 +2325,7 @@ impl Room {
                         if let Err(msg) = self.ensure_text_mutation_within_limits(0, 0, &base) {
                             drop(permit);
                             self.pending_seed_text = None;
+                            self.hub.clear_pending_seed(&self.id);
                             self.writable = false;
                             self.terminal = true;
                             self.terminal_error = Some(msg.clone());
@@ -2209,9 +2341,10 @@ impl Room {
                             }));
                             return Ok(());
                         }
-                        // Retain the seed snapshot across transient I/O errors because the server
-                        // sets `seedClaimed = true` once and will not re-issue `canSeed = true`.
+                        // Retain the seed snapshot across transient I/O errors and room
+                        // recreations because the server sets `seedClaimed = true` once.
                         self.pending_seed_text = Some(base.clone());
+                        self.hub.record_pending_seed(&self.id, &base);
                         let update = {
                             let mut txn = self.doc.transact_mut();
                             self.text.insert(&mut txn, 0, &base);
@@ -2220,10 +2353,12 @@ impl Room {
                         match self.persist_pending().await {
                             Ok(()) => {
                                 self.pending_seed_text = None;
+                                self.hub.clear_pending_seed(&self.id);
                             }
                             Err(PersistError::Oversized(msg)) => {
                                 self.doc_corrupted = true;
                                 self.pending_seed_text = None;
+                                self.hub.clear_pending_seed(&self.id);
                                 self.writable = false;
                                 self.terminal = true;
                                 self.terminal_error = Some(msg.clone());
@@ -2239,6 +2374,13 @@ impl Room {
                                     "message": msg,
                                 }));
                                 return Ok(());
+                            }
+                            Err(PersistError::MergedNeedResync(msg)) => {
+                                self.pending_seed_text = None;
+                                self.hub.clear_pending_seed(&self.id);
+                                self.hub.edit_started(&permit);
+                                drop(permit);
+                                return Err(msg);
                             }
                             Err(PersistError::Io(error)) => {
                                 self.doc_corrupted = true;
@@ -2335,6 +2477,8 @@ impl Room {
                     message["canSeed"] == true
                 };
                 if self.ticket && !self.ticket_writable {
+                    self.pending_seed_text = None;
+                    self.hub.clear_pending_seed(&self.id);
                     if self.shared_pending {
                         // Ticket became permanently read-only (closed / applied / archived)
                         // while a local edit was unconfirmed: preserve the pending recovery
@@ -2346,10 +2490,6 @@ impl Room {
                             .await
                         {
                             Ok(outcome) => {
-                                if !outcome.changed_on_disk {
-                                    self.recovery_sources.clear();
-                                    self.shared_pending = false;
-                                }
                                 if outcome.moved.is_empty() && outcome.changed_on_disk {
                                     "Тикет закрыт или архивирован; изменённый извне файл восстановления оставлен на диске."
                                         .to_owned()
@@ -2369,12 +2509,15 @@ impl Room {
                                 }
                             }
                             Err(error) => {
-                                self.shared_pending = false;
                                 format!(
                                     "Тикет закрыт или архивирован; не удалось перенести файл восстановления: {error}"
                                 )
                             }
                         };
+                        // A permanently read-only ticket can never deliver pending edits; clear
+                        // active delivery flags unconditionally so the room never stays dirty.
+                        self.recovery_sources.clear();
+                        self.shared_pending = false;
                         let confirmed = std::mem::take(&mut self.confirmed_server_updates);
                         self.rebuild_doc_from_updates(&confirmed)?;
                         self.send_all(json!({ "type": "notice", "message": notice }));
@@ -2391,6 +2534,28 @@ impl Room {
                     }
                 }
                 self.confirmed_server_updates.clear();
+                // Guard against opening an unseeded writable ticket whose earlier client claimed
+                // `seedClaimed = true` on the server and failed before delivering any CRDT ops:
+                // an intentionally emptied ticket still has a non-empty `server_image` StateVector.
+                let expected_non_empty = self.baseline.as_deref().is_some_and(|b| !b.is_empty())
+                    || self.git_base.as_deref().is_some_and(|b| !b.is_empty());
+                if self.ticket
+                    && self.ticket_writable
+                    && !self.shared_pending
+                    && !self.can_seed
+                    && self.pending_seed_text.is_none()
+                    && self.server_image.is_empty()
+                    && self.text.get_string(&self.doc.transact()).is_empty()
+                    && expected_non_empty
+                {
+                    self.seed_ambiguous = true;
+                    self.update_blocker();
+                    return Err(
+                        "Инициализация тикета ещё не завершена другим клиентом; ожидание базового снимка."
+                            .into(),
+                    );
+                }
+                self.seed_ambiguous = false;
                 if !self.shared_pending {
                     self.server_state_bytes = estimate_gc_state_bytes(&self.doc);
                 }
@@ -2447,6 +2612,11 @@ impl Room {
                     );
                 }
                 if self.shared_pending {
+                    // Snapshot confirmed server state BEFORE checking/merging any newer on-disk
+                    // recovery so `server_image` and `server_state_bytes` reflect only what the
+                    // server just flushed (preventing double-counting in `resume_pending_if_writable`).
+                    let confirmed_sv = self.doc.transact().state_vector();
+                    let confirmed_server_bytes = estimate_gc_state_bytes(&self.doc);
                     match self
                         .recovery
                         .clear_confirmed(&self.recovery_sources)
@@ -2455,12 +2625,12 @@ impl Room {
                         ClearOutcome::Cleared => {
                             self.recovery_sources.clear();
                             self.shared_pending = false;
-                            self.server_state_bytes = estimate_gc_state_bytes(&self.doc);
+                            self.server_image = confirmed_sv;
+                            self.server_state_bytes = confirmed_server_bytes;
                         }
                         ClearOutcome::ChangedOnDisk => {
-                            // Recovery file was replaced on disk while awaiting flush: merge
-                            // the newer bytes instead of clearing `shared_pending` so the next
-                            // local edit does not overwrite them.
+                            self.server_image = confirmed_sv;
+                            self.server_state_bytes = confirmed_server_bytes;
                             let loaded = self.recovery.read_all().await?;
                             for bytes in &loaded.updates {
                                 let update =
@@ -2470,15 +2640,27 @@ impl Room {
                                     .apply_update(update)
                                     .map_err(|e| e.to_string())?;
                             }
+                            let delta = self
+                                .doc
+                                .transact()
+                                .encode_state_as_update_v1(&self.server_image);
                             self.recovery_sources = loaded.sources;
                             self.shared_pending = !self.recovery_sources.is_empty();
-                            self.server_state_bytes = estimate_gc_state_bytes(&self.doc);
+                            if delta != [0, 0] {
+                                self.publish_update(&delta, None);
+                                self.republish_anchored_collaboration().await;
+                                self.publish_presence();
+                            }
                             if self.shared_pending {
                                 self.resume_pending_if_writable(socket).await?;
+                                if self.terminal {
+                                    return Ok(());
+                                }
                             }
                         }
                     }
                 } else {
+                    self.server_image = self.doc.transact().state_vector();
                     self.server_state_bytes = estimate_gc_state_bytes(&self.doc);
                 }
                 if let Some(pending) = self.pending_projection.take() {
@@ -3388,11 +3570,19 @@ impl Room {
             .doc
             .transact()
             .encode_state_as_update_v1(&StateVector::default());
-        batch.push(json!({
+        let needs_reset = self
+            .clients
+            .iter()
+            .any(|c| c.reply.same_channel(reply) && c.force_reset_sync);
+        let mut sync_msg = json!({
             "type": "documentSync",
             "documentId": self.id,
             "updateBase64": STANDARD.encode(full_update),
-        }));
+        });
+        if needs_reset {
+            sync_msg["reset"] = json!(true);
+        }
+        batch.push(sync_msg);
         batch.push(self.history.clone());
 
         let (collab_msgs, _) = self.build_collaboration_messages(true, true, true);
@@ -3428,6 +3618,7 @@ impl Room {
                 .find(|client| client.reply.same_channel(reply))
             {
                 client.view_initialized = true;
+                client.force_reset_sync = false;
                 if can_be_ready {
                     client.ready = true;
                 }
@@ -3662,6 +3853,12 @@ impl Room {
                 Ok(()) => {}
                 Err(PersistError::Oversized(msg)) => {
                     self.doc_corrupted = true;
+                    drop(permit);
+                    self.disk_resolution = None;
+                    return Err(msg);
+                }
+                Err(PersistError::MergedNeedResync(msg)) => {
+                    self.hub.edit_started(&permit);
                     drop(permit);
                     self.disk_resolution = None;
                     return Err(msg);
@@ -4179,6 +4376,7 @@ mod tests {
             shared_pending: false,
             can_seed: false,
             pending_seed_text: None,
+            seed_ambiguous: false,
             flush: None,
             projection: None,
             projection_retries: 0,

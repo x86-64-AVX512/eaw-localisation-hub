@@ -9,6 +9,8 @@ const PATH_MAX: usize = 32 * 1024;
 const ID_MAX: usize = 256;
 const BASE64_MAX: usize = 12 * 1024 * 1024;
 const LOCAL_REVIEW_UPDATE_BASE64_MAX: usize = 16 * 1024 * 1024;
+// Local `open.textBase64` must fit a full 16 MiB tracked localisation file encoded as Base64 (~21.33 MiB).
+const LOCAL_OPEN_BASE64_MAX: usize = 22 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 enum FieldSpec {
@@ -93,7 +95,7 @@ fn client_schema(msg_type: &str) -> Option<&'static [(&'static str, FieldSpec)]>
             const {
                 &[
                     ("path", text(PATH_MAX)),
-                    ("textBase64", text(LOCAL_REVIEW_UPDATE_BASE64_MAX)),
+                    ("textBase64", text(LOCAL_OPEN_BASE64_MAX)),
                     ("ticketId", opt_text(64)),
                     ("crdt", opt_text(32)),
                     ("variants", opt_text(32)),

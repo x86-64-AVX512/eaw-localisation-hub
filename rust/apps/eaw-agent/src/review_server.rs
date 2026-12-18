@@ -64,10 +64,10 @@ use crate::tracked_fs::{MAX_TRACKED_TEXT_BYTES, normalise_tracked_path, read_tra
 
 const MAX_STATIC_LIST_FILES: usize = 10_000;
 const MAX_MULTIPLEX_CHANNELS: usize = 20;
-// Local Review <-> Agent JSON envelope must accommodate a 12 MiB binary CRDT replay
-// encoded as Base64 (~16 MiB) plus JSON/multiplex framing overhead. Server-side EHSP
-// binary limits (8 MiB outgoing / 12 MiB incoming) remain strictly unchanged.
-const LOCAL_REVIEW_WS_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024 + 64 * 1024;
+// Local Review <-> Agent JSON envelope must accommodate a 16 MiB tracked file in `open.textBase64`
+// (~21.33 MiB Base64) and a 12 MiB CRDT replay (~16 MiB Base64) plus JSON/multiplex overhead.
+// Server-side EHSP binary limits (8 MiB outgoing / 12 MiB incoming) remain strictly unchanged.
+const LOCAL_REVIEW_WS_MAX_MESSAGE_BYTES: usize = 22 * 1024 * 1024 + 64 * 1024;
 const WS_OUTBOUND_CAPACITY: usize = 4096;
 const WS_MUX_CHANNEL_CAPACITY: usize = 4096;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);

@@ -787,6 +787,10 @@ async fn closed_ticket_pending_recovery_quarantines_and_does_not_block_git_sync(
         "expected quarantine notice with backup path, got: {notice}"
     );
     let sync_msg = recv_json_matching(&mut ws, |v| v["type"] == "documentSync").await;
+    assert_eq!(
+        sync_msg["reset"], true,
+        "authoritative closed-ticket rebuild must signal reset=true to discard stale Review Y.Doc"
+    );
     let sync_bytes = BASE64
         .decode(sync_msg["updateBase64"].as_str().unwrap())
         .unwrap();
@@ -1138,6 +1142,26 @@ async fn rejected_oversized_review_update_desyncs_tab_and_blocks_dependent_edits
             .contains("рассинхронизирована"),
         "expected desync error on dependent edit, got: {err2}"
     );
+    // Follow-up `snapshot` command from the desynced tab MUST ALSO be rejected (#1).
+    ws.send(ClientWsMsg::Text(
+        json!({
+            "type": "snapshot",
+            "path": file,
+            "textBase64": BASE64.encode("l_russian:\n k1:0 \"ShouldNotWrite\"\n")
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let err3 = recv_json_matching(&mut ws, |v| v["type"] == "error").await;
+    assert!(
+        err3["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("недоступна"),
+        "desynced tab must not execute snapshot writes, got: {err3}"
+    );
     assert_eq!(binary_received.load(Ordering::Acquire), 0);
 
     server.close().await;
@@ -1145,26 +1169,41 @@ async fn rejected_oversized_review_update_desyncs_tab_and_blocks_dependent_edits
     srv_task.abort();
 }
 
-/// Regression 3E-6 #5: `create_grant_for_revision` rejects a stale session revision
-/// captured before an account switch (409 ACCOUNT_CHANGED).
+/// Regression 3E-7 #12: Real HTTP delayed-body `POST /api/cli/v1/grants` where account
+/// switches from Alice to Bob between receiving HTTP headers and finishing the body
+/// MUST fail with `409 ACCOUNT_CHANGED` and create zero grants.
 #[tokio::test]
-async fn cli_grant_creation_rejects_stale_session_revision() {
-    let tmp = TempDir::new("cli-grant-rev");
-    let rel = "localisation/russian/cli_rev_l_russian.yml";
-    let (repo, state, _web, _file) = init_repo(&tmp, rel, "l_russian:\n k1:0 \"Ok\"\n");
+async fn cli_grant_http_request_rejects_account_switch_during_delayed_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let tmp = TempDir::new("cli-grant-http-rev");
+    let rel = "localisation/russian/cli_http_rev_l_russian.yml";
+    let (repo, state, web, _file) = init_repo(&tmp, rel, "l_russian:\n k1:0 \"Ok\"\n");
 
+    let active_token = Arc::new(Mutex::new("token-A".to_owned()));
     let app = Router::new()
         .route(
             "/api/auth/me",
-            get(|| async {
-                Json(json!({
-                    "user": { "id": "u1", "displayName": "Alice", "roles": ["translator"] }
-                }))
+            get(|headers: axum::http::HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == "Bearer token-A" {
+                    Json(json!({
+                        "user": { "id": "user-a", "displayName": "Alice", "roles": ["translator"] }
+                    }))
+                } else {
+                    Json(json!({
+                        "user": { "id": "user-b", "displayName": "Bob", "roles": ["translator"] }
+                    }))
+                }
             }),
         )
         .route(
             "/health",
-            get(|| async { Json(json!({ "ok": true, "version": "0.8.9-beta.7" })) }),
+            get(|| async {
+                Json(json!({ "ok": true, "version": "0.8.9-beta.7", "cliAutomation": true }))
+            }),
         );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1172,37 +1211,229 @@ async fn cli_grant_creation_rejects_stale_session_revision() {
         let _ = axum::serve(listener, app).await;
     });
 
+    let tok_reader_state = Arc::clone(&active_token);
     let hub = Arc::new(
-        AgentHub::new(AgentOptions {
-            server: format!("ws://127.0.0.1:{port}"),
-            repo,
-            user: "Alice".into(),
-            color: "#6aa9ff".into(),
-            token: "tok".into(),
-            workspace: "main".into(),
-            workspace_explicit: true,
-            state: state.clone(),
-            use_windows_credentials: false,
-            review_host_dir: None,
-        })
+        AgentHub::with_token_reader(
+            AgentOptions {
+                server: format!("ws://127.0.0.1:{port}"),
+                repo: repo.clone(),
+                user: "Alice".into(),
+                color: "#6aa9ff".into(),
+                token: "token-A".into(),
+                workspace: "main".into(),
+                workspace_explicit: true,
+                state: state.clone(),
+                use_windows_credentials: false,
+                review_host_dir: None,
+            },
+            move |_srv| {
+                Ok(zeroize::Zeroizing::new(
+                    tok_reader_state.lock().unwrap().clone(),
+                ))
+            },
+        )
         .unwrap(),
     );
     hub.refresh_account().await.unwrap();
-    let cli = CliApi::new(hub.clone(), state);
+    let cli = CliApi::new(hub.clone(), state.clone());
     cli.change_settings(Some("write")).await.unwrap();
+    let server = ReviewServerHandle::start(
+        ReviewServerOptions {
+            repo,
+            state: state.clone(),
+            workspace: "main".into(),
+            user: "Alice".into(),
+            color: "#6aa9ff".into(),
+            web_root: web,
+            review_host_dir: None,
+            review_host_exe: None,
+        },
+        hub.clone(),
+        cli.clone(),
+        Arc::new(DiffCache::new(state.join("diff-cache"))),
+        None,
+        CodexLocalisationAssistant::new(None, None, None),
+    )
+    .await
+    .unwrap();
 
-    let current_rev = eaw_agent::review_server::ReviewHubBackend::session_revision(hub.as_ref());
-    let err = cli
-        .create_grant_for_revision(
-            Some(current_rev.wrapping_add(1)),
-            &json!({ "minutes": 15, "label": "Stale" }),
-            port,
-        )
+    // Open a raw TCP connection and send ONLY HTTP headers first so Axum enters
+    // `handle_cli_route`, pins Alice's session revision, and pauses awaiting the body.
+    let body = r#"{"minutes":15,"label":"DelayedGrant"}"#;
+    let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", server.port))
         .await
-        .unwrap_err();
-    assert_eq!(err.code, "ACCOUNT_CHANGED");
-    assert_eq!(err.status, 409);
+        .unwrap();
+    let headers_part = format!(
+        "POST /api/cli/v1/grants HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        server.port,
+        server.token,
+        body.len()
+    );
+    stream.write_all(headers_part.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
 
+    // Switch account to Bob BEFORE sending the JSON body.
+    *active_token.lock().unwrap() = "token-B".to_owned();
+    hub.reload_review_credential().await.unwrap();
+
+    // Now finish transmitting the body.
+    stream.write_all(body.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut raw_resp = String::new();
+    stream.read_to_string(&mut raw_resp).await.unwrap();
+    assert!(
+        raw_resp.starts_with("HTTP/1.1 409 "),
+        "delayed-body grant request across account switch must fail with 409, got:\n{raw_resp}"
+    );
+    assert!(
+        raw_resp.contains("ACCOUNT_CHANGED"),
+        "expected ACCOUNT_CHANGED error code, got:\n{raw_resp}"
+    );
+    assert!(
+        cli.list_grants()["grants"].as_array().unwrap().is_empty(),
+        "no grant may be minted for Bob from Alice's in-flight request"
+    );
+
+    server.close().await;
+    hub.close().await;
+    srv_task.abort();
+}
+
+/// Regression 3E-7 #2: If a writable ticket connects with `canSeed=false`, an empty
+/// server CRDT state (`server_image` empty), and a non-empty `baseCommit` snapshot
+/// (previous client failed after server set `seedClaimed=true`), the room MUST NOT
+/// publish `documentReady` on an empty document.
+#[tokio::test]
+async fn ambiguous_unseeded_ticket_blocks_document_ready_until_seeded() {
+    let tmp = TempDir::new("ambig-seed");
+    let rel = "localisation/russian/ambig_l_russian.yml";
+    let base_text = "l_russian:\n k1:0 \"RealBase\"\n";
+    let (repo, state, web, file) = init_repo(&tmp, rel, base_text);
+    let base_commit = git_ok(&repo, &["rev-parse", "HEAD"]);
+    let ticket_id = uuid::Uuid::new_v4().to_string();
+    let tid_http = ticket_id.clone();
+    let tid_ws = ticket_id.clone();
+    let commit_http = base_commit.clone();
+
+    let app = Router::new()
+        .route(
+            "/api/auth/me",
+            get(|| async {
+                Json(json!({
+                    "user": { "id": "u1", "displayName": "Tester", "roles": ["translator"] }
+                }))
+            }),
+        )
+        .route(
+            "/health",
+            get(|| async { Json(json!({ "ok": true, "version": "0.8.9-beta.7" })) }),
+        )
+        .route(
+            &format!("/api/tickets/{tid_http}/snapshot"),
+            get(move || {
+                let tid_http = tid_http.clone();
+                let commit_http = commit_http.clone();
+                async move {
+                    Json(json!({
+                        "ticket": {
+                            "id": tid_http,
+                            "status": "draft",
+                            "archivedAt": "",
+                            "baseCommit": commit_http,
+                            "files": [rel]
+                        },
+                        "files": [{
+                            "path": rel,
+                            "ticketInitialised": true,
+                            "ticketTextBase64": ""
+                        }]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let tid_ws = tid_ws.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let doc_id = format!("ticket-{tid_ws}:{rel}");
+                        // No binary snapshot sent (`server_image` is empty) AND `canSeed: false`!
+                        let _ = socket
+                            .send(ServerWsMsg::Text(
+                                json!({
+                                    "type": "synced",
+                                    "protocol": 21,
+                                    "version": "test",
+                                    "documentId": doc_id,
+                                    "canSeed": false,
+                                    "reservations": [],
+                                    "commentThreads": [],
+                                    "suggestions": [],
+                                    "presences": [],
+                                    "directory": [],
+                                    "identity": { "id": "u1", "displayName": "Tester", "roles": ["translator"] }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        while let Some(Ok(_)) = socket.next().await {}
+                    })
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (hub, server) = start_agent(format!("ws://127.0.0.1:{port}"), repo, state, web).await;
+    let mut ws = connect_review_ws(&server).await;
+    let _ = recv_json_matching(&mut ws, |v| v["type"] == "agentHello").await;
+    ws.send(ClientWsMsg::Text(
+        json!({
+            "type": "open",
+            "path": file,
+            "ticketId": ticket_id,
+            "textBase64": "",
+            "crdt": "yjs-v1"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let err = recv_json_matching(&mut ws, |v| v["type"] == "error").await;
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Инициализация тикета ещё не завершена"),
+        "expected unfinished-seed warning instead of ready on empty doc, got: {err}"
+    );
+    let got_ready = tokio::time::timeout(Duration::from_millis(350), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let ClientWsMsg::Text(txt) = frame
+                && let Ok(val) = serde_json::from_str::<Value>(&txt)
+                && val["type"] == "documentReady"
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        !got_ready,
+        "ambiguous unseeded ticket must NOT emit documentReady on an empty document"
+    );
+
+    server.close().await;
     hub.close().await;
     srv_task.abort();
 }
