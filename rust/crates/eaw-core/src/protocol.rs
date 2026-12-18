@@ -8,6 +8,7 @@ const MAX_POS_INT: u64 = 0x7fff_ffff;
 const PATH_MAX: usize = 32 * 1024;
 const ID_MAX: usize = 256;
 const BASE64_MAX: usize = 12 * 1024 * 1024;
+const LOCAL_REVIEW_UPDATE_BASE64_MAX: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 enum FieldSpec {
@@ -127,7 +128,7 @@ fn client_schema(msg_type: &str) -> Option<&'static [(&'static str, FieldSpec)]>
                 &[
                     ("path", text(PATH_MAX)),
                     ("documentId", text(1024)),
-                    ("updateBase64", text(BASE64_MAX)),
+                    ("updateBase64", text(LOCAL_REVIEW_UPDATE_BASE64_MAX)),
                 ]
             },
         ),

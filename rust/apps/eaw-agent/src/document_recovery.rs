@@ -57,6 +57,15 @@ pub(crate) fn legacy_repo_candidates(repo: &Path) -> Vec<String> {
     out
 }
 
+pub(crate) fn canonical_server_id(server: &str) -> String {
+    let trimmed = server.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        parsed.as_str().trim_end_matches('/').to_owned()
+    } else {
+        trimmed.trim_end_matches('/').to_owned()
+    }
+}
+
 pub(crate) fn legacy_server_candidates(server: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_unique = |candidate: String| {
@@ -68,6 +77,7 @@ pub(crate) fn legacy_server_candidates(server: &str) -> Vec<String> {
     if trimmed.is_empty() {
         return out;
     }
+    push_unique(canonical_server_id(trimmed));
     push_unique(trimmed.to_owned());
     let without_slash = trimmed.trim_end_matches('/');
     push_unique(without_slash.to_owned());
@@ -103,9 +113,15 @@ pub(crate) fn has_pending_update(state: &Path, repo: &Path, workspace: &str) -> 
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LoadedSource {
+    pub path: PathBuf,
+    pub digest: [u8; 32],
+}
+
 pub(crate) struct LoadedPendingUpdates {
     pub updates: Vec<Vec<u8>>,
-    pub sources: Vec<PathBuf>,
+    pub sources: Vec<LoadedSource>,
 }
 
 #[derive(Debug)]
@@ -125,7 +141,7 @@ impl std::fmt::Display for PersistError {
 #[derive(Clone)]
 pub(crate) struct PendingUpdate {
     native_path: PathBuf,
-    legacy_paths: Vec<PathBuf>,
+    extra_read_paths: Vec<PathBuf>,
 }
 
 impl PendingUpdate {
@@ -137,37 +153,59 @@ impl PendingUpdate {
         account: &str,
         document: &str,
     ) -> Self {
+        let is_ticket = document.starts_with("ticket-");
         let prefix = workspace_prefix(repo, workspace);
-        let id = hex::encode(Sha256::digest(
-            json!([server, account, document]).to_string(),
+        let native_dir = state.join(DIRECTORY);
+        let canon_server = canonical_server_id(server);
+        let canon_id = hex::encode(Sha256::digest(
+            json!([&canon_server, account, document]).to_string(),
         ));
-        let native_path = state.join(DIRECTORY).join(format!("{prefix}-{id}.update"));
+        // Ticket recovery lives under a dedicated `ticket-` prefix so a pending ticket
+        // update never blocks Git fast-forward sync of the main repository checkout.
+        let native_path = if is_ticket {
+            native_dir.join(format!("ticket-{canon_id}.update"))
+        } else {
+            native_dir.join(format!("{prefix}-{canon_id}.update"))
+        };
+        let mut extra_read_paths = Vec::new();
+        let mut push_extra = |candidate: PathBuf| {
+            if candidate != native_path && !extra_read_paths.contains(&candidate) {
+                extra_read_paths.push(candidate);
+            }
+        };
+        for srv_cand in legacy_server_candidates(server) {
+            let alt_id = hex::encode(Sha256::digest(
+                json!([&srv_cand, account, document]).to_string(),
+            ));
+            if is_ticket {
+                push_extra(native_dir.join(format!("ticket-{alt_id}.update")));
+            }
+            push_extra(native_dir.join(format!("{prefix}-{alt_id}.update")));
+        }
         let legacy_dir = state.join(LEGACY_DIRECTORY);
-        let mut legacy_paths = Vec::new();
         for repo_cand in legacy_repo_candidates(repo) {
             for srv_cand in legacy_server_candidates(server) {
-                let candidate =
-                    legacy_dir.join(legacy_update_filename(&repo_cand, &srv_cand, document));
-                if !legacy_paths.contains(&candidate) {
-                    legacy_paths.push(candidate);
-                }
+                push_extra(
+                    legacy_dir.join(legacy_update_filename(&repo_cand, &srv_cand, document)),
+                );
             }
         }
         Self {
             native_path,
-            legacy_paths,
+            extra_read_paths,
         }
     }
 
-    /// Reads ALL existing native and legacy pending CRDT updates so unconfirmed edits
-    /// from both Rust and JS clients can be merged commutatively without losing either.
+    /// Reads ALL existing native (canonical + alternative URL spelling) and legacy
+    /// pending CRDT updates so unconfirmed edits can be merged commutatively and each
+    /// source records its exact SHA-256 content digest for safe confirmed deletion.
     pub(crate) async fn read_all(&self) -> Result<LoadedPendingUpdates, String> {
         let native_path = self.native_path.clone();
-        let legacy_paths = self.legacy_paths.clone();
+        let extra_read_paths = self.extra_read_paths.clone();
         tokio::task::spawn_blocking(move || {
             let mut updates = Vec::new();
             let mut sources = Vec::new();
-            for path in std::iter::once(native_path).chain(legacy_paths) {
+            for path in std::iter::once(native_path).chain(extra_read_paths) {
                 let file = match File::open(&path) {
                     Ok(file) => file,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -180,8 +218,9 @@ impl PendingUpdate {
                 if bytes.len() > MAX_MESSAGE_BYTES {
                     return Err("Сохранённый CRDT-апдейт превышает лимит.".into());
                 }
+                let digest: [u8; 32] = Sha256::digest(&bytes).into();
                 updates.push(bytes);
-                sources.push(path);
+                sources.push(LoadedSource { path, digest });
             }
             Ok(LoadedPendingUpdates { updates, sources })
         })
@@ -189,70 +228,99 @@ impl PendingUpdate {
         .map_err(|error| error.to_string())?
     }
 
-    pub(crate) async fn save(&self, bytes: Vec<u8>) -> Result<(), PersistError> {
+    pub(crate) async fn save(&self, bytes: Vec<u8>) -> Result<LoadedSource, PersistError> {
         if bytes.len() > MAX_MESSAGE_BYTES {
             return Err(PersistError::Oversized(
                 "CRDT-апдейт для восстановления превышает лимит (12 МиБ).".into(),
             ));
         }
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
         let path = self.native_path.clone();
+        let saved_path = path.clone();
         tokio::task::spawn_blocking(move || save_atomic(&path, &bytes))
             .await
             .map_err(|error| PersistError::Io(error.to_string()))?
-            .map_err(|error| PersistError::Io(error.to_string()))
+            .map_err(|error| PersistError::Io(error.to_string()))?;
+        Ok(LoadedSource {
+            path: saved_path,
+            digest,
+        })
     }
 
-    /// Deletes ONLY the native recovery file and the exact legacy paths that were
-    /// actually loaded and confirmed by `sync-flushed`, preserving any untouched files.
-    pub(crate) async fn clear_confirmed(&self, loaded_sources: &[PathBuf]) -> Result<(), String> {
-        let mut to_remove = vec![self.native_path.clone()];
-        for src in loaded_sources {
-            if !to_remove.contains(src) {
-                to_remove.push(src.clone());
-            }
-        }
-        let mut first_error = None;
-        for path in to_remove {
-            match tokio::fs::remove_file(&path).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error.to_string());
+    /// Deletes ONLY confirmed recovery files whose on-disk contents still match the
+    /// exact SHA-256 digest of the version that was loaded or persisted (matching JS
+    /// `clearPendingDocumentUpdate` in `apps/agent/src/agent-hub.mjs`).
+    pub(crate) async fn clear_confirmed(
+        &self,
+        loaded_sources: &[LoadedSource],
+    ) -> Result<(), String> {
+        let sources = loaded_sources.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut first_error = None;
+            for src in sources {
+                let current = match fs::read(&src.path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error.to_string());
+                        }
+                        continue;
+                    }
+                };
+                let current_digest: [u8; 32] = Sha256::digest(&current).into();
+                if current_digest != src.digest {
+                    // File was replaced with a newer update since we loaded/saved it: preserve it.
+                    continue;
+                }
+                match fs::remove_file(&src.path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error.to_string());
+                        }
                     }
                 }
             }
-        }
-        match first_error {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+            match first_error {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 
-    /// Moves oversized recovery files aside (`.oversized-*.bak`) so the room does not
-    /// enter an infinite reconnect loop while preserving the user's raw bytes on disk.
+    /// Moves recovery files aside (`.{tag}-*.bak`) while preserving raw bytes on disk.
     /// Reports actual backup paths and fails if a file could not be moved aside.
-    pub(crate) async fn quarantine_oversized(
+    pub(crate) async fn quarantine_with_tag(
         &self,
-        loaded_sources: &[PathBuf],
+        loaded_sources: &[LoadedSource],
+        tag: &str,
     ) -> Result<Vec<PathBuf>, String> {
-        let mut paths = vec![self.native_path.clone()];
-        for src in loaded_sources {
-            if !paths.contains(src) {
-                paths.push(src.clone());
-            }
+        let mut sources = loaded_sources.to_vec();
+        if sources.is_empty() && self.native_path.is_file() {
+            let bytes = fs::read(&self.native_path).map_err(|e| e.to_string())?;
+            sources.push(LoadedSource {
+                path: self.native_path.clone(),
+                digest: Sha256::digest(&bytes).into(),
+            });
         }
+        let tag = tag.to_owned();
         tokio::task::spawn_blocking(move || {
             let mut moved = Vec::new();
-            for path in paths {
-                if !path.is_file() {
+            for src in sources {
+                if !src.path.is_file() {
                     continue;
                 }
-                let backup = path.with_extension(format!("oversized-{}.bak", Uuid::new_v4()));
-                fs::rename(&path, &backup).map_err(|err| {
+                let backup = src
+                    .path
+                    .with_extension(format!("{tag}-{}.bak", Uuid::new_v4()));
+                fs::rename(&src.path, &backup).map_err(|err| {
                     format!(
-                        "Не удалось перенести превышающий лимит файл {}: {err}",
-                        path.display()
+                        "Не удалось перенести файл восстановления {}: {err}",
+                        src.path.display()
                     )
                 })?;
                 moved.push(backup);
@@ -261,6 +329,13 @@ impl PendingUpdate {
         })
         .await
         .map_err(|error| error.to_string())?
+    }
+
+    pub(crate) async fn quarantine_oversized(
+        &self,
+        loaded_sources: &[LoadedSource],
+    ) -> Result<Vec<PathBuf>, String> {
+        self.quarantine_with_tag(loaded_sources, "oversized").await
     }
 }
 

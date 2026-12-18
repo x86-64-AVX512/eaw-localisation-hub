@@ -386,17 +386,16 @@ pub fn run(args: &[String]) -> Result<()> {
         }
     };
     tray::detach_private_console();
-    // Serialize tray startup with the client updater's stop phase so closing Control Panel
-    // with KeepInTray enabled can never respawn the tray after the updater closed it.
-    {
-        let Some(_gate) = MutexGuard::acquire_timeout(AGENT_START_GATE_MUTEX, 5_000)? else {
-            return Ok(());
-        };
-        if NamedEvent::is_open_and_signaled(UPDATE_STOPPING_EVENT) {
-            return Ok(());
-        }
+    // Hold `AGENT_START_GATE_MUTEX` until the tray HWND is actually created so an
+    // updater's `close_for_update()` can never miss a concurrently starting tray window.
+    let Some(start_gate) = MutexGuard::acquire_timeout(AGENT_START_GATE_MUTEX, 5_000)? else {
+        return Ok(());
+    };
+    if NamedEvent::is_open_and_signaled(UPDATE_STOPPING_EVENT) {
+        return Ok(());
     }
     let Some(_guard) = MutexGuard::acquire(r"Local\EaWHubNativeTray")? else {
+        drop(start_gate);
         if ensure_running {
             return Ok(());
         }
@@ -408,8 +407,6 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         return Err("Cannot activate tray".into());
     };
-    // Re-check update flag after acquiring the singleton mutex in case an update began
-    // concurrently before our tray window was registered.
     if NamedEvent::is_open_and_signaled(UPDATE_STOPPING_EVENT) {
         return Ok(());
     }
@@ -465,46 +462,55 @@ pub fn run(args: &[String]) -> Result<()> {
         send.try_send(Action::Start)
             .map_err(|_| "Tray unavailable")?;
     }
-    let result = tray::run(&labels(lang), |event| match event {
-        Event::Exit => {
-            exit_tx.send_modify(|s| {
-                window_close_pending.store(true, Ordering::Release);
-                s.seq += 1;
-                if s.mode != ExitMode::WindowClose {
-                    s.requested_at = Some(Instant::now());
-                }
-                s.mode = ExitMode::WindowClose;
-            });
-            Reply::Continue
-        }
-        Event::Poll => {
-            if should_exit.load(Ordering::Acquire) {
-                return Reply::Exit;
-            }
-            match replies.try_recv() {
-                Ok(reply) => reply,
-                Err(mpsc::error::TryRecvError::Empty) => Reply::Continue,
-                Err(_) => Reply::Exit,
-            }
-        }
-        Event::Select(index) => {
-            let action = ACTIONS[index];
-            if action == Action::Exit {
+    let mut start_gate = Some(start_gate);
+    let result = tray::run_with_ready(
+        &labels(lang),
+        move || {
+            let keep_running = !NamedEvent::is_open_and_signaled(UPDATE_STOPPING_EVENT);
+            drop(start_gate.take());
+            keep_running
+        },
+        |event| match event {
+            Event::Exit => {
                 exit_tx.send_modify(|s| {
+                    window_close_pending.store(true, Ordering::Release);
                     s.seq += 1;
                     if s.mode != ExitMode::WindowClose {
-                        s.mode = ExitMode::Menu;
                         s.requested_at = Some(Instant::now());
                     }
+                    s.mode = ExitMode::WindowClose;
                 });
-                return Reply::Continue;
+                Reply::Continue
             }
-            match send.try_send(action) {
-                Ok(()) => Reply::Continue,
-                Err(_) => Reply::Notify("EaW Hub busy".into()),
+            Event::Poll => {
+                if should_exit.load(Ordering::Acquire) {
+                    return Reply::Exit;
+                }
+                match replies.try_recv() {
+                    Ok(reply) => reply,
+                    Err(mpsc::error::TryRecvError::Empty) => Reply::Continue,
+                    Err(_) => Reply::Exit,
+                }
             }
-        }
-    });
+            Event::Select(index) => {
+                let action = ACTIONS[index];
+                if action == Action::Exit {
+                    exit_tx.send_modify(|s| {
+                        s.seq += 1;
+                        if s.mode != ExitMode::WindowClose {
+                            s.mode = ExitMode::Menu;
+                            s.requested_at = Some(Instant::now());
+                        }
+                    });
+                    return Reply::Continue;
+                }
+                match send.try_send(action) {
+                    Ok(()) => Reply::Continue,
+                    Err(_) => Reply::Notify("EaW Hub busy".into()),
+                }
+            }
+        },
+    );
     worker.abort();
     result?;
     Ok(())

@@ -278,15 +278,10 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
     }
     let canonical_root = canonicalize_remote_root(params.remote_root)?;
     let root = shell_quote(&canonical_root);
+    let release_id = shell_quote(params.release_id);
     let upload = shell_quote(params.upload_path);
     let upload_dir = shell_quote(REMOTE_UPLOAD_DIR);
-    let stage = shell_quote(&format!("{canonical_root}.stage-{}", params.release_id));
-    let rollback_root = format!("{canonical_root}.rollbacks");
-    let rollback = shell_quote(&format!("{rollback_root}/{}.tar.gz", params.release_id));
-    let rollback_dir = shell_quote(&rollback_root);
     let rollback_image = shell_quote(&format!("eaw-hub-rollback:{}", params.release_id));
-    let lock_file = shell_quote(&format!("{canonical_root}.deploy.lock"));
-    let lock_dir = shell_quote(&format!("{canonical_root}.deploy.lockdir"));
     let expected_version = shell_quote(params.expected_version);
     let expected_protocol = shell_quote(&params.expected_protocol.to_string());
     let preserve_files = LOCAL_DEPLOY_FILES
@@ -305,15 +300,21 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
 
     let lines = vec![
         "set -eu".to_owned(),
-        format!("ROOT={root}"),
-        format!("STAGE={stage}"),
+        format!("RAW_ROOT={root}"),
+        format!("RELEASE_ID={release_id}"),
         format!("UPLOAD={upload}"),
         format!("UPLOAD_DIR={upload_dir}"),
-        format!("ROLLBACK={rollback}"),
-        format!("ROLLBACK_DIR={rollback_dir}"),
         format!("ROLLBACK_IMAGE={rollback_image}"),
-        format!("LOCK_FILE={lock_file}"),
-        format!("LOCK_DIR={lock_dir}"),
+        r#"mkdir -p -- "$(dirname "$RAW_ROOT")""#.to_owned(),
+        // Resolve physical target path on the VPS before computing lock/staging/rollback paths
+        // so symlink aliases (e.g. /srv/current -> /srv/eaw) share a single deployment lock.
+        r#"if [ -d "$RAW_ROOT" ]; then ROOT=$(cd -P -- "$RAW_ROOT" && pwd -P); else PARENT_PHYS=$(cd -P -- "$(dirname "$RAW_ROOT")" && pwd -P); ROOT="${PARENT_PHYS%/}/$(basename "$RAW_ROOT")"; fi"#.to_owned(),
+        r#"case "$ROOT" in ''|'/') echo "Refusing unsafe physical deployment root: $ROOT" >&2; exit 23 ;; esac"#.to_owned(),
+        r#"STAGE="${ROOT}.stage-${RELEASE_ID}""#.to_owned(),
+        r#"ROLLBACK_DIR="${ROOT}.rollbacks""#.to_owned(),
+        r#"ROLLBACK="${ROLLBACK_DIR}/${RELEASE_ID}.tar.gz""#.to_owned(),
+        r#"LOCK_FILE="${ROOT}.deploy.lock""#.to_owned(),
+        r#"LOCK_DIR="${ROOT}.deploy.lockdir""#.to_owned(),
         "LOCK_HELD=0".to_owned(),
         "LOCK_DIR_HELD=0".to_owned(),
         r#"HEALTH_JSON="${STAGE}.health.json""#.to_owned(),
@@ -324,7 +325,7 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
         "ROLLBACK_IMAGE_TAGGED=0".to_owned(),
         "DEPLOY_STARTED=0".to_owned(),
         "DEPLOY_SUCCEEDED=0".to_owned(),
-        r#"check_health_json() { awk -v want_ver="$1" -v want_proto="$2" '{ buf = buf $0 "\n" } END { n = length(buf); i = 1; ok = 0; ver_ok = 0; proto_ok = 0; while (i <= n && substr(buf, i, 1) ~ /[ \t\r\n]/) i++; if (substr(buf, i, 1) != "{") exit 1; i++; while (i <= n) { while (i <= n && substr(buf, i, 1) ~ /[ \t\r\n,]/) i++; if (i > n || substr(buf, i, 1) == "}") break; if (substr(buf, i, 1) != "\"") exit 1; i++; key = ""; while (i <= n) { c = substr(buf, i, 1); i++; if (c == "\\") { key = key substr(buf, i, 1); i++; continue } if (c == "\"") break; key = key c } while (i <= n && substr(buf, i, 1) ~ /[ \t\r\n]/) i++; if (substr(buf, i, 1) != ":") exit 1; i++; while (i <= n && substr(buf, i, 1) ~ /[ \t\r\n]/) i++; c = substr(buf, i, 1); if (c == "\"") { i++; val = ""; while (i <= n) { c = substr(buf, i, 1); i++; if (c == "\\") { val = val substr(buf, i, 1); i++; continue } if (c == "\"") break; val = val c } if (key == "version" && val == want_ver) ver_ok = 1 } else if (c == "{" || c == "[") { depth = 0; instr = 0; while (i <= n) { c = substr(buf, i, 1); i++; if (instr) { if (c == "\\") { i++; continue } if (c == "\"") instr = 0 } else { if (c == "\"") instr = 1; else if (c == "{" || c == "[") depth++; else if (c == "}" || c == "]") { depth--; if (depth == 0) break } } } } else { val = ""; while (i <= n && substr(buf, i, 1) !~ /[,}\t\r\n ]/) { val = val substr(buf, i, 1); i++ } if (key == "ok" && val == "true") ok = 1; if (key == "protocol" && val == want_proto) proto_ok = 1 } } exit (ok && ver_ok && proto_ok) ? 0 : 1 }' "$3"; }"#.to_owned(),
+        r#"check_health_json() { awk -v want_ver="$1" -v want_proto="$2" '{ buf = buf $0 "\n" } END { n = length(buf); i = 1; ok = 0; ver_ok = 0; proto_ok = 0; ok_seen = 0; ver_seen = 0; proto_seen = 0; closed = 0; while (i <= n && substr(buf, i, 1) ~ /[ \t\r\n]/) i++; if (substr(buf, i, 1) != "{") exit 1; i++; expect_next = 0; while (i <= n) { while (i <= n && substr(buf, i, 1) ~ /[ \t\r\n]/) i++; if (i > n) exit 1; c = substr(buf, i, 1); if (c == "}") { closed = 1; i++; break } if (expect_next) { if (c != ",") exit 1; i++; while (i <= n && substr(buf, i, 1) ~ /[ \t\r\n]/) i++; c = substr(buf, i, 1) } if (c != "\"") exit 1; i++; key = ""; key_closed = 0; while (i <= n) { c = substr(buf, i, 1); i++; if (c == "\\") { if (i > n) exit 1; key = key substr(buf, i, 1); i++; continue } if (c == "\"") { key_closed = 1; break } key = key c } if (!key_closed) exit 1; while (i <= n && substr(buf, i, 1) ~ /[ \t\r\n]/) i++; if (substr(buf, i, 1) != ":") exit 1; i++; while (i <= n && substr(buf, i, 1) ~ /[ \t\r\n]/) i++; if (i > n) exit 1; c = substr(buf, i, 1); if (c == "\"") { i++; val = ""; val_closed = 0; while (i <= n) { c = substr(buf, i, 1); i++; if (c == "\\") { if (i > n) exit 1; val = val substr(buf, i, 1); i++; continue } if (c == "\"") { val_closed = 1; break } val = val c } if (!val_closed) exit 1; if (key == "version") { if (ver_seen) exit 1; ver_seen = 1; if (val == want_ver) ver_ok = 1 } else if (key == "ok") { if (ok_seen) exit 1; ok_seen = 1 } else if (key == "protocol") { if (proto_seen) exit 1; proto_seen = 1 } } else if (c == "{" || c == "[") { depth = 0; instr = 0; while (i <= n) { c = substr(buf, i, 1); i++; if (instr) { if (c == "\\") { if (i > n) exit 1; i++; continue } if (c == "\"") instr = 0 } else { if (c == "\"") instr = 1; else if (c == "{" || c == "[") depth++; else if (c == "}" || c == "]") { depth--; if (depth == 0) break } } } if (depth != 0 || instr != 0) exit 1; if (key == "ok") { if (ok_seen) exit 1; ok_seen = 1 } else if (key == "version") { if (ver_seen) exit 1; ver_seen = 1 } else if (key == "protocol") { if (proto_seen) exit 1; proto_seen = 1 } } else { val = ""; while (i <= n && substr(buf, i, 1) !~ /[,}\t\r\n ]/) { val = val substr(buf, i, 1); i++ } if (val == "") exit 1; if (key == "ok") { if (ok_seen) exit 1; ok_seen = 1; if (val == "true") ok = 1 } else if (key == "protocol") { if (proto_seen) exit 1; proto_seen = 1; if (val == want_proto) proto_ok = 1 } else if (key == "version") { if (ver_seen) exit 1; ver_seen = 1 } } expect_next = 1 } if (!closed) exit 1; while (i <= n && substr(buf, i, 1) ~ /[ \t\r\n]/) i++; if (i <= n) exit 1; exit (ok && ver_ok && proto_ok) ? 0 : 1 }' "$3"; }"#.to_owned(),
         r#"cleanup() { rm -rf -- "$STAGE" "${STAGE}.rollback"; rm -f -- "$UPLOAD" "$HEALTH_JSON"; if [ "$ROLLBACK_IMAGE_TAGGED" = 1 ]; then docker image rm "$ROLLBACK_IMAGE" >/dev/null 2>&1 || true; fi; if [ "$LOCK_HELD" = 1 ] && [ -d "$UPLOAD_DIR" ]; then find "$UPLOAD_DIR" -maxdepth 1 -type f -name 'eaw-hub-*.tar.gz' -mmin +60 -delete 2>/dev/null || true; fi; if [ "$LOCK_DIR_HELD" = 1 ]; then rmdir "$LOCK_DIR" 2>/dev/null || true; fi; }"#.to_owned(),
         "rollback() {".to_owned(),
         r#"  echo "Deployment failed; restoring previous release." >&2"#.to_owned(),
@@ -356,7 +357,6 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
         "trap 'exit 129' HUP".to_owned(),
         "trap 'exit 130' INT".to_owned(),
         "trap 'exit 143' TERM".to_owned(),
-        r#"mkdir -p -- "$(dirname "$ROOT")""#.to_owned(),
         r#"if command -v flock >/dev/null 2>&1; then exec 9>"$LOCK_FILE"; flock -n 9 || { echo "Another deployment is already running for $ROOT" >&2; exit 22; }; LOCK_HELD=1; else mkdir "$LOCK_DIR" 2>/dev/null || { echo "Another deployment is already running for $ROOT" >&2; exit 22; }; LOCK_DIR_HELD=1; LOCK_HELD=1; fi"#.to_owned(),
         r#"command -v docker >/dev/null 2>&1 || { echo "Docker is not installed" >&2; exit 20; }"#.to_owned(),
         r#"docker compose version >/dev/null 2>&1 || { echo "Docker Compose v2 is not installed" >&2; exit 21; }"#.to_owned(),
@@ -431,10 +431,13 @@ pub fn remote_deployment_command(params: &RemoteDeploymentParams<'_>) -> Result<
         r#"  CONNECT_TIMEOUT=3; if [ "$ATTEMPT_TIMEOUT" -lt "$CONNECT_TIMEOUT" ]; then CONNECT_TIMEOUT=$ATTEMPT_TIMEOUT; fi"#.to_owned(),
         r#"  fetched=0"#.to_owned(),
         r#"  if command -v curl >/dev/null 2>&1 && curl -fsS --connect-timeout "$CONNECT_TIMEOUT" --max-time "$ATTEMPT_TIMEOUT" "$HEALTH_URL" >"$HEALTH_JSON" 2>/dev/null; then fetched=1; fi"#.to_owned(),
-        r#"  if [ "$fetched" -ne 1 ] && command -v wget >/dev/null 2>&1; then if command -v timeout >/dev/null 2>&1; then if timeout "$ATTEMPT_TIMEOUT" wget -q --tries=1 --timeout="$ATTEMPT_TIMEOUT" -O "$HEALTH_JSON" "$HEALTH_URL" 2>/dev/null; then fetched=1; fi; else if wget -q --tries=1 --timeout="$ATTEMPT_TIMEOUT" -O "$HEALTH_JSON" "$HEALTH_URL" 2>/dev/null; then fetched=1; fi; fi; fi"#.to_owned(),
+        r#"  if [ "$fetched" -ne 1 ] && command -v wget >/dev/null 2>&1; then REMAINING=$(( HEALTH_DEADLINE - $(date +%s) )); if [ "$REMAINING" -le 0 ]; then break; fi; WGET_TIMEOUT=5; if [ "$REMAINING" -lt "$WGET_TIMEOUT" ]; then WGET_TIMEOUT=$REMAINING; fi; if command -v timeout >/dev/null 2>&1; then if timeout "$WGET_TIMEOUT" wget -q --tries=1 --timeout="$WGET_TIMEOUT" -O "$HEALTH_JSON" "$HEALTH_URL" 2>/dev/null; then fetched=1; fi; else if wget -q --tries=1 --timeout="$WGET_TIMEOUT" -O "$HEALTH_JSON" "$HEALTH_URL" 2>/dev/null; then fetched=1; fi; fi; fi"#.to_owned(),
         r#"  if [ "$fetched" -eq 1 ] && check_health_json "$EXPECTED_VERSION" "$EXPECTED_PROTOCOL" "$HEALTH_JSON"; then healthy=1; break; fi"#.to_owned(),
         r#"  attempt=$((attempt + 1))"#.to_owned(),
-        "  sleep 2".to_owned(),
+        r#"  REMAINING=$(( HEALTH_DEADLINE - $(date +%s) ))"#.to_owned(),
+        r#"  if [ "$REMAINING" -le 0 ]; then break; fi"#.to_owned(),
+        r#"  SLEEP_SEC=2; if [ "$REMAINING" -lt "$SLEEP_SEC" ]; then SLEEP_SEC=$REMAINING; fi"#.to_owned(),
+        r#"  sleep "$SLEEP_SEC""#.to_owned(),
         "done".to_owned(),
         r#"if [ "$healthy" -ne 1 ]; then docker compose logs --tail=80 server >&2 || true; exit 31; fi"#.to_owned(),
         "DEPLOY_SUCCEEDED=1".to_owned(),

@@ -62,6 +62,7 @@ struct HubState {
     edit_epoch: u64,
     rooms: HashMap<String, RoomEndpoint>,
     clients: Vec<ClientRooms>,
+    stall_aborts: Vec<(mpsc::WeakSender<Value>, watch::Sender<bool>)>,
     ticket_removals: HashMap<String, Vec<TicketRemoval>>,
     tasks: Vec<JoinHandle<()>>,
     flush_timeout: Duration,
@@ -136,6 +137,7 @@ impl AgentHub {
                 edit_epoch: 0,
                 rooms: HashMap::new(),
                 clients: Vec::new(),
+                stall_aborts: Vec::new(),
                 ticket_removals: HashMap::new(),
                 tasks: Vec::new(),
                 flush_timeout: Duration::from_secs(10),
@@ -162,6 +164,20 @@ impl AgentHub {
 
     pub fn credential_changes(&self) -> watch::Receiver<u64> {
         self.0.credential_changes.subscribe()
+    }
+
+    pub(crate) fn disconnect_stalled_client(&self, reply: &mpsc::Sender<Value>) {
+        let mut state = self.0.state.lock().expect("hub state");
+        state
+            .stall_aborts
+            .retain(|(weak, _)| weak.strong_count() > 0);
+        for (weak, abort) in &state.stall_aborts {
+            if let Some(sender) = weak.upgrade()
+                && sender.same_channel(reply)
+            {
+                let _ = abort.send(true);
+            }
+        }
     }
 
     pub fn has_token_reader(&self) -> bool {
@@ -251,7 +267,7 @@ impl AgentHub {
         self.0.state.lock().expect("hub state").workspace_ready
     }
 
-    pub(crate) fn workspace(&self) -> String {
+    pub fn workspace(&self) -> String {
         self.0.state.lock().expect("hub state").workspace.clone()
     }
 
@@ -982,6 +998,22 @@ impl ReviewHubBackend for AgentHub {
         Some(self.workspace())
     }
 
+    fn checkout_gate(&self) -> Option<CheckoutGate> {
+        Some(self.0.gate.clone())
+    }
+
+    fn register_review_client_abort(
+        &self,
+        reply: &mpsc::Sender<Value>,
+        abort: watch::Sender<bool>,
+    ) {
+        let mut state = self.0.state.lock().expect("hub state");
+        state
+            .stall_aborts
+            .retain(|(weak, _)| weak.strong_count() > 0);
+        state.stall_aborts.push((reply.downgrade(), abort));
+    }
+
     fn review_access_denied(&self) -> bool {
         self.0.gate.is_closing() || self.0.state.lock().expect("hub state").identity.is_none()
     }
@@ -990,12 +1022,22 @@ impl ReviewHubBackend for AgentHub {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async {
+            self.require_review_access_detailed()
+                .await
+                .map_err(|(_, msg)| msg)
+        })
+    }
+
+    fn require_review_access_detailed(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), (bool, String)>> + Send + '_>> {
+        Box::pin(async {
             match self.reload_review_credential_inner().await {
                 Ok(()) => Ok(()),
-                Err((true, msg)) => Err(msg),
+                Err((true, msg)) => Err((true, msg)),
                 Err((false, msg)) => {
                     if self.review_access_denied() {
-                        Err(msg)
+                        Err((false, msg))
                     } else {
                         Ok(())
                     }
@@ -1108,6 +1150,19 @@ impl ReviewHubBackend for AgentHub {
         body: Option<String>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
         Box::pin(async move { self.request(&route, method, body).await })
+    }
+
+    fn auth_request_for_revision(
+        &self,
+        expected_revision: u64,
+        route: String,
+        method: Method,
+        body: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        Box::pin(async move {
+            self.request_for_revision(expected_revision, &route, method, body)
+                .await
+        })
     }
 
     fn english_original(

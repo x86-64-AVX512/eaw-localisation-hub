@@ -240,6 +240,13 @@ async fn account_switch_while_awaiting_checkout_gate_aborts_pending_batch_apply(
     hub.refresh_account().await.unwrap();
 
     let cli = CliApi::new(hub.clone(), state.clone());
+    let sync = eaw_agent::repo_sync::RepositorySyncService::with_checkout_gate(
+        state.clone(),
+        repo.clone(),
+        "main".into(),
+        hub.clone(),
+        hub.checkout_gate().clone(),
+    );
     let server = ReviewServerHandle::start(
         ReviewServerOptions {
             repo: repo.clone(),
@@ -254,7 +261,7 @@ async fn account_switch_while_awaiting_checkout_gate_aborts_pending_batch_apply(
         hub.clone(),
         cli,
         Arc::new(DiffCache::new(state.join("diff-cache"))),
-        None,
+        Some(sync),
         CodexLocalisationAssistant::new(None, None, None),
     )
     .await
@@ -310,8 +317,8 @@ async fn account_switch_while_awaiting_checkout_gate_aborts_pending_batch_apply(
     let resp = apply_task.await.unwrap();
     assert_eq!(
         resp.status(),
-        StatusCode::CONFLICT,
-        "account A's queued batch apply must be rejected after session switched to account B"
+        StatusCode::UNAUTHORIZED,
+        "account A's queued batch apply must fail with 401 after session switched to account B"
     );
     assert!(
         fs::read_to_string(&file).unwrap().contains("\"Old\""),

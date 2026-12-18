@@ -360,6 +360,73 @@ test(
       assert.equal(submitted.body.data.status, 'saved');
     }
 
+    // 5. Real draft ticket end-to-end against the live Node server (`archivedAt: ""`):
+    // verify the native agent opens it writable (NOT read-only), seeds it, and accepts edits.
+    const createdTicket = await requestJson(fixture.agentPort, 'POST', '/api/tickets', {
+      token: fixture.discovery.token,
+      body: { title: 'Live Draft Ticket', files: [fixture.relative] },
+    });
+    assert.equal(createdTicket.status, 200, createdTicket.raw);
+    const liveTicket = createdTicket.body?.ticket;
+    assert.ok(liveTicket?.id, createdTicket.raw);
+    assert.equal(liveTicket.status, 'draft');
+    assert.equal(liveTicket.archivedAt, '');
+
+    const ticketSocket = new WebSocket(
+      `${fixture.discovery.origin.replace('http:', 'ws:')}/review-socket?token=${fixture.discovery.token}`,
+      { origin: fixture.discovery.origin },
+    );
+    t.after(() => ticketSocket.terminate());
+    let ticketReady = false;
+    let ticketError = '';
+    const ticketDoc = createReviewDocument({
+      send(message) {
+        ticketSocket.send(JSON.stringify(message));
+      },
+      onText() {},
+    });
+    t.after(() => ticketDoc.dispose());
+    ticketSocket.on('message', (raw) => {
+      const msg = JSON.parse(String(raw));
+      if (msg.type === 'documentSync' || msg.type === 'documentUpdate') ticketDoc.receive(msg);
+      if (msg.type === 'documentReady') ticketReady = true;
+      if (msg.type === 'error') ticketError = String(msg.message || 'error');
+    });
+    await once(ticketSocket, 'open');
+    ticketSocket.send(
+      JSON.stringify({
+        type: 'open',
+        path: fixture.file,
+        ticketId: liveTicket.id,
+        textBase64: '',
+        crdt: 'yjs-v1',
+      }),
+    );
+    await waitUntil(() => ticketReady, 'live draft ticket documentReady');
+    assert.equal(ticketError, '');
+    assert.equal(ticketDoc.text(), initial);
+    const ticketEdited = 'l_russian:\n KEY:0 "ТикетПравка"\n';
+    ticketSocket.send(
+      JSON.stringify({
+        type: 'snapshot',
+        path: fixture.file,
+        textBase64: Buffer.from(ticketEdited, 'utf8').toString('base64'),
+      }),
+    );
+    await waitUntil(async () => {
+      const snap = await requestJson(
+        fixture.serverPort,
+        'GET',
+        `/api/tickets/${liveTicket.id}/snapshot?file=${encodeURIComponent(fixture.relative)}`,
+        { token: fixture.hubToken },
+      );
+      if (snap.status !== 200) return false;
+      const entry = snap.body?.files?.find((f) => f.path === fixture.relative);
+      if (!entry?.ticketInitialised || !entry?.ticketTextBase64) return false;
+      return Buffer.from(entry.ticketTextBase64, 'base64').toString('utf8') === ticketEdited;
+    }, 'live draft ticket edit persisted on Node server');
+    assert.equal(ticketError, '');
+
     // Verify graceful local shutdown endpoint rejects browser Origin and shuts down cleanly without Origin.
     const rejectedShutdown = await new Promise((resolve, reject) => {
       const req = http.request(

@@ -23,7 +23,7 @@ use axum::routing::get;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use eaw_core::ai_localisation::ProofreadingProvider as CoreProvider;
-use eaw_core::constants::{MAX_KEY_REPLACEMENT_REQUEST_BYTES, MAX_MESSAGE_BYTES};
+use eaw_core::constants::MAX_KEY_REPLACEMENT_REQUEST_BYTES;
 use eaw_core::localisation::language::{ReplacementLanguage, ReplacementMode};
 use eaw_core::permissions::require_document_edit;
 use eaw_core::protocol::validate_client_message;
@@ -64,6 +64,10 @@ use crate::tracked_fs::{MAX_TRACKED_TEXT_BYTES, normalise_tracked_path, read_tra
 
 const MAX_STATIC_LIST_FILES: usize = 10_000;
 const MAX_MULTIPLEX_CHANNELS: usize = 20;
+// Local Review <-> Agent JSON envelope must accommodate a 12 MiB binary CRDT replay
+// encoded as Base64 (~16 MiB) plus JSON/multiplex framing overhead. Server-side EHSP
+// binary limits (8 MiB outgoing / 12 MiB incoming) remain strictly unchanged.
+const LOCAL_REVIEW_WS_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024 + 64 * 1024;
 const WS_OUTBOUND_CAPACITY: usize = 4096;
 const WS_MUX_CHANNEL_CAPACITY: usize = 4096;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -139,12 +143,26 @@ fn status_only(status: StatusCode) -> Response {
 }
 
 /// Bridge from `ReviewServer` to the live `AgentHub` (Stage 2B-3 plugs CRDT + server auth here).
+pub type ReviewAccessDetailedFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(), (bool, String)>> + Send + 'a>>;
+
 pub trait ReviewHubBackend: Send + Sync {
     fn active_workspace(&self) -> Option<String> {
         None
     }
 
     fn on_review_client_connected(&self, _reply: &mpsc::Sender<Value>) {}
+
+    fn register_review_client_abort(
+        &self,
+        _reply: &mpsc::Sender<Value>,
+        _abort: watch::Sender<bool>,
+    ) {
+    }
+
+    fn checkout_gate(&self) -> Option<crate::checkout_gate::CheckoutGate> {
+        None
+    }
 
     fn review_access_denied(&self) -> bool {
         false
@@ -154,6 +172,13 @@ pub trait ReviewHubBackend: Send + Sync {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Detailed variant returning `Err((credential_error, message))` so Control Panel can
+    /// distinguish an expected logout (`credential_error = false`) from a Credential Manager
+    /// read failure (`credential_error = true`).
+    fn require_review_access_detailed(&self) -> ReviewAccessDetailedFuture<'_> {
+        Box::pin(async { self.require_review_access().await.map_err(|e| (false, e)) })
     }
 
     fn actor_roles(&self) -> Option<Vec<String>> {
@@ -181,6 +206,16 @@ pub trait ReviewHubBackend: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
         let _ = (route, method, body);
         Box::pin(async { Err("Hub session backend is not connected.".into()) })
+    }
+
+    fn auth_request_for_revision(
+        &self,
+        _expected_revision: u64,
+        route: String,
+        method: Method,
+        body: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        self.auth_request(route, method, body)
     }
 
     fn update_identity(&self, _user: Value) {}
@@ -351,6 +386,7 @@ impl ReviewServerHandle {
         let checkout_gate = repo_sync
             .as_ref()
             .map(|sync| sync.checkout_gate().clone())
+            .or_else(|| backend.checkout_gate())
             .unwrap_or_default();
         let state = Arc::new(ReviewServerState {
             checkout_gate,
@@ -623,8 +659,8 @@ async fn handle_ws_upgrade(
     }
     let multiplex = params.get("multiplex").map(String::as_str) == Some("1");
     let st = Arc::clone(&state);
-    ws.max_message_size(MAX_MESSAGE_BYTES)
-        .max_frame_size(MAX_MESSAGE_BYTES)
+    ws.max_message_size(LOCAL_REVIEW_WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(LOCAL_REVIEW_WS_MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             let ws_id = st.next_ws_id.fetch_add(1, Ordering::Relaxed);
             // Increment active_ws BEFORE starting and register AbortHandle BEFORE
@@ -729,7 +765,7 @@ async fn handle_request(
             return status_only(StatusCode::FORBIDDEN);
         }
         let rev_before = state.backend.session_revision();
-        let outcome = state.backend.require_review_access().await;
+        let outcome = state.backend.require_review_access_detailed().await;
         if state.backend.session_revision() != rev_before {
             state.cli.clear_grants();
             state
@@ -738,10 +774,14 @@ async fn handle_request(
         }
         return match outcome {
             Ok(()) => json_response(StatusCode::OK, port, &json!({ "allowed": true })),
-            Err(err) => json_response(
+            Err((credential_error, err)) => json_response(
                 StatusCode::OK,
                 port,
-                &json!({ "allowed": false, "error": err }),
+                &json!({
+                    "allowed": false,
+                    "credentialError": credential_error,
+                    "error": err,
+                }),
             ),
         };
     }
@@ -752,6 +792,7 @@ async fn handle_request(
     {
         return status_only(StatusCode::UNAUTHORIZED);
     }
+    let request_session_rev = state.backend.session_revision();
 
     // 5. Native Review launch confirmation.
     if pathname == "/api/review-open-result" && method == Method::POST {
@@ -817,8 +858,17 @@ async fn handle_request(
         if !token_matches(bearer, &state.token) {
             return status_only(StatusCode::UNAUTHORIZED);
         }
-        return handle_authenticated_api(&state, method, pathname, &url, &params, &headers, body)
-            .await;
+        return handle_authenticated_api(
+            &state,
+            method,
+            pathname,
+            &url,
+            &params,
+            &headers,
+            body,
+            request_session_rev,
+        )
+        .await;
     }
 
     // Static Review assets (`/`, `/index.html`, `/app.js`, `/app.css`, workers).
@@ -1115,6 +1165,7 @@ async fn handle_ai_route(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_authenticated_api(
     state: &Arc<ReviewServerState>,
     method: Method,
@@ -1123,6 +1174,7 @@ async fn handle_authenticated_api(
     params: &HashMap<String, String>,
     headers: &HeaderMap,
     body: Body,
+    request_session_rev: u64,
 ) -> Response {
     let port = state.port;
     let repo = &state.options.repo;
@@ -1788,10 +1840,13 @@ async fn handle_authenticated_api(
         };
         return match state
             .backend
-            .auth_request(pathname.to_owned(), method, body_str)
+            .auth_request_for_revision(request_session_rev, pathname.to_owned(), method, body_str)
             .await
         {
             Ok(payload) => json_response(StatusCode::OK, port, &payload),
+            Err(e) if e == "Сессия Hub изменилась." => {
+                json_response(StatusCode::UNAUTHORIZED, port, &json!({ "error": e }))
+            }
             Err(e) => json_response(StatusCode::BAD_GATEWAY, port, &json!({ "error": e })),
         };
     }
@@ -1803,7 +1858,8 @@ async fn handle_authenticated_api(
         };
         return match state
             .backend
-            .auth_request(
+            .auth_request_for_revision(
+                request_session_rev,
                 "/api/auth/training".into(),
                 Method::PUT,
                 Some(parsed.to_string()),
@@ -1811,10 +1867,15 @@ async fn handle_authenticated_api(
             .await
         {
             Ok(payload) => {
-                if let Some(user) = payload.get("user") {
+                if state.backend.session_revision() == request_session_rev
+                    && let Some(user) = payload.get("user")
+                {
                     state.backend.update_identity(user.clone());
                 }
                 json_response(StatusCode::OK, port, &payload)
+            }
+            Err(e) if e == "Сессия Hub изменилась." => {
+                json_response(StatusCode::UNAUTHORIZED, port, &json!({ "error": e }))
             }
             Err(e) => json_response(StatusCode::BAD_REQUEST, port, &json!({ "error": e })),
         };
@@ -1832,7 +1893,16 @@ async fn handle_authenticated_api(
 
     // `/api/tickets*`
     if pathname.starts_with("/api/tickets") {
-        return handle_ticket_route(state, method, pathname, url, params, body).await;
+        return handle_ticket_route(
+            state,
+            method,
+            pathname,
+            url,
+            params,
+            body,
+            request_session_rev,
+        )
+        .await;
     }
 
     status_only(StatusCode::NOT_FOUND)
@@ -2111,6 +2181,7 @@ async fn handle_ticket_route(
     url: &Url,
     params: &HashMap<String, String>,
     body: Body,
+    request_session_rev: u64,
 ) -> Response {
     let port = state.port;
     if pathname == "/api/tickets/revision" && method == Method::GET {
@@ -2137,7 +2208,8 @@ async fn handle_ticket_route(
                             }
                             state
                                 .backend
-                                .auth_request(
+                                .auth_request_for_revision(
+                                    request_session_rev,
                                     "/api/tickets".into(),
                                     Method::POST,
                                     Some(v.to_string()),
@@ -2160,6 +2232,9 @@ async fn handle_ticket_route(
         };
         return match outcome {
             Ok(v) => json_response(StatusCode::OK, port, &v),
+            Err(e) if e == "Сессия Hub изменилась." => {
+                json_response(StatusCode::UNAUTHORIZED, port, &json!({ "error": e }))
+            }
             Err(e) => json_response(StatusCode::BAD_REQUEST, port, &json!({ "error": e })),
         };
     }
@@ -2204,7 +2279,8 @@ async fn handle_ticket_route(
         (Some("archive"), Method::POST) => {
             state
                 .backend
-                .auth_request(
+                .auth_request_for_revision(
+                    request_session_rev,
                     format!("/api/tickets/{id}/archive"),
                     Method::POST,
                     Some("{}".into()),
@@ -2214,33 +2290,39 @@ async fn handle_ticket_route(
         (Some("files"), Method::PUT) => {
             match read_json_body(body, 64 * 1024, "Request body is too large").await {
                 Ok(v) => {
-                    let remaining: Vec<String> = v
-                        .get("files")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(|s| s.replace('\\', "/"))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let mut withdraw = WithdrawGuard(Some(state.backend.expect_ticket_removal(
-                        id,
-                        Some(&remaining),
-                        "Ticket file removed",
-                    )));
-                    let res = state
-                        .backend
-                        .auth_request(
-                            format!("/api/tickets/{id}/files"),
-                            Method::PUT,
-                            Some(v.to_string()),
-                        )
-                        .await;
-                    if res.is_ok() {
-                        withdraw.disarm();
+                    if state.backend.session_revision() != request_session_rev {
+                        Err("Сессия Hub изменилась.".into())
+                    } else {
+                        let remaining: Vec<String> = v
+                            .get("files")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| s.replace('\\', "/"))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut withdraw =
+                            WithdrawGuard(Some(state.backend.expect_ticket_removal(
+                                id,
+                                Some(&remaining),
+                                "Ticket file removed",
+                            )));
+                        let res = state
+                            .backend
+                            .auth_request_for_revision(
+                                request_session_rev,
+                                format!("/api/tickets/{id}/files"),
+                                Method::PUT,
+                                Some(v.to_string()),
+                            )
+                            .await;
+                        if res.is_ok() {
+                            withdraw.disarm();
+                        }
+                        res
                     }
-                    res
                 }
                 Err(e) => Err(e),
             }
@@ -2253,7 +2335,12 @@ async fn handle_ticket_route(
             )));
             let res = state
                 .backend
-                .auth_request(format!("/api/tickets/{id}"), Method::DELETE, None)
+                .auth_request_for_revision(
+                    request_session_rev,
+                    format!("/api/tickets/{id}"),
+                    Method::DELETE,
+                    None,
+                )
                 .await;
             if res.is_ok() {
                 withdraw.disarm();
@@ -2265,7 +2352,8 @@ async fn handle_ticket_route(
                 Ok(v) => {
                     state
                         .backend
-                        .auth_request(
+                        .auth_request_for_revision(
+                            request_session_rev,
                             format!("/api/tickets/{id}"),
                             Method::PATCH,
                             Some(v.to_string()),
@@ -2286,6 +2374,9 @@ async fn handle_ticket_route(
 
     match outcome {
         Ok(v) => json_response(StatusCode::OK, port, &v),
+        Err(e) if e == "Сессия Hub изменилась." => {
+            json_response(StatusCode::UNAUTHORIZED, port, &json!({ "error": e }))
+        }
         Err(e) => json_response(StatusCode::BAD_REQUEST, port, &json!({ "error": e })),
     }
 }
@@ -2576,8 +2667,12 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
         }
     })));
 
+    let (stall_tx, mut stall_rx) = watch::channel(false);
     let mut mux_sessions: HashMap<String, MuxChannel> = HashMap::new();
     if !multiplex {
+        state
+            .backend
+            .register_review_client_abort(&out_tx, stall_tx.clone());
         state.backend.on_review_client_connected(&out_tx);
     }
     let mut active_session = String::new();
@@ -2591,6 +2686,12 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
             _ = wait_access_lost(&mut access_rx, initial_epoch) => {
                 close_code = Some((REVIEW_SESSION_CLOSED, "Hub session ended"));
                 break;
+            }
+            changed = stall_rx.changed() => {
+                if changed.is_ok() && *stall_rx.borrow() {
+                    close_code = Some((1011, "Outbound queue stalled"));
+                    break;
+                }
             }
             Some(dropped_id) = mux_dropped_rx.recv() => {
                 if mux_sessions.contains_key(&dropped_id) {
@@ -2645,7 +2746,7 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
                 };
                 match msg {
                     WsMessage::Text(text) => {
-                        if text.len() > MAX_MESSAGE_BYTES {
+                        if text.len() > LOCAL_REVIEW_WS_MAX_MESSAGE_BYTES {
                             close_code = Some((1009, "Message too large"));
                             break;
                         }
@@ -2654,6 +2755,7 @@ async fn handle_review_ws(mut socket: WebSocket, state: Arc<ReviewServerState>, 
                                 &text,
                                 &state,
                                 &out_tx,
+                                &stall_tx,
                                 &mux_dropped_tx,
                                 &sleep_done_tx,
                                 &mut mux_sessions,
@@ -2736,6 +2838,7 @@ async fn handle_multiplex_frame(
     text: &str,
     state: &Arc<ReviewServerState>,
     out_tx: &mpsc::Sender<Value>,
+    stall_tx: &watch::Sender<bool>,
     mux_dropped_tx: &mpsc::Sender<String>,
     sleep_done_tx: &mpsc::Sender<SleepOutcome>,
     sessions: &mut HashMap<String, MuxChannel>,
@@ -2859,6 +2962,9 @@ async fn handle_multiplex_frame(
             {
                 ControlSendOutcome::Sent => {
                     if let Some(channel) = sessions.get(id) {
+                        state
+                            .backend
+                            .register_review_client_abort(&channel.tx, stall_tx.clone());
                         state.backend.on_review_client_connected(&channel.tx);
                     }
                     MuxStep::Continue

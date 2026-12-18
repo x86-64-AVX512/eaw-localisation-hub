@@ -125,7 +125,18 @@ pub enum Reply {
     Notify(String),
     Exit,
 }
-pub fn run(labels: &[String], mut handler: impl FnMut(Event) -> Reply) -> Result<()> {
+pub fn run(labels: &[String], handler: impl FnMut(Event) -> Reply) -> Result<()> {
+    run_with_ready(labels, || true, handler)
+}
+
+/// Starts the native tray message loop and invokes `on_window_created` right after the
+/// top-level tray HWND is created (so `FindWindowW` / `close_for_update()` can see it).
+/// Returning `false` from `on_window_created` aborts startup cleanly before showing the icon.
+pub fn run_with_ready(
+    labels: &[String],
+    on_window_created: impl FnOnce() -> bool,
+    mut handler: impl FnMut(Event) -> Reply,
+) -> Result<()> {
     // SAFETY: create an invisible top-level window to receive Explorer broadcasts.
     // Class and callback are static. No user-data pointers are stored.
     let icon = unsafe {
@@ -174,6 +185,9 @@ pub fn run(labels: &[String], mut handler: impl FnMut(Event) -> Reply) -> Result
         }
         icon
     };
+    if !on_window_created() {
+        return Ok(());
+    }
     let mut registered = icon.add();
     loop {
         let mut m = MSG::default();

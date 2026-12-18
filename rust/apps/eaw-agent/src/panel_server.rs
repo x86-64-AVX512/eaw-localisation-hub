@@ -319,7 +319,10 @@ pub(crate) async fn call_hub_api(
     read_bounded_json(resp).await
 }
 
-async fn notify_running_agent_credential_changed(state_dir: &Path) -> Option<String> {
+async fn notify_running_agent_credential_changed(
+    state_dir: &Path,
+    expect_allowed: bool,
+) -> Option<String> {
     let session = live_session(state_dir).await?;
     let Ok(client) = build_http_client(true) else {
         return Some("Не удалось уведомить запущенный Desktop Agent о смене аккаунта.".into());
@@ -330,7 +333,40 @@ async fn notify_running_agent_credential_changed(state_dir: &Path) -> Option<Str
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => None,
+        Ok(resp) if resp.status().is_success() => {
+            let Ok((_, payload)) = read_bounded_json(resp).await else {
+                return Some(
+                    "Запущенный Desktop Agent вернул некорректный ответ при обновлении сессии; при необходимости перезапустите Agent."
+                        .into(),
+                );
+            };
+            if payload["credentialError"] == true {
+                let detail = payload["error"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("ошибка чтения Windows Credential Manager");
+                return Some(format!(
+                    "Запущенный Desktop Agent не смог перечитать токен ({detail}); перезапустите Agent."
+                ));
+            }
+            let allowed = payload["allowed"] == true;
+            if expect_allowed && !allowed {
+                let detail = payload["error"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("новая сессия не подтверждена");
+                return Some(format!(
+                    "Запущенный Desktop Agent не подтвердил новый аккаунт ({detail}); при необходимости перезапустите Agent."
+                ));
+            }
+            if !expect_allowed && allowed {
+                return Some(
+                    "Запущенный Desktop Agent не сбросил предыдущую сессию; перезапустите Agent."
+                        .into(),
+                );
+            }
+            None
+        }
         Ok(resp) => Some(format!(
             "Запущенный Desktop Agent вернул статус {} при обновлении сессии; при необходимости перезапустите Agent.",
             resp.status().as_u16()
@@ -1020,7 +1056,7 @@ async fn save_auth_token_and_sanitize(
         obj.remove("token");
     }
     let mut body = body;
-    if let Some(warning) = notify_running_agent_credential_changed(&state.state_dir).await
+    if let Some(warning) = notify_running_agent_credential_changed(&state.state_dir, true).await
         && let Some(obj) = body.as_object_mut()
     {
         obj.insert("agentSyncWarning".into(), json!(warning));
@@ -1282,7 +1318,7 @@ async fn account_logout(
     if let Some(old_admin) = displaced_admin {
         panel_admin::revoke_displaced_admin_session(old_admin).await;
     }
-    let warning = notify_running_agent_credential_changed(&state.state_dir).await;
+    let warning = notify_running_agent_credential_changed(&state.state_dir, false).await;
     ok_json(match warning {
         Some(w) => json!({ "ok": true, "agentSyncWarning": w }),
         None => json!({ "ok": true }),

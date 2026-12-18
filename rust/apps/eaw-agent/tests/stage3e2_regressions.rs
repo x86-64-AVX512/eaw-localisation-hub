@@ -1177,7 +1177,7 @@ async fn batch_replace_rejects_branch_switch_on_same_commit_sha() {
             color: "#6aa9ff".into(),
             token: "tok".into(),
             workspace: "main".into(),
-            workspace_explicit: true,
+            workspace_explicit: false,
             state: state.clone(),
             use_windows_credentials: false,
             review_host_dir: None,
@@ -1237,6 +1237,11 @@ async fn batch_replace_rejects_branch_switch_on_same_commit_sha() {
     hub.refresh_checkout().await;
     tokio::time::sleep(Duration::from_millis(600)).await;
     hub.refresh_checkout().await;
+    assert_eq!(
+        hub.workspace(),
+        "other-branch",
+        "workspace must actually transition to other-branch before asserting bound preview hash rejection"
+    );
 
     let resp = client
         .post(format!(

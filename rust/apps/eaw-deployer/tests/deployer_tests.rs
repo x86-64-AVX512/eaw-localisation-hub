@@ -141,8 +141,10 @@ fn remote_deployment_script_preserves_state_and_enforces_security_baseline() {
         "EXPECTED_VERSION='0.8.9-beta.7'",
         "EXPECTED_PROTOCOL='21'",
         "--connect-timeout \"$CONNECT_TIMEOUT\" --max-time \"$ATTEMPT_TIMEOUT\"",
-        "wget -q --tries=1 --timeout=\"$ATTEMPT_TIMEOUT\"",
+        "wget -q --tries=1 --timeout=\"$WGET_TIMEOUT\"",
         "UPLOAD_DIR='/tmp/eaw-hub-deploy-uploads'",
+        "cd -P -- \"$RAW_ROOT\" && pwd -P",
+        "SLEEP_SEC=2",
         "! -name '.env'",
         "! -name 'docker-compose.override.yml'",
         "! -name 'compose.override.yaml'",
@@ -901,13 +903,13 @@ fn canonicalizes_remote_root_paths_for_consistent_locks_and_staging() {
             prefer_offline: false,
         })
         .unwrap();
-        assert!(cmd.contains("ROOT='/srv/eaw'"), "variant={variant}");
+        assert!(cmd.contains("RAW_ROOT='/srv/eaw'"), "variant={variant}");
         assert!(
-            cmd.contains("LOCK_FILE='/srv/eaw.deploy.lock'"),
+            cmd.contains("LOCK_FILE=\"${ROOT}.deploy.lock\""),
             "variant={variant}"
         );
         assert!(
-            cmd.contains("LOCK_DIR='/srv/eaw.deploy.lockdir'"),
+            cmd.contains("LOCK_DIR=\"${ROOT}.deploy.lockdir\""),
             "variant={variant}"
         );
     }
@@ -989,6 +991,21 @@ fn health_json_parser_rejects_nested_fake_ok_and_lock_contention_preserves_other
         (
             "string-protocol",
             r#"{"ok":true,"version":"0.8.9-beta.7","protocol":"21"}"#,
+            false,
+        ),
+        (
+            "truncated-no-closing-brace",
+            r#"{"ok":true,"version":"0.8.9-beta.7","protocol":21"#,
+            false,
+        ),
+        (
+            "trailing-garbage",
+            r#"{"ok":true,"version":"0.8.9-beta.7","protocol":21} trailing"#,
+            false,
+        ),
+        (
+            "duplicate-conflicting-ok",
+            r#"{"ok":true,"version":"0.8.9-beta.7","protocol":21,"ok":false}"#,
             false,
         ),
     ];
