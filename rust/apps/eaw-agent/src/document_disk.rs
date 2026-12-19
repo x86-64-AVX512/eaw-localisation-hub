@@ -35,6 +35,7 @@ pub(crate) struct SavedBase {
     pub head: Option<String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct DocumentDisk {
     repo: PathBuf,
     path: PathBuf,

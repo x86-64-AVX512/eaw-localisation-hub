@@ -6,6 +6,8 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use yrs::UndoManager;
 
+use crate::document_disk::DocumentDisk;
+
 pub(super) const MAX_PROJECTION_RETRIES: u8 = 2;
 pub(super) const MAX_PROJECTION_DEFERRALS: u8 = 5;
 pub(super) const MAX_DISK_MERGE_RETRIES: u8 = 3;
@@ -127,6 +129,308 @@ pub(super) struct Client {
     pub(super) view: ClientViewState,
 }
 
+/// Disk reconciliation state machine for a `RoomKind::Regular` workspace document.
+///
+/// Replaces eight loose fields (`disk_changed`, `awaiting_projection`, `pending_projection`,
+/// `pending_materialise`, `disk_merge`, `disk_merge_retry_at`, `disk_merge_retries`,
+/// `disk_resolution`) so impossible combinations (such as simultaneously holding a pending
+/// materialise retry and an active external disk conflict) cannot be represented.
+pub(super) enum DiskSyncState {
+    /// Working file matches the confirmed personal projection; edits and `documentReady`
+    /// are allowed. Background `projection` fetches may still refresh without blocking.
+    Ready,
+    /// Waiting for an authoritative `personal-projection` (initial connect, `gitConflicts`,
+    /// `personalFileSelectionSet`, or confirmation of a `disk_merge` apply).
+    AwaitingProjection {
+        disk_diverged: bool,
+        pending_set: Option<PendingProjection>,
+    },
+    /// Personal projection is ready to write, but the working file was transiently locked
+    /// on Windows; retrying checked materialisation with backoff.
+    PendingMaterialise(PendingMaterialise),
+    /// Working file diverges externally from the confirmed personal projection; reconciling
+    /// via `/disk-merge` or waiting for user conflict choices.
+    ExternalConflict {
+        in_flight: Option<Box<DiskMerge>>,
+        retry_at: Option<tokio::time::Instant>,
+        retries: u8,
+        resolution: Option<Box<DiskResolution>>,
+        /// True if we entered `ExternalConflict` before an initial/pending projection
+        /// settled, so reverting the file back to baseline must finish projection sync.
+        awaiting_projection: bool,
+    },
+}
+
+impl DiskSyncState {
+    pub(super) fn external_conflict(awaiting_projection: bool) -> Self {
+        Self::ExternalConflict {
+            in_flight: None,
+            retry_at: None,
+            retries: 0,
+            resolution: None,
+            awaiting_projection,
+        }
+    }
+
+    pub(super) fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    pub(super) fn is_disk_changed(&self) -> bool {
+        matches!(
+            self,
+            Self::ExternalConflict { .. }
+                | Self::AwaitingProjection {
+                    disk_diverged: true,
+                    ..
+                }
+        )
+    }
+
+    pub(super) fn is_awaiting_projection(&self) -> bool {
+        matches!(self, Self::AwaitingProjection { .. })
+    }
+
+    pub(super) fn is_pending_materialise(&self) -> bool {
+        matches!(self, Self::PendingMaterialise(_))
+    }
+
+    pub(super) fn pending_set(&self) -> Option<&PendingProjection> {
+        match self {
+            Self::AwaitingProjection { pending_set, .. } => pending_set.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_pending_set(&mut self) -> Option<PendingProjection> {
+        match self {
+            Self::AwaitingProjection { pending_set, .. } => pending_set.take(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn pending_materialise(&self) -> Option<&PendingMaterialise> {
+        match self {
+            Self::PendingMaterialise(pending) => Some(pending),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_pending_materialise(&mut self) -> Option<PendingMaterialise> {
+        if matches!(self, Self::PendingMaterialise(_)) {
+            let prev = std::mem::replace(self, Self::Ready);
+            if let Self::PendingMaterialise(pending) = prev {
+                return Some(pending);
+            }
+        }
+        None
+    }
+
+    pub(super) fn disk_merge(&self) -> Option<&DiskMerge> {
+        match self {
+            Self::ExternalConflict { in_flight, .. } => in_flight.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn disk_resolution(&self) -> Option<&DiskResolution> {
+        match self {
+            Self::ExternalConflict { resolution, .. } => resolution.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn disk_merge_deadline(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::ExternalConflict {
+                in_flight,
+                retry_at,
+                ..
+            } => in_flight.as_ref().map(|m| m.deadline).or(*retry_at),
+            _ => None,
+        }
+    }
+
+    /// Enter `ExternalConflict`, preserving any existing `DiskResolution` if already
+    /// reconciling an external conflict.
+    pub(super) fn enter_external_conflict(&mut self) {
+        if !matches!(self, Self::ExternalConflict { .. }) {
+            let awaiting = self.is_awaiting_projection();
+            *self = Self::external_conflict(awaiting);
+        }
+    }
+
+    /// Reset transient per-socket disk operations when reconnecting the Hub WS, preserving
+    /// any unconfirmed `PendingProjection` (flagged for reconnect verification) and whether
+    /// the working tree already diverged.
+    pub(super) fn reset_for_reconnect(&mut self) {
+        let disk_diverged = self.is_disk_changed();
+        let mut pending_set = self.take_pending_set();
+        if let Some(pending) = pending_set.as_mut() {
+            pending.sent_on_current_socket = false;
+            pending.verified_needed_on_reconnect = true;
+        }
+        *self = Self::AwaitingProjection {
+            disk_diverged,
+            pending_set,
+        };
+    }
+
+    /// True if disk reconciliation is currently blocking Git fast-forward sync.
+    pub(super) fn blocks_git_sync(&self) -> bool {
+        matches!(
+            self,
+            Self::ExternalConflict { .. }
+                | Self::PendingMaterialise(_)
+                | Self::AwaitingProjection {
+                    disk_diverged: true,
+                    ..
+                }
+                | Self::AwaitingProjection {
+                    pending_set: Some(_),
+                    ..
+                }
+        )
+    }
+}
+
+pub(super) struct RegularDiskState {
+    pub(super) disk: DocumentDisk,
+    pub(super) baseline: Option<String>,
+    pub(super) saved_base: bool,
+    pub(super) git_base: Option<String>,
+    pub(super) git_mode: bool,
+    pub(super) sync: DiskSyncState,
+    pub(super) projection: Option<ProjectionPending>,
+    pub(super) projection_retries: u8,
+    pub(super) projection_rerun: bool,
+    pub(super) projection_deferrals: u8,
+    pub(super) projection_generation: u64,
+    pub(super) personal: Option<String>,
+    pub(super) personal_raw: Option<(String, String)>,
+    pub(super) projection_meta: Value,
+}
+
+impl RegularDiskState {
+    pub(super) fn new(disk: DocumentDisk) -> Self {
+        Self {
+            disk,
+            baseline: None,
+            saved_base: false,
+            git_base: None,
+            git_mode: false,
+            sync: DiskSyncState::AwaitingProjection {
+                disk_diverged: false,
+                pending_set: None,
+            },
+            projection: None,
+            projection_retries: 0,
+            projection_rerun: false,
+            projection_deferrals: 0,
+            projection_generation: 0,
+            personal: None,
+            personal_raw: None,
+            projection_meta: Value::Null,
+        }
+    }
+
+    pub(super) fn has_git_conflicts(&self) -> bool {
+        !self.git_mode
+            && self.projection_meta["gitConflicts"]
+                .as_array()
+                .is_some_and(|conflicts| !conflicts.is_empty())
+    }
+}
+
+pub(super) struct TicketRoomState {
+    pub(super) writable: bool,
+    pub(super) initialised: bool,
+    pub(super) baseline: Option<String>,
+    pub(super) git_base: Option<String>,
+}
+
+impl TicketRoomState {
+    pub(super) fn new() -> Self {
+        Self {
+            writable: true,
+            initialised: false,
+            baseline: None,
+            git_base: None,
+        }
+    }
+}
+
+/// Strictly separates workspace documents (which own a `DocumentDisk`, personal projections,
+/// materialisation retries, and disk merge conflicts) from ticket rooms (which operate
+/// purely against server snapshots and `baseCommit`, never touching the working tree).
+pub(super) enum RoomKind {
+    Regular(Box<RegularDiskState>),
+    Ticket(TicketRoomState),
+}
+
+impl RoomKind {
+    pub(super) fn is_ticket(&self) -> bool {
+        matches!(self, Self::Ticket(_))
+    }
+
+    pub(super) fn regular(&self) -> Option<&RegularDiskState> {
+        match self {
+            Self::Regular(state) => Some(state),
+            Self::Ticket(_) => None,
+        }
+    }
+
+    pub(super) fn regular_mut(&mut self) -> Option<&mut RegularDiskState> {
+        match self {
+            Self::Regular(state) => Some(state),
+            Self::Ticket(_) => None,
+        }
+    }
+
+    pub(super) fn ticket(&self) -> Option<&TicketRoomState> {
+        match self {
+            Self::Ticket(state) => Some(state),
+            Self::Regular(_) => None,
+        }
+    }
+
+    pub(super) fn ticket_mut(&mut self) -> Option<&mut TicketRoomState> {
+        match self {
+            Self::Ticket(state) => Some(state),
+            Self::Regular(_) => None,
+        }
+    }
+
+    pub(super) fn baseline(&self) -> Option<&str> {
+        match self {
+            Self::Regular(state) => state.baseline.as_deref(),
+            Self::Ticket(state) => state.baseline.as_deref(),
+        }
+    }
+
+    pub(super) fn git_base(&self) -> Option<&str> {
+        match self {
+            Self::Regular(state) => state.git_base.as_deref(),
+            Self::Ticket(state) => state.git_base.as_deref(),
+        }
+    }
+
+    pub(super) fn is_disk_changed(&self) -> bool {
+        self.regular().is_some_and(|reg| reg.sync.is_disk_changed())
+    }
+
+    pub(super) fn is_disk_ready(&self) -> bool {
+        match self {
+            Self::Ticket(_) => true,
+            Self::Regular(reg) => reg.sync.is_ready(),
+        }
+    }
+
+    pub(super) fn is_readonly_ticket(&self) -> bool {
+        self.ticket().is_some_and(|t| !t.writable)
+    }
+}
+
 pub(super) struct FlushPending {
     pub(super) id: String,
     pub(super) deadline: tokio::time::Instant,
@@ -200,7 +504,7 @@ pub(super) struct DiskResolution {
 
 #[cfg(test)]
 mod tests {
-    use super::ClientViewState;
+    use super::{ClientViewState, DiskSyncState, PendingProjection, RoomKind, TicketRoomState};
 
     #[test]
     fn desynced_client_ignores_resync_and_ready_invalidation_until_explicit_reattach() {
@@ -231,5 +535,42 @@ mod tests {
         // A follow-up non-reset resync (e.g. reconnect) must NOT clear `force_reset = true`.
         view.request_resync(false);
         assert_eq!(view, ClientViewState::PendingSync { force_reset: true });
+    }
+
+    #[test]
+    fn disk_sync_reconnect_preserves_pending_projection_and_divergence() {
+        let pending = PendingProjection {
+            target_text: "next".into(),
+            expected_personal: Some("old".into()),
+            expected_shared: "shared".into(),
+            expected_disk: Some("disk".into()),
+            workspace: "main".into(),
+            head: "abc".into(),
+            from_disk_merge: true,
+            sent_on_current_socket: true,
+            verified_needed_on_reconnect: false,
+        };
+        let mut sync = DiskSyncState::AwaitingProjection {
+            disk_diverged: true,
+            pending_set: Some(pending),
+        };
+        assert!(sync.is_disk_changed());
+        assert!(sync.blocks_git_sync());
+        assert!(!sync.is_ready());
+
+        sync.reset_for_reconnect();
+        assert!(sync.is_disk_changed());
+        let kept = sync.pending_set().expect("pending_set preserved");
+        assert!(!kept.sent_on_current_socket);
+        assert!(kept.verified_needed_on_reconnect);
+    }
+
+    #[test]
+    fn ticket_room_kind_is_always_disk_ready_and_never_disk_changed() {
+        let kind = RoomKind::Ticket(TicketRoomState::new());
+        assert!(kind.is_ticket());
+        assert!(kind.is_disk_ready());
+        assert!(!kind.is_disk_changed());
+        assert!(kind.regular().is_none());
     }
 }

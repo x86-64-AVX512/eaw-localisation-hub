@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use yrs::{Assoc, GetString, ReadTxn, Transact};
 
 use super::crdt_ops::hash_text;
-use super::state::{ClientViewState, DocumentRequest};
+use super::state::{ClientViewState, DiskSyncState, DocumentRequest};
 use super::{Room, RoomSocket, send_json};
 
 impl Room {
@@ -196,8 +196,15 @@ impl Room {
             return Err(error);
         }
         if request.message["type"] == "personalConflictResolve" {
-            self.projection = None;
-            self.awaiting_projection = true;
+            if let Some(reg) = self.kind.regular_mut() {
+                reg.projection = None;
+                let disk_diverged = reg.sync.is_disk_changed();
+                let pending_set = reg.sync.take_pending_set();
+                reg.sync = DiskSyncState::AwaitingProjection {
+                    disk_diverged,
+                    pending_set,
+                };
+            }
             self.update_blocker();
             self.request_projection(socket).await?;
         }
@@ -354,11 +361,12 @@ impl Room {
     }
 
     fn build_variants_message(&self) -> Option<Value> {
-        let (Some(git), Some(mine)) = (&self.git_base, &self.personal) else {
+        let reg = self.kind.regular()?;
+        let (Some(git), Some(mine)) = (&reg.git_base, &reg.personal) else {
             return None;
         };
         let shared = self.text.get_string(&self.doc.transact());
-        let local = self.baseline.as_deref().unwrap_or(mine);
+        let local = reg.baseline.as_deref().unwrap_or(mine);
         let selection = localisation_selection_changes(git, &shared, local);
         Some(json!({
             "type":"documentVariants","sharedBase64":STANDARD.encode(&shared),
@@ -366,10 +374,10 @@ impl Room {
             "mineRevision":hash_text(mine),
             "localSelectionRevision":hash_text(&json!([git,shared,local]).to_string()),
             "localSelections":selection.entries,
-            "localSelectionBlocked":if self.disk_changed { "Сначала согласуйте рабочий файл." } else { &selection.blocked_reason },
-            "contributors":self.projection_meta["contributors"].as_array().cloned().unwrap_or_default(),
-            "conflicts":self.projection_meta["conflicts"].as_array().cloned().unwrap_or_default(),
-            "gitConflicts":self.projection_meta["gitConflicts"].as_array().cloned().unwrap_or_default(),
+            "localSelectionBlocked":if reg.sync.is_disk_changed() { "Сначала согласуйте рабочий файл." } else { &selection.blocked_reason },
+            "contributors":reg.projection_meta["contributors"].as_array().cloned().unwrap_or_default(),
+            "conflicts":reg.projection_meta["conflicts"].as_array().cloned().unwrap_or_default(),
+            "gitConflicts":reg.projection_meta["gitConflicts"].as_array().cloned().unwrap_or_default(),
         }))
     }
 
@@ -672,7 +680,11 @@ impl Room {
         if let Some(variants) = self.build_variants_message() {
             batch.push(variants);
         }
-        if let Some(resolution) = &self.disk_resolution {
+        if let Some(resolution) = self
+            .kind
+            .regular()
+            .and_then(|reg| reg.sync.disk_resolution())
+        {
             batch.push(json!({"type": "externalConflictReset", "source": "disk"}));
             for conflict in &resolution.conflicts {
                 let mut output = conflict.clone();

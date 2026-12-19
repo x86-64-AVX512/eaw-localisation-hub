@@ -19,16 +19,15 @@ use crate::tracked_fs::MAX_TRACKED_TEXT_BYTES;
 
 use super::crdt_ops::hash_text;
 use super::state::{
-    CheckoutMatch, DiskMerge, DiskMergeSnapshot, DiskResolution, MAX_MATERIALISE_RETRIES,
-    MaterialiseOutcome, PendingMaterialise, PendingProjection, ProjectionPending,
+    CheckoutMatch, DiskMerge, DiskMergeSnapshot, DiskResolution, DiskSyncState,
+    MAX_MATERIALISE_RETRIES, MaterialiseOutcome, PendingMaterialise, PendingProjection,
+    ProjectionPending, RoomKind,
 };
 use super::{Room, RoomSocket, send, send_json};
 
 impl Room {
     pub(super) async fn reset_disk_baseline(&mut self) -> Result<(), String> {
-        if self.ticket {
-            self.disk_changed = false;
-            self.awaiting_projection = false;
+        if self.kind.is_ticket() {
             let ticket = self
                 .id
                 .split_once(':')
@@ -43,15 +42,17 @@ impl Room {
                 Value::String(s) => !s.trim().is_empty(),
                 _ => true,
             });
-            self.ticket_writable = if ticket_meta.is_object() {
-                !is_archived
-                    && !matches!(ticket_meta["status"].as_str(), Some("applied" | "closed"))
-            } else {
-                true
-            };
-            self.ticket_initialised = snapshot["ticketInitialised"] == true;
-            self.baseline = snapshot["text"].as_str().map(normalise_line_endings);
-            self.git_base = snapshot["gitBase"].as_str().map(normalise_line_endings);
+            if let Some(t) = self.kind.ticket_mut() {
+                t.writable = if ticket_meta.is_object() {
+                    !is_archived
+                        && !matches!(ticket_meta["status"].as_str(), Some("applied" | "closed"))
+                } else {
+                    true
+                };
+                t.initialised = snapshot["ticketInitialised"] == true;
+                t.baseline = snapshot["text"].as_str().map(normalise_line_endings);
+                t.git_base = snapshot["gitBase"].as_str().map(normalise_line_endings);
+            }
             return Ok(());
         }
         let repo = self.hub.options().repo.clone();
@@ -65,8 +66,11 @@ impl Room {
         .await
         .ok()
         .flatten();
-        let actual = self.disk.read().await.ok();
-        let saved = self.disk.saved_base().await;
+        let Some(reg) = self.kind.regular_mut() else {
+            return Ok(());
+        };
+        let actual = reg.disk.read().await.ok();
+        let saved = reg.disk.saved_base().await;
         match saved {
             Some(saved)
                 if (saved.head.is_none()
@@ -77,21 +81,32 @@ impl Room {
                 // Checkout moved to a newer HEAD (or migrated from a legacy JS merge-base
                 // without `head`) and the working-tree file cleanly matches current Git HEAD:
                 // discard the stale merge-base from the previous commit.
-                self.saved_base = false;
-                self.baseline = git.clone();
+                reg.saved_base = false;
+                reg.baseline = git.clone();
             }
             Some(saved) => {
-                self.saved_base = true;
-                self.baseline = Some(saved.text);
+                reg.saved_base = true;
+                reg.baseline = Some(saved.text);
             }
             None => {
-                self.saved_base = false;
-                self.baseline = git.clone().filter(|base| actual.as_ref() == Some(base));
+                reg.saved_base = false;
+                reg.baseline = git.clone().filter(|base| actual.as_ref() == Some(base));
             }
         }
-        self.git_base = git;
-        self.git_mode = self.disk.git_mode().await;
-        self.disk_changed = self.baseline.is_none() || self.baseline != actual;
+        reg.git_base = git;
+        reg.git_mode = reg.disk.git_mode().await;
+        let diverged = reg.baseline.is_none() || reg.baseline != actual;
+        match &mut reg.sync {
+            DiskSyncState::AwaitingProjection { disk_diverged, .. } => {
+                *disk_diverged = diverged;
+            }
+            _ if diverged => {
+                reg.sync = DiskSyncState::external_conflict(false);
+            }
+            _ => {
+                reg.sync = DiskSyncState::Ready;
+            }
+        }
         Ok(())
     }
 
@@ -99,76 +114,120 @@ impl Room {
         &mut self,
         socket: &mut RoomSocket,
     ) -> Result<(), String> {
-        self.disk_resolution = None;
-        self.disk_merge = None;
-        self.disk_merge_retry_at = None;
-        self.disk_merge_retries = 0;
-        self.disk_changed = false;
+        let Some(reg) = self.kind.regular_mut() else {
+            return Ok(());
+        };
+        let needs_projection = match &mut reg.sync {
+            DiskSyncState::AwaitingProjection {
+                disk_diverged,
+                pending_set,
+            } => {
+                *disk_diverged = false;
+                pending_set.is_none()
+            }
+            DiskSyncState::ExternalConflict {
+                awaiting_projection,
+                ..
+            } => {
+                let awaiting = *awaiting_projection;
+                reg.sync = if awaiting {
+                    DiskSyncState::AwaitingProjection {
+                        disk_diverged: false,
+                        pending_set: None,
+                    }
+                } else {
+                    DiskSyncState::Ready
+                };
+                awaiting
+            }
+            DiskSyncState::Ready | DiskSyncState::PendingMaterialise(_) => false,
+        };
         self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
         self.update_blocker();
-        if self.awaiting_projection {
+        if needs_projection {
             self.request_projection(socket).await?;
-        } else if self.pending_materialise.is_none() {
+        } else if self.kind.is_disk_ready() {
             self.publish_document();
         }
         Ok(())
     }
 
     pub(super) async fn check_disk(&mut self, socket: &mut RoomSocket) -> Result<bool, String> {
-        if self.ticket || !self.hub.can_edit(&self.relative) {
+        if !self.hub.can_edit(&self.relative) {
             return Ok(false);
         }
-        let disk = match self.disk.read().await {
+        let Some(reg) = self.kind.regular_mut() else {
+            return Ok(false);
+        };
+        let disk = match reg.disk.read().await {
             Ok(disk) => disk,
             Err(_) => {
                 // Transient read failure (e.g. exclusive file lock on Windows) is NOT
                 // a confirmed external edit: preserve pending materialisation / merge
                 // state and ask the caller to reschedule check_disk() regardless of disk_changed.
-                if self.disk_changed
-                    && self.disk_merge.is_none()
-                    && self.disk_merge_retry_at.is_none()
-                    && self.pending_projection.is_none()
+                if let DiskSyncState::ExternalConflict {
+                    in_flight: None,
+                    retry_at,
+                    ..
+                } = &mut reg.sync
+                    && retry_at.is_none()
                     && !self.shared_pending
                 {
-                    self.disk_merge_retry_at =
-                        Some(tokio::time::Instant::now() + self.hub.disk_merge_timeout());
+                    *retry_at = Some(tokio::time::Instant::now() + self.hub.disk_merge_timeout());
                 }
                 return Ok(true);
             }
         };
-        let changed = self.baseline.as_deref() != Some(disk.as_str());
-        let external_changed = self
-            .disk_resolution
-            .as_ref()
+        let changed = reg.baseline.as_deref() != Some(disk.as_str());
+        let was_disk_changed = reg.sync.is_disk_changed();
+        let external_changed = reg
+            .sync
+            .disk_resolution()
             .is_some_and(|resolution| resolution.snapshot.external != disk);
         if external_changed {
-            self.disk_resolution = None;
-            self.disk_merge = None;
-            self.disk_merge_retry_at = None;
-            self.disk_merge_retries = 0;
+            let awaiting = matches!(
+                reg.sync,
+                DiskSyncState::ExternalConflict {
+                    awaiting_projection: true,
+                    ..
+                }
+            );
+            reg.sync = DiskSyncState::external_conflict(awaiting);
             self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
         }
-        if !changed && self.disk_changed {
+        if !changed && was_disk_changed {
             self.handle_disk_reverted_to_baseline(socket).await?;
             return Ok(false);
         }
-        if changed && !self.disk_changed {
-            self.disk_resolution = None;
-            self.disk_merge = None;
-            self.disk_merge_retry_at = None;
-            self.disk_merge_retries = 0;
-            self.pending_materialise = None;
+        if changed && !was_disk_changed {
+            if let Some(reg) = self.kind.regular_mut() {
+                let awaiting = reg.sync.is_awaiting_projection();
+                reg.sync = DiskSyncState::external_conflict(awaiting);
+            }
             self.send_all(json!({
                 "type": "notice", "message": "Файл изменён вне Review. Автоматическая запись приостановлена.",
             }));
+        } else if changed
+            && let Some(reg) = self.kind.regular_mut()
+            && matches!(
+                reg.sync,
+                DiskSyncState::AwaitingProjection {
+                    pending_set: None,
+                    ..
+                }
+            )
+        {
+            reg.sync = DiskSyncState::external_conflict(true);
         }
-        self.disk_changed = changed;
         self.update_blocker();
         if !changed {
-            if self.pending_materialise.is_none() {
+            if self.kind.is_disk_ready() {
                 self.publish_document();
             }
-        } else if self.disk_resolution.is_none() && self.pending_projection.is_none() {
+        } else if let Some(reg) = self.kind.regular()
+            && reg.sync.disk_resolution().is_none()
+            && reg.sync.pending_set().is_none()
+        {
             self.request_disk_merge(socket, disk).await?;
         }
         Ok(false)
@@ -178,20 +237,28 @@ impl Room {
         &mut self,
         socket: &mut RoomSocket,
     ) -> Result<(), String> {
-        if self.ticket || !self.synced || !self.writable {
+        if !self.synced || !self.writable {
             return Ok(());
         }
+        let Some(reg) = self.kind.regular_mut() else {
+            return Ok(());
+        };
         // Any newer projection trigger supersedes delayed materialisation of an older projection.
-        self.projection_generation = self.projection_generation.wrapping_add(1);
-        self.pending_materialise = None;
+        reg.projection_generation = reg.projection_generation.wrapping_add(1);
+        if reg.sync.is_pending_materialise() {
+            reg.sync = DiskSyncState::AwaitingProjection {
+                disk_diverged: false,
+                pending_set: None,
+            };
+        }
         if self.shared_pending
-            || self
-                .pending_projection
-                .as_ref()
+            || reg
+                .sync
+                .pending_set()
                 .is_some_and(|pending| !pending.verified_needed_on_reconnect)
-            || self.projection.is_some()
+            || reg.projection.is_some()
         {
-            self.projection_rerun = true;
+            reg.projection_rerun = true;
             return Ok(());
         }
         self.request_projection(socket).await
@@ -209,31 +276,38 @@ impl Room {
         socket: &mut RoomSocket,
         use_cached_bases: bool,
     ) -> Result<(), String> {
-        if self.ticket
-            || !self.synced
-            || !self.writable
-            || self.shared_pending
-            || self.pending_seed_text.is_some()
-            || self
-                .pending_projection
-                .as_ref()
-                .is_some_and(|pending| !pending.verified_needed_on_reconnect)
-            || self.projection.is_some()
+        if !self.synced || !self.writable || self.shared_pending || self.pending_seed_text.is_some()
         {
             return Ok(());
         }
-        self.projection_generation = self.projection_generation.wrapping_add(1);
-        self.pending_materialise = None;
+        let shared = self.text.get_string(&self.doc.transact());
+        let Some(reg) = self.kind.regular_mut() else {
+            return Ok(());
+        };
+        if reg
+            .sync
+            .pending_set()
+            .is_some_and(|pending| !pending.verified_needed_on_reconnect)
+            || reg.projection.is_some()
+        {
+            return Ok(());
+        }
+        reg.projection_generation = reg.projection_generation.wrapping_add(1);
+        if reg.sync.is_pending_materialise() {
+            reg.sync = DiskSyncState::AwaitingProjection {
+                disk_diverged: false,
+                pending_set: None,
+            };
+        }
         let id = Uuid::new_v4().to_string();
-        let personal_base = if use_cached_bases && !self.awaiting_projection {
-            self.personal_raw.clone()
+        let personal_base = if use_cached_bases && !reg.sync.is_awaiting_projection() {
+            reg.personal_raw.clone()
         } else {
             None
         };
         let (shared_base, git_base) = if use_cached_bases && personal_base.is_none() {
-            let shared = self.text.get_string(&self.doc.transact());
             let shared_rev = hash_text(&shared);
-            let git_pair = self.git_base.as_ref().map(|g| (g.clone(), hash_text(g)));
+            let git_pair = reg.git_base.as_ref().map(|g| (g.clone(), hash_text(g)));
             (Some((shared, shared_rev)), git_pair)
         } else {
             (None, None)
@@ -251,7 +325,7 @@ impl Room {
         if let Some((_, ref rev)) = git_base {
             req["gitBaseRevision"] = json!(rev);
         }
-        self.projection = Some(ProjectionPending {
+        reg.projection = Some(ProjectionPending {
             id,
             deadline: tokio::time::Instant::now() + self.hub.projection_timeout(),
             shared_base,
@@ -270,7 +344,7 @@ impl Room {
         {
             return CheckoutMatch::Changed;
         }
-        if self.ticket {
+        if self.kind.is_ticket() {
             return CheckoutMatch::Current;
         }
         let repo = self.hub.options().repo.clone();
@@ -291,68 +365,89 @@ impl Room {
         socket: &mut RoomSocket,
         external: String,
     ) -> Result<(), String> {
-        if self.ticket
-            || !self.synced
+        if !self.synced
             || !self.writable
             || self.shared_pending
-            || self.pending_projection.is_some()
-            || self.disk_merge.is_some()
             || !self.hub.can_edit(&self.relative)
-            || self.projection_meta["gitConflicts"]
-                .as_array()
-                .is_some_and(|conflicts| !conflicts.is_empty())
         {
             return Ok(());
         }
-        let effective = if self.git_mode {
-            self.git_base.clone()
-        } else {
-            self.personal.clone()
-        };
-        let Some(personal) = effective else {
-            return Ok(());
-        };
         let shared = self.text.get_string(&self.doc.transact());
-        let initial_unknown = self.baseline.is_none();
-        let base = self.baseline.as_deref().unwrap_or(&shared).to_owned();
-        let snapshot = DiskMergeSnapshot {
-            base,
-            shared,
-            personal,
-            external,
-            initial_unknown,
+        let (request, reset_conflicts) = {
+            let Some(reg) = self.kind.regular_mut() else {
+                return Ok(());
+            };
+            if reg.sync.pending_set().is_some()
+                || reg.sync.disk_merge().is_some()
+                || reg.projection_meta["gitConflicts"]
+                    .as_array()
+                    .is_some_and(|conflicts| !conflicts.is_empty())
+            {
+                return Ok(());
+            }
+            let effective = if reg.git_mode {
+                reg.git_base.clone()
+            } else {
+                reg.personal.clone()
+            };
+            let Some(personal) = effective else {
+                return Ok(());
+            };
+            let initial_unknown = reg.baseline.is_none();
+            let base = reg.baseline.as_deref().unwrap_or(&shared).to_owned();
+            let snapshot = DiskMergeSnapshot {
+                base,
+                shared,
+                personal,
+                external,
+                initial_unknown,
+            };
+            reg.sync.enter_external_conflict();
+            let DiskSyncState::ExternalConflict {
+                in_flight,
+                retry_at,
+                retries,
+                resolution,
+                ..
+            } = &mut reg.sync
+            else {
+                unreachable!("entered ExternalConflict above");
+            };
+            let mut reset_conflicts = false;
+            if resolution
+                .as_ref()
+                .is_some_and(|res| res.snapshot != snapshot)
+            {
+                *resolution = None;
+                *retries = 0;
+                reset_conflicts = true;
+            }
+            let encode =
+                |text| encode_merge_text(&snapshot.shared, text).map_err(|error| error.to_string());
+            let id = Uuid::new_v4().to_string();
+            let request = json!({
+                "type": "disk-merge-check", "requestId": id, "sharedHash": hash_text(&snapshot.shared),
+                "textPatches": {
+                    "baseText": encode(&snapshot.base)?,
+                    "externalText": encode(&snapshot.external)?,
+                    "personalText": encode(&snapshot.personal)?,
+                },
+                "initialUnknown": snapshot.initial_unknown,
+                "resolutionRevision": resolution.as_ref().map(|state| state.revision.as_str()).unwrap_or(""),
+                "resolutions": resolution.as_ref().map(|state| state.choices.clone()).unwrap_or_default(),
+            });
+            *retry_at = None;
+            *in_flight = Some(Box::new(DiskMerge {
+                id,
+                snapshot,
+                server_personal: reg.personal.clone(),
+                deadline: tokio::time::Instant::now() + self.hub.disk_merge_timeout(),
+            }));
+            (request, reset_conflicts)
         };
-        if self
-            .disk_resolution
-            .as_ref()
-            .is_some_and(|resolution| resolution.snapshot != snapshot)
-        {
-            self.disk_resolution = None;
-            self.disk_merge_retries = 0;
+        if reset_conflicts {
             self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
         }
-        let encode =
-            |text| encode_merge_text(&snapshot.shared, text).map_err(|error| error.to_string());
-        let id = Uuid::new_v4().to_string();
-        let resolution = self.disk_resolution.as_ref();
-        let request = json!({
-            "type": "disk-merge-check", "requestId": id, "sharedHash": hash_text(&snapshot.shared),
-            "textPatches": {
-                "baseText": encode(&snapshot.base)?,
-                "externalText": encode(&snapshot.external)?,
-                "personalText": encode(&snapshot.personal)?,
-            },
-            "initialUnknown": snapshot.initial_unknown,
-            "resolutionRevision": resolution.map(|state| state.revision.as_str()).unwrap_or(""),
-            "resolutions": resolution.map(|state| state.choices.clone()).unwrap_or_default(),
-        });
-        self.disk_merge_retry_at = None;
-        self.disk_merge = Some(DiskMerge {
-            id,
-            snapshot,
-            server_personal: self.personal.clone(),
-            deadline: tokio::time::Instant::now() + self.hub.disk_merge_timeout(),
-        });
         send_json(socket, request).await
     }
 
@@ -361,24 +456,48 @@ impl Room {
         socket: &mut RoomSocket,
         message: Value,
     ) -> Result<(), String> {
-        let Some(merge) = self.disk_merge.take() else {
-            return Ok(());
+        let merge = {
+            let Some(reg) = self.kind.regular_mut() else {
+                return Ok(());
+            };
+            let DiskSyncState::ExternalConflict {
+                in_flight, retries, ..
+            } = &mut reg.sync
+            else {
+                return Ok(());
+            };
+            let Some(merge) = in_flight.take() else {
+                return Ok(());
+            };
+            *retries = 0;
+            merge
         };
-        self.disk_merge_retries = 0;
         let current = self.text.get_string(&self.doc.transact());
+        let (personal_matches, actual_disk) = {
+            let Some(reg) = self.kind.regular() else {
+                return Ok(());
+            };
+            let effective = if reg.git_mode {
+                &reg.git_base
+            } else {
+                &reg.personal
+            };
+            (
+                effective.as_ref() == Some(&merge.snapshot.personal),
+                reg.disk.read().await?,
+            )
+        };
         if message["stale"] == true
             || message["sharedHash"] != hash_text(&current)
             || merge.snapshot.shared != current
-            || (if self.git_mode {
-                &self.git_base
-            } else {
-                &self.personal
-            })
-            .as_ref()
-                != Some(&merge.snapshot.personal)
-            || self.disk.read().await? != merge.snapshot.external
+            || !personal_matches
+            || actual_disk != merge.snapshot.external
         {
-            self.disk_resolution = None;
+            if let Some(reg) = self.kind.regular_mut()
+                && let DiskSyncState::ExternalConflict { resolution, .. } = &mut reg.sync
+            {
+                *resolution = None;
+            }
             self.send_all(json!({"type": "externalConflictReset", "source":"disk"}));
             return Ok(());
         }
@@ -396,18 +515,23 @@ impl Room {
                 self.send_all(output);
             }
             let next_revision = message["mergeRevision"].as_str().unwrap_or("").to_owned();
-            let preserved_choices = self
-                .disk_resolution
-                .as_ref()
-                .filter(|prev| prev.revision == next_revision && prev.snapshot == merge.snapshot)
-                .map(|prev| prev.choices.clone())
-                .unwrap_or_default();
-            self.disk_resolution = Some(DiskResolution {
-                revision: next_revision,
-                snapshot: merge.snapshot,
-                conflicts,
-                choices: preserved_choices,
-            });
+            if let Some(reg) = self.kind.regular_mut()
+                && let DiskSyncState::ExternalConflict { resolution, .. } = &mut reg.sync
+            {
+                let preserved_choices = resolution
+                    .as_ref()
+                    .filter(|prev| {
+                        prev.revision == next_revision && prev.snapshot == merge.snapshot
+                    })
+                    .map(|prev| prev.choices.clone())
+                    .unwrap_or_default();
+                *resolution = Some(Box::new(DiskResolution {
+                    revision: next_revision,
+                    snapshot: merge.snapshot,
+                    conflicts,
+                    choices: preserved_choices,
+                }));
+            }
             return Ok(());
         }
         let decode = |key| {
@@ -429,9 +553,10 @@ impl Room {
                 if !self.hub.checkout_gate().is_closing()
                     && self.hub.revision() == self.revision
                     && self.hub.workspace() == self.workspace
+                    && let Some(reg) = self.kind.regular_mut()
+                    && let DiskSyncState::ExternalConflict { retry_at, .. } = &mut reg.sync
                 {
-                    self.disk_merge_retry_at =
-                        Some(tokio::time::Instant::now() + self.hub.disk_merge_timeout());
+                    *retry_at = Some(tokio::time::Instant::now() + self.hub.disk_merge_timeout());
                 }
                 return Ok(());
             }
@@ -444,32 +569,59 @@ impl Room {
         // Re-verify disk contents, shared text, and personal/git base AFTER acquiring
         // the CheckoutGate permit so concurrent batch replacements or external edits
         // that landed while awaiting the gate are never overwritten by a stale merge.
-        let actual_disk = self.disk.read().await?;
+        let (actual_disk, personal_still_matches, baseline_matches_disk) = {
+            let Some(reg) = self.kind.regular() else {
+                return Ok(());
+            };
+            let disk = reg.disk.read().await?;
+            let effective = if reg.git_mode {
+                &reg.git_base
+            } else {
+                &reg.personal
+            };
+            let matches_personal = effective.as_ref() == Some(&merge.snapshot.personal);
+            let matches_base = reg.baseline.as_deref() == Some(disk.as_str());
+            (disk, matches_personal, matches_base)
+        };
         let current_shared = self.text.get_string(&self.doc.transact());
-        let personal_still_matches = (if self.git_mode {
-            &self.git_base
-        } else {
-            &self.personal
-        })
-        .as_ref()
-            == Some(&merge.snapshot.personal);
         if actual_disk != merge.snapshot.external
             || current_shared != merge.snapshot.shared
             || !personal_still_matches
         {
             drop(permit);
-            if self.baseline.as_deref() != Some(actual_disk.as_str()) {
-                self.disk_resolution = None;
+            if !baseline_matches_disk {
+                if let Some(reg) = self.kind.regular_mut() {
+                    let awaiting = matches!(
+                        reg.sync,
+                        DiskSyncState::ExternalConflict {
+                            awaiting_projection: true,
+                            ..
+                        }
+                    );
+                    reg.sync = DiskSyncState::ExternalConflict {
+                        in_flight: None,
+                        retry_at: Some(
+                            tokio::time::Instant::now() + self.hub.materialise_retry_delay(),
+                        ),
+                        retries: 0,
+                        resolution: None,
+                        awaiting_projection: awaiting,
+                    };
+                }
                 self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
-                self.disk_changed = true;
-                self.disk_merge_retry_at =
-                    Some(tokio::time::Instant::now() + self.hub.materialise_retry_delay());
                 self.update_blocker();
             } else {
                 self.handle_disk_reverted_to_baseline(socket).await?;
             }
             return Ok(());
         }
+        let clear_resolution = |kind: &mut RoomKind| {
+            if let Some(reg) = kind.regular_mut()
+                && let DiskSyncState::ExternalConflict { resolution, .. } = &mut reg.sync
+            {
+                *resolution = None;
+            }
+        };
         let update = if let Some(edit) = compute_single_replace(&merge.snapshot.shared, &shared) {
             let start = utf8_byte_offset_to_utf16_index(&merge.snapshot.shared, edit.position_byte)
                 .map_err(|err| err.to_string())?;
@@ -481,7 +633,7 @@ impl Room {
             if let Err(msg) = self.ensure_text_mutation_within_limits(start, end, &edit.insert_text)
             {
                 drop(permit);
-                self.disk_resolution = None;
+                clear_resolution(&mut self.kind);
                 self.send_all(json!({
                     "type": "error",
                     "message": msg,
@@ -500,7 +652,7 @@ impl Room {
             {
                 self.doc_corrupted = true;
                 drop(permit);
-                self.disk_resolution = None;
+                clear_resolution(&mut self.kind);
                 return Err(
                     "Результат слияния превышает допустимый лимит CRDT сервера (8/12 МиБ).".into(),
                 );
@@ -510,19 +662,19 @@ impl Room {
                 Err(PersistError::Oversized(msg)) => {
                     self.doc_corrupted = true;
                     drop(permit);
-                    self.disk_resolution = None;
+                    clear_resolution(&mut self.kind);
                     return Err(msg);
                 }
                 Err(PersistError::MergedNeedResync(msg)) => {
                     self.hub.edit_started(&permit);
                     drop(permit);
-                    self.disk_resolution = None;
+                    clear_resolution(&mut self.kind);
                     return Err(msg);
                 }
                 Err(PersistError::Io(error)) => {
                     self.doc_corrupted = true;
                     drop(permit);
-                    self.disk_resolution = None;
+                    clear_resolution(&mut self.kind);
                     return Err(error);
                 }
             }
@@ -535,25 +687,26 @@ impl Room {
             None
         };
         drop(permit);
-        // Record PendingProjection and blocking flags BEFORE the first network send
-        // so a transport failure between the binary CRDT update and personal-projection-set
-        // still preserves and recovers the user's chosen personal projection.
-        self.disk_resolution = None;
-        self.disk_merge_retry_at = None;
-        self.projection = None;
-        self.pending_materialise = None;
-        self.pending_projection = Some(PendingProjection {
-            target_text: personal.clone(),
-            expected_personal: merge.server_personal,
-            expected_shared: shared,
-            expected_disk: Some(merge.snapshot.external),
-            workspace: self.workspace.clone(),
-            head: self.head.clone(),
-            from_disk_merge: true,
-            sent_on_current_socket: true,
-            verified_needed_on_reconnect: false,
-        });
-        self.awaiting_projection = true;
+        // Record PendingProjection and transition to AwaitingProjection BEFORE the first
+        // network send so a transport failure between the binary CRDT update and
+        // personal-projection-set still preserves and recovers the user's chosen projection.
+        if let Some(reg) = self.kind.regular_mut() {
+            reg.projection = None;
+            reg.sync = DiskSyncState::AwaitingProjection {
+                disk_diverged: true,
+                pending_set: Some(PendingProjection {
+                    target_text: personal.clone(),
+                    expected_personal: merge.server_personal,
+                    expected_shared: shared,
+                    expected_disk: Some(merge.snapshot.external),
+                    workspace: self.workspace.clone(),
+                    head: self.head.clone(),
+                    from_disk_merge: true,
+                    sent_on_current_socket: true,
+                    verified_needed_on_reconnect: false,
+                }),
+            };
+        }
         self.update_blocker();
         if let Some(update) = update {
             self.publish_update(&update, None);
@@ -585,33 +738,46 @@ impl Room {
         socket: &mut RoomSocket,
         pending: PendingMaterialise,
     ) -> Result<(), String> {
-        if self.ticket
-            || !self.synced
-            || !self.writable
-            || self.shared_pending
-            || self.projection.is_some()
-            || self.projection_rerun
-            || pending.generation != self.projection_generation
-        {
+        if !self.synced || !self.writable || self.shared_pending {
             return Ok(());
         }
-        let Ok(disk) = self.disk.read().await else {
+        let disk_read = {
+            let Some(reg) = self.kind.regular() else {
+                return Ok(());
+            };
+            if reg.projection.is_some()
+                || reg.projection_rerun
+                || pending.generation != reg.projection_generation
+            {
+                return Ok(());
+            }
+            reg.disk.read().await
+        };
+        let Ok(disk) = disk_read else {
             let next_attempts = pending
                 .attempts
                 .saturating_add(1)
                 .min(MAX_MATERIALISE_RETRIES);
-            self.pending_materialise = Some(PendingMaterialise {
-                text: pending.text,
-                retry_at: tokio::time::Instant::now()
-                    + self.materialise_retry_delay_for(next_attempts),
-                attempts: next_attempts,
-                generation: pending.generation,
-            });
+            let delay = self.materialise_retry_delay_for(next_attempts);
+            if let Some(reg) = self.kind.regular_mut() {
+                reg.sync = DiskSyncState::PendingMaterialise(PendingMaterialise {
+                    text: pending.text,
+                    retry_at: tokio::time::Instant::now() + delay,
+                    attempts: next_attempts,
+                    generation: pending.generation,
+                });
+            }
             self.update_blocker();
             return Ok(());
         };
-        if self.baseline.as_deref() != Some(disk.as_str()) {
-            self.disk_changed = true;
+        let matches_baseline = self
+            .kind
+            .regular()
+            .is_some_and(|reg| reg.baseline.as_deref() == Some(disk.as_str()));
+        if !matches_baseline {
+            if let Some(reg) = self.kind.regular_mut() {
+                reg.sync = DiskSyncState::external_conflict(false);
+            }
             self.update_blocker();
             self.request_disk_merge(socket, disk).await?;
             return Ok(());
@@ -620,15 +786,22 @@ impl Room {
             .materialise_with_attempt(pending.text, pending.attempts, pending.generation)
             .await
             == MaterialiseOutcome::ExternalChange
-            && let Ok(latest_disk) = self.disk.read().await
         {
-            self.request_disk_merge(socket, latest_disk).await?;
+            let latest_disk = match self.kind.regular() {
+                Some(reg) => reg.disk.read().await.ok(),
+                None => None,
+            };
+            if let Some(latest_disk) = latest_disk {
+                self.request_disk_merge(socket, latest_disk).await?;
+            }
         }
         Ok(())
     }
 
     pub(super) async fn materialise(&mut self, text: String) -> MaterialiseOutcome {
-        let generation = self.projection_generation;
+        let Some(generation) = self.kind.regular().map(|reg| reg.projection_generation) else {
+            return MaterialiseOutcome::Skipped;
+        };
         self.materialise_with_attempt(text, 0, generation).await
     }
 
@@ -642,13 +815,18 @@ impl Room {
             return MaterialiseOutcome::Skipped;
         }
         if !self.hub.can_edit(&self.relative) {
-            self.pending_materialise = None;
-            self.awaiting_projection = false;
+            if let Some(reg) = self.kind.regular_mut() {
+                reg.sync = DiskSyncState::Ready;
+            }
             self.publish_document();
             self.update_blocker();
             return MaterialiseOutcome::Skipped;
         }
-        let Some(expected) = self.baseline.clone() else {
+        let Some((disk, expected)) = self
+            .kind
+            .regular()
+            .and_then(|reg| Some((reg.disk.clone(), reg.baseline.clone()?)))
+        else {
             return MaterialiseOutcome::Skipped;
         };
         let text = normalise_line_endings(without_utf8_bom(&text));
@@ -657,8 +835,7 @@ impl Room {
         let head = self.head.clone();
         let workspace = self.workspace.clone();
         let relative = self.relative.clone();
-        let outcome = match self
-            .disk
+        let outcome = match disk
             .materialise(expected, text.clone(), head.clone(), move || {
                 !hub.checkout_gate().is_closing()
                     && hub.workspace_ready()
@@ -670,8 +847,9 @@ impl Room {
             .await
         {
             Err(MaterialiseError::ExternalChange(error)) => {
-                self.pending_materialise = None;
-                self.disk_changed = true;
+                if let Some(reg) = self.kind.regular_mut() {
+                    reg.sync = DiskSyncState::external_conflict(false);
+                }
                 self.send_all(json!({"type":"error", "message":error}));
                 MaterialiseOutcome::ExternalChange
             }
@@ -683,22 +861,24 @@ impl Room {
                     self.send_all(json!({"type":"error", "message":error}));
                 }
                 let next_attempts = attempts.saturating_add(1).min(MAX_MATERIALISE_RETRIES);
-                self.pending_materialise = Some(PendingMaterialise {
-                    text,
-                    retry_at: tokio::time::Instant::now()
-                        + self.materialise_retry_delay_for(next_attempts),
-                    attempts: next_attempts,
-                    generation,
-                });
+                let delay = self.materialise_retry_delay_for(next_attempts);
+                if let Some(reg) = self.kind.regular_mut() {
+                    reg.sync = DiskSyncState::PendingMaterialise(PendingMaterialise {
+                        text,
+                        retry_at: tokio::time::Instant::now() + delay,
+                        attempts: next_attempts,
+                        generation,
+                    });
+                }
                 self.publish_variants();
                 MaterialiseOutcome::Deferred
             }
             Ok(()) => {
-                self.pending_materialise = None;
-                self.baseline = Some(text);
-                self.saved_base = true;
-                self.disk_changed = false;
-                self.awaiting_projection = false;
+                if let Some(reg) = self.kind.regular_mut() {
+                    reg.baseline = Some(text);
+                    reg.saved_base = true;
+                    reg.sync = DiskSyncState::Ready;
+                }
                 self.publish_variants();
                 self.publish_document();
                 MaterialiseOutcome::Written
@@ -799,7 +979,7 @@ pub(super) fn resolve_projection_text(
     }
     let encoded = message["textBase64"]
         .as_str()
-        .ok_or("Hub не прислал полный снимок проекции.")?;
+        .ok_or("Сервер не передал текст персональной проекции.")?;
     let bytes = STANDARD
         .decode(encoded)
         .map_err(|error| error.to_string())?;
