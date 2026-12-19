@@ -1,3 +1,8 @@
+mod collab;
+mod crdt_ops;
+mod disk_sync;
+mod state;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,8 +13,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use eaw_core::constants::{
     MAX_CRDT_UPDATE_BYTES, MAX_MESSAGE_BYTES, MAX_ROOM_STATE_BYTES, PROTOCOL_VERSION,
 };
-use eaw_core::merge::wire::{decode_merge_text, encode_merge_text};
-use eaw_core::merge::{localisation_selection_changes, set_localisation_selection};
+use eaw_core::merge::set_localisation_selection;
 use eaw_core::protocol::validate_server_message;
 use eaw_core::text::{
     compute_single_replace, normalise_line_endings, utf8_byte_offset_to_utf16_index,
@@ -17,150 +21,33 @@ use eaw_core::text::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 use uuid::Uuid;
-use yrs::{Assoc, Doc, GetString, ReadTxn, StateVector, Text, TextRef, Transact, UndoManager};
+use yrs::{Doc, GetString, ReadTxn, StateVector, Text, TextRef, Transact, UndoManager};
 
 use crate::agent_hub::{AgentHub, NETWORK_TIMEOUT};
 use crate::crdt::{decode_outgoing_text_update, decode_text_update, text_document};
-use crate::document_disk::{DocumentDisk, MaterialiseError};
-use crate::document_recovery::{
-    ClearOutcome, LoadedSource, PendingUpdate, PersistError, SaveOutcome,
-};
+use crate::document_disk::DocumentDisk;
+use crate::document_recovery::{ClearOutcome, LoadedSource, PendingUpdate, PersistError};
 use crate::git::context::current_git_file_blob_async;
-use crate::git::run_git_sync_bounded;
-use crate::tracked_fs::MAX_TRACKED_TEXT_BYTES;
 
-type RoomSocket =
+use self::crdt_ops::{
+    decode_base64_utf8_bounded, estimate_gc_state_bytes, hash_text, is_definite_size_limit_close,
+};
+use self::disk_sync::resolve_projection_text;
+pub(crate) use self::state::{BindingContext, DocumentRequest, RoomEndpoint};
+use self::state::{
+    CheckoutMatch, Client, ClientViewState, DiskMerge, DiskResolution, FlushPending,
+    MAX_DISK_MERGE_RETRIES, MAX_PROJECTION_DEFERRALS, MAX_PROJECTION_RETRIES,
+    MAX_SEED_AMBIGUOUS_RETRIES, MaterialiseOutcome, PendingMaterialise, PendingProjection,
+    ProjectionPending,
+};
+
+pub(super) type RoomSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-pub(crate) struct DocumentRequest {
-    pub path: PathBuf,
-    pub message: Value,
-    pub reply: mpsc::Sender<Value>,
-}
-
-#[derive(Clone)]
-pub(crate) struct RoomEndpoint {
-    pub tx: mpsc::Sender<DocumentRequest>,
-    pub relative: String,
-    pub ticket: bool,
-    dirty: Arc<AtomicBool>,
-    projection_refresh: tokio::sync::watch::Sender<u64>,
-    force_resync: tokio::sync::watch::Sender<u64>,
-}
-
-impl RoomEndpoint {
-    pub(crate) fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn request_projection_refresh(&self) {
-        self.projection_refresh
-            .send_modify(|rev| *rev = rev.wrapping_add(1));
-    }
-
-    pub(crate) fn projection_refresh_generation(&self) -> u64 {
-        *self.projection_refresh.borrow()
-    }
-
-    pub(crate) fn request_resync(&self) {
-        self.force_resync
-            .send_modify(|rev| *rev = rev.wrapping_add(1));
-    }
-}
-
-struct Client {
-    path: PathBuf,
-    reply: mpsc::Sender<Value>,
-    origin: String,
-    undo: UndoManager,
-    view_initialized: bool,
-    ready: bool,
-    desynced: bool,
-    force_reset_sync: bool,
-}
-
-struct FlushPending {
-    id: String,
-    deadline: tokio::time::Instant,
-    ambiguous_error: bool,
-}
-
-struct ProjectionPending {
-    id: String,
-    deadline: tokio::time::Instant,
-    shared_base: Option<(String, String)>,
-    git_base: Option<(String, String)>,
-    personal_base: Option<(String, String)>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MaterialiseOutcome {
-    Written,
-    Deferred,
-    ExternalChange,
-    Skipped,
-}
-
-#[derive(Clone)]
-struct PendingProjection {
-    target_text: String,
-    expected_personal: Option<String>,
-    expected_shared: String,
-    expected_disk: Option<String>,
-    workspace: String,
-    head: String,
-    from_disk_merge: bool,
-    sent_on_current_socket: bool,
-    verified_needed_on_reconnect: bool,
-}
-
-struct PendingMaterialise {
-    text: String,
-    retry_at: tokio::time::Instant,
-    attempts: u8,
-    generation: u64,
-}
-
-enum CheckoutMatch {
-    Current,
-    Changed,
-    TransientError(String),
-}
-
-const MAX_PROJECTION_RETRIES: u8 = 2;
-const MAX_PROJECTION_DEFERRALS: u8 = 5;
-const MAX_DISK_MERGE_RETRIES: u8 = 3;
-const MAX_MATERIALISE_RETRIES: u8 = 5;
-const MAX_SEED_AMBIGUOUS_RETRIES: u8 = 3;
-
-#[derive(Clone, PartialEq, Eq)]
-struct DiskMergeSnapshot {
-    base: String,
-    shared: String,
-    personal: String,
-    external: String,
-    initial_unknown: bool,
-}
-
-struct DiskMerge {
-    id: String,
-    snapshot: DiskMergeSnapshot,
-    server_personal: Option<String>,
-    deadline: tokio::time::Instant,
-}
-
-struct DiskResolution {
-    revision: String,
-    snapshot: DiskMergeSnapshot,
-    conflicts: Vec<Value>,
-    choices: serde_json::Map<String, Value>,
-}
 
 struct Room {
     hub: AgentHub,
@@ -229,13 +116,6 @@ struct Room {
     anchor_fingerprint: String,
     discussion_requests: HashMap<String, (mpsc::Sender<Value>, PathBuf, tokio::time::Instant)>,
     history: Value,
-}
-
-pub(crate) struct BindingContext<'a> {
-    pub account: &'a str,
-    pub revision: u64,
-    pub head: String,
-    pub workspace: String,
 }
 
 pub(crate) fn start(
@@ -369,53 +249,6 @@ impl Room {
         self.dirty.store(dirty, Ordering::Release);
     }
 
-    fn rebuild_doc_from_updates(
-        &mut self,
-        updates: &[Vec<u8>],
-        force_client_reset: bool,
-    ) -> Result<(), String> {
-        let (doc, text) = text_document();
-        self.doc = doc;
-        self.text = text;
-        for client in &mut self.clients {
-            let mut undo = UndoManager::with_options(yrs::undo::Options {
-                capture_timeout_millis: 500,
-                tracked_origins: [client.origin.as_str().into()].into(),
-                ..Default::default()
-            });
-            undo.expand_scope(&self.doc, &self.text);
-            client.undo = undo;
-            client.view_initialized = false;
-            client.ready = false;
-            if force_client_reset {
-                client.force_reset_sync = true;
-            }
-        }
-        for bytes in updates {
-            let update = decode_text_update(bytes).map_err(|error| error.to_string())?;
-            self.doc
-                .transact_mut()
-                .apply_update(update)
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(())
-    }
-
-    async fn reset_corrupted_doc(&mut self) -> Result<(), String> {
-        // Do NOT pass `force_client_reset = true` here: on transient `PersistError::Io`
-        // Review's local `Y.Doc` may still hold the user's unpersisted edit for `replay()`.
-        if self.shared_pending {
-            let loaded = self.recovery.read_all().await?;
-            self.rebuild_doc_from_updates(&loaded.updates, false)?;
-            self.recovery_sources = loaded.sources;
-        } else {
-            self.rebuild_doc_from_updates(&[], false)?;
-        }
-        self.doc_corrupted = false;
-        self.server_image = StateVector::default();
-        Ok(())
-    }
-
     fn send_all(&mut self, message: Value) {
         if self.workspace != self.hub.workspace() {
             return;
@@ -477,7 +310,7 @@ impl Room {
     fn status(&mut self, status: &str) {
         if !matches!(status, "online" | "git-branch-outdated") {
             for client in &mut self.clients {
-                client.ready = false;
+                client.view.invalidate_ready();
             }
         }
         self.send_all(json!({"type": "documentStatus", "status": status, "localHead": self.head}));
@@ -534,34 +367,33 @@ impl Room {
         let full = self
             .clients
             .iter()
-            .any(|client| !client.desynced && !client.view_initialized)
+            .any(|client| client.view.needs_full_sync())
             .then(|| self.encode_client_full_sync());
         for client in &mut self.clients {
-            if client.desynced {
-                continue;
-            }
-            if !client.view_initialized
+            if let ClientViewState::PendingSync { force_reset } = client.view
                 && let Some((full_b64, always_reset)) = &full
             {
                 let mut sync_msg = json!({
                     "type": "documentSync", "path": client.path, "documentId": self.id, "updateBase64": full_b64,
                 });
-                if client.force_reset_sync || *always_reset {
+                if force_reset || *always_reset {
                     sync_msg["reset"] = json!(true);
                 }
                 if client.reply.try_send(sync_msg).is_ok() {
-                    client.view_initialized = true;
-                    client.force_reset_sync = false;
+                    client.view = ClientViewState::Synced;
                 }
             }
-            if client.view_initialized && !client.ready && can_be_ready {
-                client.ready = client
+            if client.view == ClientViewState::Synced
+                && can_be_ready
+                && client
                     .reply
                     .try_send(json!({
                         "type": "documentReady", "path": client.path, "documentId": self.id,
                         "workspace": self.workspace,
                     }))
-                    .is_ok();
+                    .is_ok()
+            {
+                client.view = ClientViewState::Ready;
             }
         }
     }
@@ -572,87 +404,15 @@ impl Room {
         }
         let encoded = STANDARD.encode(bytes);
         for client in &mut self.clients {
-            if client.view_initialized
-                && !client.desynced
+            if client.view.is_view_initialized()
                 && !origin.is_some_and(|sender| client.reply.same_channel(sender))
                 && client.reply.try_send(json!({
                     "type": "documentSync", "path": client.path, "documentId": self.id, "updateBase64": encoded,
                 })).is_err()
             {
-                client.view_initialized = false;
-                client.ready = false;
+                client.view = ClientViewState::PendingSync { force_reset: false };
             }
         }
-    }
-
-    async fn reset_disk_baseline(&mut self) -> Result<(), String> {
-        if self.ticket {
-            self.disk_changed = false;
-            self.awaiting_projection = false;
-            let ticket = self
-                .id
-                .split_once(':')
-                .and_then(|(namespace, _)| namespace.strip_prefix("ticket-"))
-                .ok_or("Некорректный идентификатор тикетного документа.")?;
-            let snapshot = self.hub.ticket_file(ticket, &self.relative).await?;
-            let ticket_meta = &snapshot["ticket"];
-            // Match `apps/server/src/ticket-store.mjs:353`: `archivedAt` is `""` for
-            // active draft tickets, so absent / null / empty-string / false all mean NOT archived.
-            let is_archived = ticket_meta.get("archivedAt").is_some_and(|v| match v {
-                Value::Null | Value::Bool(false) => false,
-                Value::String(s) => !s.trim().is_empty(),
-                _ => true,
-            });
-            self.ticket_writable = if ticket_meta.is_object() {
-                !is_archived
-                    && !matches!(ticket_meta["status"].as_str(), Some("applied" | "closed"))
-            } else {
-                true
-            };
-            self.ticket_initialised = snapshot["ticketInitialised"] == true;
-            self.baseline = snapshot["text"].as_str().map(normalise_line_endings);
-            self.git_base = snapshot["gitBase"].as_str().map(normalise_line_endings);
-            return Ok(());
-        }
-        let repo = self.hub.options().repo.clone();
-        let spec = format!("{}:{}", self.head, self.relative);
-        let git = tokio::task::spawn_blocking(move || {
-            let output =
-                run_git_sync_bounded(&["show", &spec], &repo, MAX_TRACKED_TEXT_BYTES as usize)
-                    .ok()?;
-            (output.status == 0).then(|| normalise_line_endings(without_utf8_bom(&output.stdout)))
-        })
-        .await
-        .ok()
-        .flatten();
-        let actual = self.disk.read().await.ok();
-        let saved = self.disk.saved_base().await;
-        match saved {
-            Some(saved)
-                if (saved.head.is_none()
-                    || saved.head.as_deref().is_some_and(|h| h != self.head))
-                    && actual.is_some()
-                    && actual == git =>
-            {
-                // Checkout moved to a newer HEAD (or migrated from a legacy JS merge-base
-                // without `head`) and the working-tree file cleanly matches current Git HEAD:
-                // discard the stale merge-base from the previous commit.
-                self.saved_base = false;
-                self.baseline = git.clone();
-            }
-            Some(saved) => {
-                self.saved_base = true;
-                self.baseline = Some(saved.text);
-            }
-            None => {
-                self.saved_base = false;
-                self.baseline = git.clone().filter(|base| actual.as_ref() == Some(base));
-            }
-        }
-        self.git_base = git;
-        self.git_mode = self.disk.git_mode().await;
-        self.disk_changed = self.baseline.is_none() || self.baseline != actual;
-        Ok(())
     }
 
     async fn run(mut self, mut rx: mpsc::Receiver<DocumentRequest>) {
@@ -778,8 +538,7 @@ impl Room {
                 self.awaiting_projection = true;
             }
             for client in &mut self.clients {
-                client.view_initialized = false;
-                client.ready = false;
+                client.view.request_resync(false);
             }
             self.projection = None;
             self.projection_retries = 0;
@@ -978,8 +737,7 @@ impl Room {
                                     // authoritative server CRDT via `reset: true`.
                                     self.ticket_initialised = true;
                                     for client in &mut self.clients {
-                                        client.view_initialized = false;
-                                        client.force_reset_sync = true;
+                                        client.view.request_resync(true);
                                     }
                                     self.publish_document();
                                 } else {
@@ -1174,99 +932,14 @@ impl Room {
         }
     }
 
-    async fn handle_disk_reverted_to_baseline(
-        &mut self,
-        socket: &mut RoomSocket,
-    ) -> Result<(), String> {
-        self.disk_resolution = None;
-        self.disk_merge = None;
-        self.disk_merge_retry_at = None;
-        self.disk_merge_retries = 0;
-        self.disk_changed = false;
-        self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
-        self.update_blocker();
-        if self.awaiting_projection {
-            self.request_projection(socket).await?;
-        } else if self.pending_materialise.is_none() {
-            self.publish_document();
-        }
-        Ok(())
-    }
-
-    async fn check_disk(&mut self, socket: &mut RoomSocket) -> Result<bool, String> {
-        if self.ticket || !self.hub.can_edit(&self.relative) {
-            return Ok(false);
-        }
-        let disk = match self.disk.read().await {
-            Ok(disk) => disk,
-            Err(_) => {
-                // Transient read failure (e.g. exclusive file lock on Windows) is NOT
-                // a confirmed external edit: preserve pending materialisation / merge
-                // state and ask the caller to reschedule check_disk() regardless of disk_changed.
-                if self.disk_changed
-                    && self.disk_merge.is_none()
-                    && self.disk_merge_retry_at.is_none()
-                    && self.pending_projection.is_none()
-                    && !self.shared_pending
-                {
-                    self.disk_merge_retry_at =
-                        Some(tokio::time::Instant::now() + self.hub.disk_merge_timeout());
-                }
-                return Ok(true);
-            }
-        };
-        let changed = self.baseline.as_deref() != Some(disk.as_str());
-        let external_changed = self
-            .disk_resolution
-            .as_ref()
-            .is_some_and(|resolution| resolution.snapshot.external != disk);
-        if external_changed {
-            self.disk_resolution = None;
-            self.disk_merge = None;
-            self.disk_merge_retry_at = None;
-            self.disk_merge_retries = 0;
-            self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
-        }
-        if !changed && self.disk_changed {
-            self.handle_disk_reverted_to_baseline(socket).await?;
-            return Ok(false);
-        }
-        if changed && !self.disk_changed {
-            self.disk_resolution = None;
-            self.disk_merge = None;
-            self.disk_merge_retry_at = None;
-            self.disk_merge_retries = 0;
-            self.pending_materialise = None;
-            self.send_all(json!({
-                "type": "notice", "message": "Файл изменён вне Review. Автоматическая запись приостановлена.",
-            }));
-        }
-        self.disk_changed = changed;
-        self.update_blocker();
-        if !changed {
-            if self.pending_materialise.is_none() {
-                self.publish_document();
-            }
-        } else if self.disk_resolution.is_none() && self.pending_projection.is_none() {
-            self.request_disk_merge(socket, disk).await?;
-        }
-        Ok(false)
-    }
-
     fn attach(&mut self, request: DocumentRequest) {
         if let Some(existing) = self
             .clients
             .iter_mut()
             .find(|client| client.reply.same_channel(&request.reply))
         {
-            let was_desynced = existing.desynced;
             existing.path = request.path;
-            existing.view_initialized = false;
-            existing.ready = false;
-            existing.desynced = false;
-            if was_desynced {
-                existing.force_reset_sync = true;
-            }
+            existing.view.reattach();
             return;
         }
         let origin = Uuid::new_v4().to_string();
@@ -1281,17 +954,14 @@ impl Room {
             reply: request.reply,
             origin,
             undo,
-            view_initialized: false,
-            ready: false,
-            desynced: false,
-            force_reset_sync: false,
+            view: ClientViewState::PendingSync { force_reset: false },
         });
     }
 
     fn is_client_desynced(&self, reply: &mpsc::Sender<Value>) -> bool {
         self.clients
             .iter()
-            .any(|client| client.reply.same_channel(reply) && client.desynced)
+            .any(|client| client.reply.same_channel(reply) && client.view.is_desynced())
     }
 
     fn mark_client_desynced(&mut self, reply: &mpsc::Sender<Value>, path: &PathBuf, message: &str) {
@@ -1300,8 +970,7 @@ impl Room {
             .iter_mut()
             .find(|client| client.reply.same_channel(reply))
         {
-            client.desynced = true;
-            client.ready = false;
+            client.view = ClientViewState::Desynced;
         }
         let _ = reply.try_send(json!({
             "type": "documentStatus",
@@ -1444,7 +1113,7 @@ impl Room {
                 };
                 let can_write_now = || {
                     let attached = self.clients.iter().position(|client| {
-                        client.reply.same_channel(&request.reply) && !client.desynced
+                        client.reply.same_channel(&request.reply) && !client.view.is_desynced()
                     });
                     if attached.is_none()
                         || !self.synced
@@ -1805,11 +1474,9 @@ impl Room {
                 self.request_flush(socket).await?;
             }
             Some("externalConflictResolve") if request.message["source"] == "disk" => {
-                if !self
-                    .clients
-                    .iter()
-                    .any(|client| client.reply.same_channel(&request.reply) && !client.desynced)
-                {
+                if !self.clients.iter().any(|client| {
+                    client.reply.same_channel(&request.reply) && !client.view.is_desynced()
+                }) {
                     return Ok(());
                 }
                 let disk = self.disk.read().await?;
@@ -1850,198 +1517,6 @@ impl Room {
         Ok(())
     }
 
-    async fn handle_control(
-        &mut self,
-        socket: &mut RoomSocket,
-        mut request: DocumentRequest,
-    ) -> Result<(), String> {
-        let is_read_only_control = matches!(
-            request.message["type"].as_str(),
-            Some("historyRequest" | "cursor" | "activate" | "deactivate")
-        );
-        if !self.synced
-            || !self.clients.iter().any(|client| {
-                client.reply.same_channel(&request.reply)
-                    && (is_read_only_control || !client.desynced)
-            })
-        {
-            if !is_read_only_control && self.is_client_desynced(&request.reply) {
-                let message = "Вкладка рассинхронизирована после отклонённой правки; сохраните черновик и перезагрузите вкладку.";
-                let request_id = request.message["requestId"]
-                    .as_str()
-                    .filter(|id| !id.is_empty());
-                let response = if let Some(id) = request_id {
-                    let is_reservation = request.message["type"] == "reservationUpdate";
-                    json!({
-                        "type": if is_reservation { "reservationUpdateResult" } else { "discussionResult" },
-                        "path": request.path,
-                        "requestId": id,
-                        "id": request.message["id"],
-                        "status": "error",
-                        "message": message,
-                    })
-                } else {
-                    json!({
-                        "type": "error",
-                        "path": request.path,
-                        "message": message,
-                    })
-                };
-                let _ = request.reply.try_send(response);
-            }
-            return Ok(());
-        }
-        let control = (|| {
-            let txn = self.doc.transact();
-            let source = self.text.get_string(&txn);
-            crate::document_actions::resolve_review_anchors(
-                &self.text,
-                &txn,
-                &source,
-                &self.id,
-                &mut request.message,
-            )?;
-            match request.message["type"].as_str() {
-                Some("activate" | "cursor") => {
-                    let position = request.message["positionByte"].as_u64().unwrap_or(0) as usize;
-                    let anchor = request.message["anchorByte"]
-                        .as_u64()
-                        .map_or(position, |byte| byte as usize);
-                    Ok(Some(json!({"type":"presence", "clientId":self.presence_id,
-                        "user":self.hub.options().user, "color":self.hub.options().color,
-                        "caretRelative":crate::document_actions::anchor_at(&self.text, &txn, &source, position, Assoc::After)?,
-                        "anchorRelative":crate::document_actions::anchor_at(&self.text, &txn, &source, anchor, Assoc::After)?,
-                    })))
-                }
-                Some("deactivate") => Ok(Some(
-                    json!({"type":"presence","clientId":self.presence_id,"offline":true}),
-                )),
-                Some("reservationDeleteAt") => {
-                    let caret = request.message["positionByte"].as_u64().unwrap_or(0) as usize;
-                    let index = crate::document_actions::Utf16ByteIndex::new(&source);
-                    let id = self
-                        .reservations
-                        .iter()
-                        .find_map(|reservation| {
-                            if reservation["orphaned"] == true {
-                                return None;
-                            }
-                            let start = crate::document_actions::resolve_anchor_indexed(
-                                &self.text,
-                                &txn,
-                                &index,
-                                &reservation["startRelative"],
-                            )?;
-                            let end = crate::document_actions::resolve_anchor_indexed(
-                                &self.text,
-                                &txn,
-                                &index,
-                                &reservation["endRelative"],
-                            )?;
-                            (start.min(end)..=start.max(end))
-                                .contains(&caret)
-                                .then(|| reservation["id"].clone())
-                        })
-                        .ok_or("Под курсором нет брони.")?;
-                    Ok(Some(json!({"type":"reservation-delete","id":id})))
-                }
-                Some("historyRestore") if !self.writable || !self.hub.can_edit(&self.relative) => {
-                    Err("Нет разрешения на восстановление версии.".into())
-                }
-                _ => crate::document_actions::control(
-                    &self.text,
-                    &txn,
-                    &source,
-                    &request.message,
-                    &self.hub.options().user,
-                    &self.hub.options().color,
-                ),
-            }
-        })();
-        let request_id = request.message["requestId"]
-            .as_str()
-            .filter(|id| !id.is_empty());
-        let is_reservation = request.message["type"] == "reservationUpdate";
-        let reject = |message: &str| {
-            let response = if let Some(id) = request_id {
-                json!({"type":if is_reservation {"reservationUpdateResult"} else {"discussionResult"},
-                    "path":request.path,"requestId":id,"id":request.message["id"],"status":"error","message":message})
-            } else {
-                json!({"type":"notice", "path":request.path, "message":message})
-            };
-            let _ = request.reply.try_send(response);
-        };
-        let output = match control {
-            Ok(Some(output)) => output,
-            Ok(None) => {
-                reject("Команда документа пока недоступна.");
-                return Ok(());
-            }
-            Err(error) => {
-                reject(&error);
-                return Ok(());
-            }
-        };
-        let operation = output["type"].as_str().unwrap_or("");
-        let authorised = crate::review_server::ReviewHubBackend::actor_roles(&self.hub)
-            .is_some_and(|roles| {
-                eaw_core::permissions::document_control_allowed(
-                    Some(&roles),
-                    &self.relative,
-                    operation,
-                )
-            });
-        if !authorised
-            || self.hub.revision() != self.revision
-            || self.hub.checkout_gate().is_closing()
-        {
-            reject("Сессия или права доступа к документу изменились.");
-            return Ok(());
-        }
-        if let Some(id) = request_id {
-            self.discussion_requests.retain(|_, (reply, _, expires)| {
-                !reply.is_closed() && *expires > tokio::time::Instant::now()
-            });
-            let supported = if is_reservation {
-                self.reservation_updates
-            } else {
-                self.discussion_updates
-            };
-            if !supported
-                || self.discussion_requests.len() >= 128
-                || self
-                    .discussion_requests
-                    .get(id)
-                    .is_some_and(|(reply, _, _)| !reply.same_channel(&request.reply))
-            {
-                reject("Подтверждённая отправка обсуждения сейчас недоступна.");
-                return Ok(());
-            }
-            self.discussion_requests.insert(
-                id.to_owned(),
-                (
-                    request.reply.clone(),
-                    request.path.clone(),
-                    tokio::time::Instant::now() + Duration::from_secs(120),
-                ),
-            );
-        }
-        if let Err(error) = send_json(socket, output).await {
-            if let Some(id) = request_id {
-                self.discussion_requests.remove(id);
-            }
-            reject(&error);
-            return Err(error);
-        }
-        if request.message["type"] == "personalConflictResolve" {
-            self.projection = None;
-            self.awaiting_projection = true;
-            self.update_blocker();
-            self.request_projection(socket).await?;
-        }
-        Ok(())
-    }
-
     async fn request_flush(&mut self, socket: &mut RoomSocket) -> Result<(), String> {
         let id = Uuid::new_v4().to_string();
         let ambiguous_error = self.flush.as_ref().is_some_and(|f| f.ambiguous_error);
@@ -2051,226 +1526,6 @@ impl Room {
             ambiguous_error,
         });
         send_json(socket, json!({"type": "sync-flush", "requestId": id})).await
-    }
-
-    async fn persist_pending(&mut self) -> Result<(), PersistError> {
-        let full = self
-            .doc
-            .transact()
-            .encode_state_as_update_v1(&StateVector::default());
-        match self
-            .recovery
-            .save_checked(full, &self.recovery_sources)
-            .await?
-        {
-            SaveOutcome::Saved(saved) => {
-                if let Some(existing) = self
-                    .recovery_sources
-                    .iter_mut()
-                    .find(|src| src.path == saved.path)
-                {
-                    existing.digest = saved.digest;
-                } else {
-                    self.recovery_sources.push(saved);
-                }
-                Ok(())
-            }
-            SaveOutcome::ChangedOnDisk => {
-                // Recovery file on disk changed since we loaded/saved it: merge the external
-                // update into our Doc before saving so no edits are overwritten.
-                let loaded = self.recovery.read_all().await.map_err(PersistError::Io)?;
-                let before_sv = self.doc.transact().state_vector();
-                for bytes in &loaded.updates {
-                    let update =
-                        decode_text_update(bytes).map_err(|e| PersistError::Io(e.to_string()))?;
-                    self.doc
-                        .transact_mut()
-                        .apply_update(update)
-                        .map_err(|e| PersistError::Io(e.to_string()))?;
-                }
-                let merged_delta = self.doc.transact().encode_state_as_update_v1(&before_sv);
-                if merged_delta != [0, 0] {
-                    self.publish_update(&merged_delta, None);
-                }
-                for src in loaded.sources {
-                    if let Some(existing) = self
-                        .recovery_sources
-                        .iter_mut()
-                        .find(|item| item.path == src.path)
-                    {
-                        existing.digest = src.digest;
-                    } else {
-                        self.recovery_sources.push(src);
-                    }
-                }
-                let merged_full = self
-                    .doc
-                    .transact()
-                    .encode_state_as_update_v1(&StateVector::default());
-                match self
-                    .recovery
-                    .save_checked(merged_full, &self.recovery_sources)
-                    .await?
-                {
-                    SaveOutcome::Saved(saved) => {
-                        if let Some(existing) = self
-                            .recovery_sources
-                            .iter_mut()
-                            .find(|src| src.path == saved.path)
-                        {
-                            existing.digest = saved.digest;
-                        } else {
-                            self.recovery_sources.push(saved);
-                        }
-                        self.shared_pending = true;
-                        self.doc_corrupted = true;
-                        self.update_blocker();
-                        Err(PersistError::MergedNeedResync(
-                            "Файл восстановления обновлён на диске; повторная синхронизация объединённого состояния."
-                                .into(),
-                        ))
-                    }
-                    SaveOutcome::ChangedOnDisk => Err(PersistError::Io(
-                        "Файл восстановления изменился во время сохранения.".into(),
-                    )),
-                }
-            }
-        }
-    }
-
-    async fn quarantine_oversized_recovery(&mut self, reason: &str) {
-        let msg = match self
-            .recovery
-            .quarantine_oversized(&self.recovery_sources)
-            .await
-        {
-            Ok(outcome) => {
-                if !outcome.changed_on_disk {
-                    self.recovery_sources.clear();
-                    self.shared_pending = false;
-                }
-                if outcome.moved.is_empty() && outcome.changed_on_disk {
-                    format!(
-                        "{reason} Файл восстановления на диске был обновлён извне и оставлен без изменений."
-                    )
-                } else if outcome.moved.is_empty() {
-                    format!("{reason} Файлов восстановления на диске не обнаружено.")
-                } else {
-                    let list = outcome
-                        .moved
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    if outcome.changed_on_disk {
-                        format!(
-                            "{reason} Часть файлов отложена в резервную копию ({list}); изменённый извне файл сохранён на диске."
-                        )
-                    } else {
-                        format!("{reason} Файлы отложены в резервную копию: {list}")
-                    }
-                }
-            }
-            Err(error) => {
-                format!(
-                    "{reason} Не удалось переместить файл восстановления в .oversized.bak: {error}"
-                )
-            }
-        };
-        self.writable = false;
-        self.terminal = true;
-        self.terminal_error = Some(msg.clone());
-        self.update_blocker();
-        self.send_all(json!({
-            "type": "documentStatus",
-            "status": "error",
-            "message": msg,
-        }));
-        self.send_all(json!({
-            "type": "error",
-            "message": msg,
-        }));
-    }
-
-    async fn trigger_projection_refresh(&mut self, socket: &mut RoomSocket) -> Result<(), String> {
-        if self.ticket || !self.synced || !self.writable {
-            return Ok(());
-        }
-        // Any newer projection trigger supersedes delayed materialisation of an older projection.
-        self.projection_generation = self.projection_generation.wrapping_add(1);
-        self.pending_materialise = None;
-        if self.shared_pending
-            || self
-                .pending_projection
-                .as_ref()
-                .is_some_and(|pending| !pending.verified_needed_on_reconnect)
-            || self.projection.is_some()
-        {
-            self.projection_rerun = true;
-            return Ok(());
-        }
-        self.request_projection(socket).await
-    }
-
-    async fn request_projection(&mut self, socket: &mut RoomSocket) -> Result<(), String> {
-        self.request_projection_with_bases(socket, true).await
-    }
-
-    async fn request_projection_with_bases(
-        &mut self,
-        socket: &mut RoomSocket,
-        use_cached_bases: bool,
-    ) -> Result<(), String> {
-        if self.ticket
-            || !self.synced
-            || !self.writable
-            || self.shared_pending
-            || self.pending_seed_text.is_some()
-            || self
-                .pending_projection
-                .as_ref()
-                .is_some_and(|pending| !pending.verified_needed_on_reconnect)
-            || self.projection.is_some()
-        {
-            return Ok(());
-        }
-        self.projection_generation = self.projection_generation.wrapping_add(1);
-        self.pending_materialise = None;
-        let id = Uuid::new_v4().to_string();
-        let personal_base = if use_cached_bases && !self.awaiting_projection {
-            self.personal_raw.clone()
-        } else {
-            None
-        };
-        let (shared_base, git_base) = if use_cached_bases && personal_base.is_none() {
-            let shared = self.text.get_string(&self.doc.transact());
-            let shared_rev = hash_text(&shared);
-            let git_pair = self.git_base.as_ref().map(|g| (g.clone(), hash_text(g)));
-            (Some((shared, shared_rev)), git_pair)
-        } else {
-            (None, None)
-        };
-        let mut req = json!({
-            "type": "personal-projection-get",
-            "requestId": id,
-            "baseRevision": personal_base.as_ref().map(|(_, rev)| rev.as_str()).unwrap_or(""),
-            "author": self.hub.options().user,
-            "color": self.hub.options().color,
-        });
-        if let Some((_, ref rev)) = shared_base {
-            req["sharedRevision"] = json!(rev);
-        }
-        if let Some((_, ref rev)) = git_base {
-            req["gitBaseRevision"] = json!(rev);
-        }
-        self.projection = Some(ProjectionPending {
-            id,
-            deadline: tokio::time::Instant::now() + self.hub.projection_timeout(),
-            shared_base,
-            git_base,
-            personal_base,
-        });
-        send_json(socket, req).await
     }
 
     async fn resume_pending_if_writable(&mut self, socket: &mut RoomSocket) -> Result<(), String> {
@@ -2508,31 +1763,6 @@ impl Room {
             }
         }
         Ok(())
-    }
-
-    async fn checkout_matches_room(&self) -> CheckoutMatch {
-        if self.hub.checkout_gate().is_closing()
-            || !self.hub.workspace_ready()
-            || self.hub.workspace() != self.workspace
-            || self.hub.head() != self.head
-            || self.hub.revision() != self.revision
-        {
-            return CheckoutMatch::Changed;
-        }
-        if self.ticket {
-            return CheckoutMatch::Current;
-        }
-        let repo = self.hub.options().repo.clone();
-        let workspace = self.workspace.clone();
-        let head = self.head.clone();
-        match tokio::task::spawn_blocking(move || crate::repo_sync::repository_snapshot(&repo))
-            .await
-        {
-            Ok(Ok(snap)) if snap.branch == workspace && snap.head == head => CheckoutMatch::Current,
-            Ok(Ok(_)) => CheckoutMatch::Changed,
-            Ok(Err(error)) => CheckoutMatch::TransientError(error),
-            Err(error) => CheckoutMatch::TransientError(error.to_string()),
-        }
     }
 
     async fn receive(&mut self, socket: &mut RoomSocket, message: Value) -> Result<(), String> {
@@ -3113,1296 +2343,21 @@ impl Room {
         }
         Ok(())
     }
-
-    /// Validates an incoming `reviewUpdate` (up to `MAX_MESSAGE_BYTES` for full-state
-    /// replays) on a conservative `skip_gc` scratch copy of `self.doc` BEFORE mutating
-    /// live state (accounting for live `UndoManager` tombstone retention and server
-    /// `stateBudgetBytes + incoming` pre-checks).
-    fn preview_review_update(&self, bytes: &[u8]) -> Result<Option<Vec<u8>>, (bool, String)> {
-        let update = decode_text_update(bytes)
-            .map_err(|error| (false, format!("Некорректный CRDT-апдейт: {error}")))?;
-        let (before_sv, current_state) = {
-            let txn = self.doc.transact();
-            (
-                txn.state_vector(),
-                txn.encode_state_as_update_v1(&StateVector::default()),
-            )
-        };
-        let scratch = Doc::with_options(yrs::Options {
-            offset_kind: yrs::OffsetKind::Utf16,
-            skip_gc: true,
-            ..Default::default()
-        });
-        let _ = scratch.get_or_insert_text("content");
-        let base = decode_text_update(&current_state).map_err(|error| {
-            (
-                true,
-                format!("Не удалось проверить CRDT-состояние: {error}"),
-            )
-        })?;
-        scratch.transact_mut().apply_update(base).map_err(|error| {
-            (
-                true,
-                format!("Не удалось проверить CRDT-состояние: {error}"),
-            )
-        })?;
-        {
-            let mut txn = scratch.transact_mut();
-            txn.apply_update(update)
-                .map_err(|error| (true, format!("Не удалось применить CRDT-апдейт: {error}")))?;
-            let store = ReadTxn::store(&txn);
-            if store.pending_update().is_some() || store.pending_ds().is_some() {
-                return Err((
-                    true,
-                    "CRDT-апдейт содержит отсутствующие зависимости; сохраните черновик и перезагрузите вкладку."
-                        .into(),
-                ));
-            }
-            if txn.encode_update_v1() == [0, 0] {
-                return Ok(None);
-            }
-        }
-        let txn = scratch.transact();
-        let diff = txn.encode_state_as_update_v1(&before_sv);
-        if diff == [0, 0] {
-            return Ok(None);
-        }
-        if diff.len() > MAX_CRDT_UPDATE_BYTES {
-            return Err((
-                true,
-                "CRDT-апдейт превышает допустимый лимит сервера (8 МиБ); сохраните черновик и перезагрузите вкладку."
-                    .into(),
-            ));
-        }
-        if self.server_state_bytes.saturating_add(diff.len()) > MAX_ROOM_STATE_BYTES {
-            return Err((
-                true,
-                "CRDT-апдейт превышает допустимый бюджет комнаты сервера (12 МиБ); сохраните черновик и перезагрузите вкладку."
-                    .into(),
-            ));
-        }
-        let resulting_full = txn.encode_state_as_update_v1(&StateVector::default());
-        if resulting_full.len() > MAX_MESSAGE_BYTES {
-            return Err((
-                true,
-                "Полное состояние документа превышает допустимый лимит восстановления (12 МиБ); сохраните черновик и перезагрузите вкладку."
-                    .into(),
-            ));
-        }
-        if let Err(error) = decode_text_update(&resulting_full) {
-            return Err((
-                true,
-                format!(
-                    "Полное состояние документа превышает допустимые структурные лимиты восстановления ({error}); сохраните черновик и перезагрузите вкладку."
-                ),
-            ));
-        }
-        Ok(Some(diff))
-    }
-
-    /// Pre-checks that applying a text range replacement on `self.doc` keeps the outgoing
-    /// CRDT diff <= 8 MiB, server room budget <= 12 MiB, and conservative `skip_gc`
-    /// recovery state (matching active `UndoManager` retention) <= 12 MiB before mutating.
-    fn ensure_text_mutation_within_limits(
-        &self,
-        start_utf16: usize,
-        end_utf16: usize,
-        inserted: &str,
-    ) -> Result<(), String> {
-        if inserted.len() > MAX_CRDT_UPDATE_BYTES {
-            return Err("Размер правки превышает допустимый лимит сервера (8 МиБ).".into());
-        }
-        let current_state = self
-            .doc
-            .transact()
-            .encode_state_as_update_v1(&StateVector::default());
-        let estimated_next = current_state
-            .len()
-            .saturating_add(inserted.len())
-            .saturating_add(65_536);
-        let estimated_server = self
-            .server_state_bytes
-            .saturating_add(inserted.len())
-            .saturating_add(65_536);
-        // Only take the fast heuristic shortcut for pure insertions (no DeleteSet growth).
-        // Any range deletion can produce an arbitrarily large DeleteSet across fragmented
-        // CRDT clocks and must be measured on a `skip_gc` scratch document.
-        if end_utf16 == start_utf16
-            && estimated_next <= MAX_MESSAGE_BYTES
-            && estimated_server <= MAX_ROOM_STATE_BYTES
-            && inserted.len().saturating_add(65_536) <= MAX_CRDT_UPDATE_BYTES
-        {
-            return Ok(());
-        }
-        let scratch = Doc::with_options(yrs::Options {
-            offset_kind: yrs::OffsetKind::Utf16,
-            skip_gc: true,
-            ..Default::default()
-        });
-        let scratch_text = scratch.get_or_insert_text("content");
-        let base = decode_text_update(&current_state)
-            .map_err(|error| format!("Не удалось проверить CRDT-состояние: {error}"))?;
-        scratch
-            .transact_mut()
-            .apply_update(base)
-            .map_err(|error| format!("Не удалось проверить CRDT-состояние: {error}"))?;
-        let diff = {
-            let mut txn = scratch.transact_mut();
-            if end_utf16 > start_utf16 {
-                scratch_text.remove_range(
-                    &mut txn,
-                    start_utf16 as u32,
-                    (end_utf16 - start_utf16) as u32,
-                );
-            }
-            if !inserted.is_empty() {
-                scratch_text.insert(&mut txn, start_utf16 as u32, inserted);
-            }
-            txn.encode_update_v1()
-        };
-        if diff.len() > MAX_CRDT_UPDATE_BYTES {
-            return Err("Размер CRDT-апдейта превышает допустимый лимит сервера (8 МиБ).".into());
-        }
-        if self.server_state_bytes.saturating_add(diff.len()) > MAX_ROOM_STATE_BYTES {
-            return Err(
-                "Размер CRDT-апдейта превышает допустимый бюджет комнаты сервера (12 МиБ).".into(),
-            );
-        }
-        let full = scratch
-            .transact()
-            .encode_state_as_update_v1(&StateVector::default());
-        if full.len() > MAX_MESSAGE_BYTES {
-            return Err(
-                "Полное состояние документа превышает допустимый лимит восстановления (12 МиБ)."
-                    .into(),
-            );
-        }
-        if let Err(error) = decode_text_update(&full) {
-            return Err(format!(
-                "Полное состояние документа превышает допустимые структурные лимиты восстановления ({error})."
-            ));
-        }
-        Ok(())
-    }
-
-    fn build_git_status_messages(&self, git: &Value) -> (String, Vec<Value>) {
-        let status = match git["status"].as_str() {
-            None | Some("current") => "online",
-            Some("checking") => "git-checking",
-            Some("branch-outdated") => "git-branch-outdated",
-            Some("branch-deleted") => "git-branch-deleted",
-            Some("git-unavailable") => "git-unavailable",
-            Some("conflict") => "git-conflict",
-            _ => "git-file-outdated",
-        };
-        let mut output = json!({"type":"documentStatus","status":status});
-        for field in [
-            "branch",
-            "localHead",
-            "remoteHead",
-            "localBlob",
-            "remoteBlob",
-            "reason",
-            "message",
-            "changedFiles",
-        ] {
-            if let Some(value) = git.get(field) {
-                output[field] = value.clone();
-            }
-        }
-        let mut messages = vec![
-            output,
-            json!({"type":"externalConflictReset", "source":"canonical"}),
-        ];
-        if status == "git-conflict" {
-            for item in git["conflicts"].as_array().into_iter().flatten() {
-                let mut message = item.clone();
-                message["type"] = json!("externalConflict");
-                message["source"] = json!("canonical");
-                messages.push(message);
-            }
-        }
-        (status.to_owned(), messages)
-    }
-
-    fn publish_git_status(&mut self, git: &Value) {
-        let (status, messages) = self.build_git_status_messages(git);
-        if !matches!(status.as_str(), "online" | "git-branch-outdated") {
-            for client in &mut self.clients {
-                client.ready = false;
-            }
-        }
-        for msg in messages {
-            self.send_all(msg);
-        }
-    }
-
-    fn build_presence_snapshot(&self) -> Value {
-        let presences = {
-            let txn = self.doc.transact();
-            let source = self.text.get_string(&txn);
-            let index = crate::document_actions::Utf16ByteIndex::new(&source);
-            self.presences.iter().filter_map(|(id, item)| {
-                if id == &self.presence_id { return None; }
-                let caret = crate::document_actions::resolve_anchor_indexed(&self.text, &txn, &index, &item["caretRelative"])?;
-                let anchor = crate::document_actions::resolve_anchor_indexed(&self.text, &txn, &index, &item["anchorRelative"])?;
-                Some(json!({
-                    "clientId":id,"user":item["user"],"userId":item["userId"].as_str().unwrap_or(""),
-                    "color":item["color"],"positionByte":caret,"anchorByte":anchor,
-                    "avatarBase64":item["avatarBase64"].as_str().unwrap_or(""),
-                }))
-            }).collect::<Vec<_>>()
-        };
-        json!({"type":"presenceSnapshot","presences":presences})
-    }
-
-    fn publish_presence(&mut self) {
-        let snapshot = self.build_presence_snapshot();
-        self.send_all(snapshot);
-    }
-
-    fn build_reservation_targets(&self, client_path: &PathBuf) -> Value {
-        let self_id = self.hub.identity_id().unwrap_or_default();
-        let self_name = self.hub.options().user.as_str();
-        let configured: Vec<Value> = if !self.directory.is_empty() {
-            self.directory.clone()
-        } else {
-            let mut list = vec![json!({
-                "id": self_id,
-                "displayName": self_name,
-                "color": self.hub.options().color,
-                "avatarBase64": "",
-            })];
-            for presence in self.presences.values() {
-                list.push(json!({
-                    "id": presence["userId"].as_str().unwrap_or(""),
-                    "displayName": presence["user"].as_str().unwrap_or(""),
-                    "color": presence["color"].as_str().unwrap_or("#6aa9ff"),
-                    "avatarBase64": presence["avatarBase64"].as_str().unwrap_or(""),
-                }));
-            }
-            list
-        };
-        let mut seen = std::collections::HashSet::new();
-        let mut targets = Vec::new();
-        for user in configured {
-            let id = user["id"].as_str().unwrap_or("").to_owned();
-            let display_name = user["displayName"].as_str().unwrap_or("").to_owned();
-            let dedup_key = if !id.is_empty() {
-                id.clone()
-            } else {
-                display_name.trim().to_lowercase()
-            };
-            if dedup_key.is_empty() || !seen.insert(dedup_key) {
-                continue;
-            }
-            let is_self = if !id.is_empty() {
-                id == self_id
-            } else {
-                display_name == self_name
-            };
-            targets.push(json!({
-                "type": "reservationTarget",
-                "path": client_path,
-                "id": id,
-                "displayName": display_name,
-                "color": user["color"].as_str().unwrap_or("#6aa9ff"),
-                "avatarBase64": user["avatarBase64"].as_str().unwrap_or(""),
-                "isSelf": is_self,
-            }));
-        }
-        json!({
-            "type": "reservationTargetSnapshot",
-            "path": client_path,
-            "targets": targets,
-        })
-    }
-
-    fn publish_reservation_targets(&mut self) {
-        if self.workspace != self.hub.workspace() {
-            return;
-        }
-        self.clients.retain(|client| !client.reply.is_closed());
-        let recipients: Vec<(mpsc::Sender<Value>, PathBuf)> = self
-            .clients
-            .iter()
-            .map(|c| (c.reply.clone(), c.path.clone()))
-            .collect();
-        for (reply, path) in recipients {
-            let snapshot = self.build_reservation_targets(&path);
-            let _ = reply.try_send(snapshot);
-        }
-    }
-
-    fn build_variants_message(&self) -> Option<Value> {
-        let (Some(git), Some(mine)) = (&self.git_base, &self.personal) else {
-            return None;
-        };
-        let shared = self.text.get_string(&self.doc.transact());
-        let local = self.baseline.as_deref().unwrap_or(mine);
-        let selection = localisation_selection_changes(git, &shared, local);
-        Some(json!({
-            "type":"documentVariants","sharedBase64":STANDARD.encode(&shared),
-            "gitBase64":STANDARD.encode(git),"mineBase64":STANDARD.encode(mine),
-            "mineRevision":hash_text(mine),
-            "localSelectionRevision":hash_text(&json!([git,shared,local]).to_string()),
-            "localSelections":selection.entries,
-            "localSelectionBlocked":if self.disk_changed { "Сначала согласуйте рабочий файл." } else { &selection.blocked_reason },
-            "contributors":self.projection_meta["contributors"].as_array().cloned().unwrap_or_default(),
-            "conflicts":self.projection_meta["conflicts"].as_array().cloned().unwrap_or_default(),
-            "gitConflicts":self.projection_meta["gitConflicts"].as_array().cloned().unwrap_or_default(),
-        }))
-    }
-
-    fn publish_variants(&mut self) {
-        if let Some(msg) = self.build_variants_message() {
-            self.send_all(msg);
-        }
-    }
-
-    fn resolve_anchor_range_indexed<T: ReadTxn>(
-        &self,
-        txn: &T,
-        index: &crate::document_actions::Utf16ByteIndex,
-        item: &Value,
-    ) -> Option<(usize, usize)> {
-        if item["orphaned"] == true {
-            return None;
-        }
-        let start = crate::document_actions::resolve_anchor_indexed(
-            &self.text,
-            txn,
-            index,
-            &item["startRelative"],
-        )?;
-        let end = crate::document_actions::resolve_anchor_indexed(
-            &self.text,
-            txn,
-            index,
-            &item["endRelative"],
-        )?;
-        Some((start.min(end), start.max(end)))
-    }
-
-    fn compute_anchor_fingerprint<T: ReadTxn>(
-        &self,
-        source: &str,
-        txn: &T,
-        index: &crate::document_actions::Utf16ByteIndex,
-    ) -> String {
-        use std::fmt::Write as _;
-        let mut fp = String::new();
-        let _ = write!(
-            fp,
-            "w:{}:{};",
-            u8::from(self.writable),
-            u8::from(self.reservation_updates && self.synced && self.writable)
-        );
-        for item in &self.reservations {
-            let range = self.resolve_anchor_range_indexed(txn, index, item);
-            let (start, end) = range.unwrap_or_default();
-            let status = match range {
-                None => "orphaned",
-                Some((s, e)) if s == e => "empty",
-                _ => "active",
-            };
-            let _ = write!(
-                fp,
-                "r:{}:{start}:{end}:{status};",
-                item["id"].as_str().unwrap_or("")
-            );
-        }
-        for (kind, items) in [
-            ("commentThread", &self.comment_threads),
-            ("suggestion", &self.suggestions),
-        ] {
-            for item in items {
-                let range = self.resolve_anchor_range_indexed(txn, index, item);
-                let (start, end) = range.unwrap_or_default();
-                let mut resolved_status = item["status"].as_str().unwrap_or("");
-                if resolved_status == "open" {
-                    if range.is_none() {
-                        resolved_status = "orphaned";
-                    } else if kind == "suggestion"
-                        && source.get(start..end) != item["originalText"].as_str()
-                    {
-                        resolved_status = "stale";
-                    }
-                }
-                let _ = write!(
-                    fp,
-                    "{kind}:{}:{start}:{end}:{resolved_status};",
-                    item["id"].as_str().unwrap_or("")
-                );
-            }
-        }
-        fp
-    }
-
-    fn build_collaboration_messages(
-        &self,
-        include_reservations: bool,
-        include_comments: bool,
-        include_suggestions: bool,
-    ) -> (Vec<Value>, String) {
-        let txn = self.doc.transact();
-        let source = self.text.get_string(&txn);
-        let index = crate::document_actions::Utf16ByteIndex::new(&source);
-        let fp = self.compute_anchor_fingerprint(&source, &txn, &index);
-        let mut output = Vec::new();
-        if include_reservations {
-            let records: Vec<_> = self
-                .reservations
-                .iter()
-                .map(|item| {
-                    let mut record = item.clone();
-                    let range = self.resolve_anchor_range_indexed(&txn, &index, item);
-                    let (start, end) = range.unwrap_or_default();
-                    let status = match range {
-                        None => "orphaned",
-                        Some((start, end)) if start == end => "empty",
-                        _ => "active",
-                    };
-                    record["startByte"] = json!(start);
-                    record["endByte"] = json!(end);
-                    record["keyCount"] = json!(item["initialKeys"].as_array().map_or(0, Vec::len));
-                    record["status"] = json!(status);
-                    record
-                })
-                .collect();
-            output.push(json!({"type":"reservationSnapshot","reservations":records,
-                    "canUpdate":self.reservation_updates && self.synced && self.writable}));
-        }
-        let has_discussions = include_comments || include_suggestions;
-        if has_discussions {
-            output.push(json!({"type":"reviewBatchStart"}));
-        }
-        for (enabled, items, reset, kind, message_type) in [
-            (
-                include_comments,
-                &self.comment_threads,
-                "commentReset",
-                "commentThread",
-                "commentMessage",
-            ),
-            (
-                include_suggestions,
-                &self.suggestions,
-                "suggestionReset",
-                "suggestion",
-                "suggestionMessage",
-            ),
-        ] {
-            if !enabled {
-                continue;
-            }
-            output.push(json!({"type":reset, "canUpdate":self.discussion_updates}));
-            for item in items {
-                let mut record = item.clone();
-                let range = self.resolve_anchor_range_indexed(&txn, &index, item);
-                let (start, end) = range.unwrap_or_default();
-                let messages: Vec<_> = item["messages"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|note| note["deleted"] != true)
-                    .collect();
-                let last = messages.last().copied().unwrap_or(&Value::Null);
-                record["type"] = json!(kind);
-                record["startByte"] = json!(start);
-                record["endByte"] = json!(end);
-                record["messageCount"] = json!(messages.len());
-                record["summaryBase64"] =
-                    json!(STANDARD.encode(last["body"].as_str().unwrap_or("")));
-                record["summaryAuthor"] = last["author"]
-                    .as_str()
-                    .map_or(item["author"].clone(), |author| json!(author));
-                record["summaryColor"] = last["color"]
-                    .as_str()
-                    .map_or(item["color"].clone(), |color| json!(color));
-                record["originalBase64"] =
-                    json!(STANDARD.encode(item["originalText"].as_str().unwrap_or("")));
-                record["replacementBase64"] =
-                    json!(STANDARD.encode(item["replacementText"].as_str().unwrap_or("")));
-                record["threadBase64"] = json!(
-                    STANDARD.encode(
-                        messages
-                            .iter()
-                            .map(|note| {
-                                format!(
-                                    "{}: {}",
-                                    note["author"].as_str().unwrap_or("Unknown"),
-                                    note["body"].as_str().unwrap_or("")
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n\n")
-                    )
-                );
-                if item["status"] == "open" {
-                    if range.is_none() {
-                        record["status"] = json!("orphaned");
-                    } else if kind == "suggestion"
-                        && source.get(start..end) != item["originalText"].as_str()
-                    {
-                        record["status"] = json!("stale");
-                    }
-                }
-                output.push(record);
-                for message in messages {
-                    let mut record = message.clone();
-                    record["messageId"] = message["id"].clone();
-                    record["id"] = item["id"].clone();
-                    record["type"] = json!(message_type);
-                    record["bodyBase64"] =
-                        json!(STANDARD.encode(message["body"].as_str().unwrap_or("")));
-                    output.push(record);
-                }
-            }
-        }
-        if has_discussions {
-            output.push(json!({"type":"reviewBatchEnd"}));
-        }
-        (output, fp)
-    }
-
-    async fn publish_collaboration(&mut self, message: &Value) {
-        let has_reservations = if let Some(reservations) = message["reservations"].as_array() {
-            self.reservations = reservations.clone();
-            true
-        } else {
-            false
-        };
-        let has_comments = if let Some(comments) = message["commentThreads"].as_array() {
-            self.comment_threads = comments.clone();
-            true
-        } else {
-            false
-        };
-        let has_suggestions = if let Some(suggestions) = message["suggestions"].as_array() {
-            self.suggestions = suggestions.clone();
-            true
-        } else {
-            false
-        };
-        let (output, full_fp) =
-            self.build_collaboration_messages(has_reservations, has_comments, has_suggestions);
-        self.anchor_fingerprint = full_fp;
-        self.send_batch_all(output).await;
-    }
-
-    async fn republish_anchored_collaboration(&mut self) {
-        if self.reservations.is_empty()
-            && self.comment_threads.is_empty()
-            && self.suggestions.is_empty()
-        {
-            return;
-        }
-        let next_fp = {
-            let txn = self.doc.transact();
-            let source = self.text.get_string(&txn);
-            let index = crate::document_actions::Utf16ByteIndex::new(&source);
-            self.compute_anchor_fingerprint(&source, &txn, &index)
-        };
-        if next_fp == self.anchor_fingerprint {
-            return;
-        }
-        let (output, full_fp) = self.build_collaboration_messages(
-            !self.reservations.is_empty(),
-            !self.comment_threads.is_empty(),
-            !self.suggestions.is_empty(),
-        );
-        self.anchor_fingerprint = full_fp;
-        self.send_batch_all(output).await;
-    }
-
-    /// Sends the complete current room view (documentSync, git status, history,
-    /// reservations, comments, suggestions, presence, reservation targets, variants,
-    /// disk conflicts, and documentReady) to a newly attached tab/client.
-    async fn publish_client_view(&mut self, reply: &mpsc::Sender<Value>, path: &PathBuf) {
-        let mut batch = Vec::new();
-        let (_, git_msgs) = self.build_git_status_messages(&self.last_git_status);
-        batch.extend(git_msgs);
-
-        let (full_b64, always_reset) = self.encode_client_full_sync();
-        let needs_reset = always_reset
-            || self
-                .clients
-                .iter()
-                .any(|c| c.reply.same_channel(reply) && c.force_reset_sync);
-        let mut sync_msg = json!({
-            "type": "documentSync",
-            "documentId": self.id,
-            "updateBase64": full_b64,
-        });
-        if needs_reset {
-            sync_msg["reset"] = json!(true);
-        }
-        batch.push(sync_msg);
-        batch.push(self.history.clone());
-
-        let (collab_msgs, _) = self.build_collaboration_messages(true, true, true);
-        batch.extend(collab_msgs);
-        batch.push(self.build_presence_snapshot());
-        batch.push(self.build_reservation_targets(path));
-
-        if let Some(variants) = self.build_variants_message() {
-            batch.push(variants);
-        }
-        if let Some(resolution) = &self.disk_resolution {
-            batch.push(json!({"type": "externalConflictReset", "source": "disk"}));
-            for conflict in &resolution.conflicts {
-                let mut output = conflict.clone();
-                output["type"] = json!("externalConflict");
-                output["source"] = json!("disk");
-                batch.push(output);
-            }
-        }
-        let can_be_ready = self.can_emit_document_ready();
-        if can_be_ready {
-            batch.push(json!({
-                "type": "documentReady",
-                "documentId": self.id,
-                "workspace": self.workspace,
-            }));
-        }
-        let delivered = Self::send_batch_to_reply(reply, path, batch).await;
-        if delivered {
-            if let Some(client) = self
-                .clients
-                .iter_mut()
-                .find(|client| client.reply.same_channel(reply))
-            {
-                client.view_initialized = true;
-                client.force_reset_sync = false;
-                if can_be_ready {
-                    client.ready = true;
-                }
-            }
-        } else {
-            self.hub.disconnect_stalled_client(reply);
-            self.clients
-                .retain(|client| !client.reply.same_channel(reply));
-        }
-    }
-
-    async fn request_disk_merge(
-        &mut self,
-        socket: &mut RoomSocket,
-        external: String,
-    ) -> Result<(), String> {
-        if self.ticket
-            || !self.synced
-            || !self.writable
-            || self.shared_pending
-            || self.pending_projection.is_some()
-            || self.disk_merge.is_some()
-            || !self.hub.can_edit(&self.relative)
-            || self.projection_meta["gitConflicts"]
-                .as_array()
-                .is_some_and(|conflicts| !conflicts.is_empty())
-        {
-            return Ok(());
-        }
-        let effective = if self.git_mode {
-            self.git_base.clone()
-        } else {
-            self.personal.clone()
-        };
-        let Some(personal) = effective else {
-            return Ok(());
-        };
-        let shared = self.text.get_string(&self.doc.transact());
-        let initial_unknown = self.baseline.is_none();
-        let base = self.baseline.as_deref().unwrap_or(&shared).to_owned();
-        let snapshot = DiskMergeSnapshot {
-            base,
-            shared,
-            personal,
-            external,
-            initial_unknown,
-        };
-        if self
-            .disk_resolution
-            .as_ref()
-            .is_some_and(|resolution| resolution.snapshot != snapshot)
-        {
-            self.disk_resolution = None;
-            self.disk_merge_retries = 0;
-            self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
-        }
-        let encode =
-            |text| encode_merge_text(&snapshot.shared, text).map_err(|error| error.to_string());
-        let id = Uuid::new_v4().to_string();
-        let resolution = self.disk_resolution.as_ref();
-        let request = json!({
-            "type": "disk-merge-check", "requestId": id, "sharedHash": hash_text(&snapshot.shared),
-            "textPatches": {
-                "baseText": encode(&snapshot.base)?,
-                "externalText": encode(&snapshot.external)?,
-                "personalText": encode(&snapshot.personal)?,
-            },
-            "initialUnknown": snapshot.initial_unknown,
-            "resolutionRevision": resolution.map(|state| state.revision.as_str()).unwrap_or(""),
-            "resolutions": resolution.map(|state| state.choices.clone()).unwrap_or_default(),
-        });
-        self.disk_merge_retry_at = None;
-        self.disk_merge = Some(DiskMerge {
-            id,
-            snapshot,
-            server_personal: self.personal.clone(),
-            deadline: tokio::time::Instant::now() + self.hub.disk_merge_timeout(),
-        });
-        send_json(socket, request).await
-    }
-
-    async fn receive_disk_merge(
-        &mut self,
-        socket: &mut RoomSocket,
-        message: Value,
-    ) -> Result<(), String> {
-        let Some(merge) = self.disk_merge.take() else {
-            return Ok(());
-        };
-        self.disk_merge_retries = 0;
-        let current = self.text.get_string(&self.doc.transact());
-        if message["stale"] == true
-            || message["sharedHash"] != hash_text(&current)
-            || merge.snapshot.shared != current
-            || (if self.git_mode {
-                &self.git_base
-            } else {
-                &self.personal
-            })
-            .as_ref()
-                != Some(&merge.snapshot.personal)
-            || self.disk.read().await? != merge.snapshot.external
-        {
-            self.disk_resolution = None;
-            self.send_all(json!({"type": "externalConflictReset", "source":"disk"}));
-            return Ok(());
-        }
-        if let Some(error) = message["error"].as_str().filter(|error| !error.is_empty()) {
-            self.send_all(json!({"type": "notice", "message": error}));
-            return Ok(());
-        }
-        let conflicts = message["conflicts"].as_array().cloned().unwrap_or_default();
-        self.send_all(json!({"type": "externalConflictReset", "source":"disk"}));
-        if !conflicts.is_empty() {
-            for conflict in &conflicts {
-                let mut output = conflict.clone();
-                output["type"] = json!("externalConflict");
-                output["source"] = json!("disk");
-                self.send_all(output);
-            }
-            let next_revision = message["mergeRevision"].as_str().unwrap_or("").to_owned();
-            let preserved_choices = self
-                .disk_resolution
-                .as_ref()
-                .filter(|prev| prev.revision == next_revision && prev.snapshot == merge.snapshot)
-                .map(|prev| prev.choices.clone())
-                .unwrap_or_default();
-            self.disk_resolution = Some(DiskResolution {
-                revision: next_revision,
-                snapshot: merge.snapshot,
-                conflicts,
-                choices: preserved_choices,
-            });
-            return Ok(());
-        }
-        let decode = |key| {
-            let patch = serde_json::from_value(message["textPatches"][key].clone())
-                .map_err(|error| error.to_string())?;
-            decode_merge_text(&merge.snapshot.shared, &patch).map_err(|error| error.to_string())
-        };
-        let shared = decode("sharedText")?;
-        let personal = decode("personalText")?;
-        let Some(permit) = self.hub.checkout_gate().document_write().await else {
-            return Ok(());
-        };
-        if !self.writable || !self.hub.can_edit(&self.relative) {
-            return Ok(());
-        }
-        match self.checkout_matches_room().await {
-            CheckoutMatch::Current => {}
-            CheckoutMatch::Changed => {
-                if !self.hub.checkout_gate().is_closing()
-                    && self.hub.revision() == self.revision
-                    && self.hub.workspace() == self.workspace
-                {
-                    self.disk_merge_retry_at =
-                        Some(tokio::time::Instant::now() + self.hub.disk_merge_timeout());
-                }
-                return Ok(());
-            }
-            CheckoutMatch::TransientError(error) => {
-                return Err(format!(
-                    "Временная ошибка проверки Git при применении сверки файла: {error}"
-                ));
-            }
-        }
-        // Re-verify disk contents, shared text, and personal/git base AFTER acquiring
-        // the CheckoutGate permit so concurrent batch replacements or external edits
-        // that landed while awaiting the gate are never overwritten by a stale merge.
-        let actual_disk = self.disk.read().await?;
-        let current_shared = self.text.get_string(&self.doc.transact());
-        let personal_still_matches = (if self.git_mode {
-            &self.git_base
-        } else {
-            &self.personal
-        })
-        .as_ref()
-            == Some(&merge.snapshot.personal);
-        if actual_disk != merge.snapshot.external
-            || current_shared != merge.snapshot.shared
-            || !personal_still_matches
-        {
-            drop(permit);
-            if self.baseline.as_deref() != Some(actual_disk.as_str()) {
-                self.disk_resolution = None;
-                self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
-                self.disk_changed = true;
-                self.disk_merge_retry_at =
-                    Some(tokio::time::Instant::now() + self.hub.materialise_retry_delay());
-                self.update_blocker();
-            } else {
-                self.handle_disk_reverted_to_baseline(socket).await?;
-            }
-            return Ok(());
-        }
-        let update = if let Some(edit) = compute_single_replace(&merge.snapshot.shared, &shared) {
-            let start = utf8_byte_offset_to_utf16_index(&merge.snapshot.shared, edit.position_byte)
-                .map_err(|err| err.to_string())?;
-            let end = utf8_byte_offset_to_utf16_index(
-                &merge.snapshot.shared,
-                edit.position_byte + edit.delete_bytes,
-            )
-            .map_err(|err| err.to_string())?;
-            if let Err(msg) = self.ensure_text_mutation_within_limits(start, end, &edit.insert_text)
-            {
-                drop(permit);
-                self.disk_resolution = None;
-                self.send_all(json!({
-                    "type": "error",
-                    "message": msg,
-                }));
-                return Ok(());
-            }
-            let bytes = {
-                let mut txn = self.doc.transact_mut();
-                self.text
-                    .remove_range(&mut txn, start as u32, (end - start) as u32);
-                self.text.insert(&mut txn, start as u32, &edit.insert_text);
-                txn.encode_update_v1()
-            };
-            if bytes.len() > MAX_CRDT_UPDATE_BYTES
-                || self.server_state_bytes.saturating_add(bytes.len()) > MAX_ROOM_STATE_BYTES
-            {
-                self.doc_corrupted = true;
-                drop(permit);
-                self.disk_resolution = None;
-                return Err(
-                    "Результат слияния превышает допустимый лимит CRDT сервера (8/12 МиБ).".into(),
-                );
-            }
-            match self.persist_pending().await {
-                Ok(()) => {}
-                Err(PersistError::Oversized(msg)) => {
-                    self.doc_corrupted = true;
-                    drop(permit);
-                    self.disk_resolution = None;
-                    return Err(msg);
-                }
-                Err(PersistError::MergedNeedResync(msg)) => {
-                    self.hub.edit_started(&permit);
-                    drop(permit);
-                    self.disk_resolution = None;
-                    return Err(msg);
-                }
-                Err(PersistError::Io(error)) => {
-                    self.doc_corrupted = true;
-                    drop(permit);
-                    self.disk_resolution = None;
-                    return Err(error);
-                }
-            }
-            self.hub.edit_started(&permit);
-            self.shared_pending = true;
-            self.server_state_bytes = self.server_state_bytes.saturating_add(bytes.len());
-            self.update_blocker();
-            Some(bytes)
-        } else {
-            None
-        };
-        drop(permit);
-        // Record PendingProjection and blocking flags BEFORE the first network send
-        // so a transport failure between the binary CRDT update and personal-projection-set
-        // still preserves and recovers the user's chosen personal projection.
-        self.disk_resolution = None;
-        self.disk_merge_retry_at = None;
-        self.projection = None;
-        self.pending_materialise = None;
-        self.pending_projection = Some(PendingProjection {
-            target_text: personal.clone(),
-            expected_personal: merge.server_personal,
-            expected_shared: shared,
-            expected_disk: Some(merge.snapshot.external),
-            workspace: self.workspace.clone(),
-            head: self.head.clone(),
-            from_disk_merge: true,
-            sent_on_current_socket: true,
-            verified_needed_on_reconnect: false,
-        });
-        self.awaiting_projection = true;
-        self.update_blocker();
-        if let Some(update) = update {
-            self.publish_update(&update, None);
-            send(socket, Message::Binary(update.into())).await?;
-            self.republish_anchored_collaboration().await;
-        }
-        send_json(
-            socket,
-            json!({
-                "type": "personal-projection-set", "text": personal,
-                "author": self.hub.options().user, "color": self.hub.options().color,
-            }),
-        )
-        .await?;
-        self.request_flush(socket).await
-    }
-
-    fn materialise_retry_delay_for(&self, next_attempts: u8) -> Duration {
-        let base = self.hub.materialise_retry_delay();
-        if next_attempts < MAX_MATERIALISE_RETRIES {
-            base
-        } else {
-            (base.saturating_mul(4)).min(Duration::from_secs(5))
-        }
-    }
-
-    async fn retry_materialise(
-        &mut self,
-        socket: &mut RoomSocket,
-        pending: PendingMaterialise,
-    ) -> Result<(), String> {
-        if self.ticket
-            || !self.synced
-            || !self.writable
-            || self.shared_pending
-            || self.projection.is_some()
-            || self.projection_rerun
-            || pending.generation != self.projection_generation
-        {
-            return Ok(());
-        }
-        let Ok(disk) = self.disk.read().await else {
-            let next_attempts = pending
-                .attempts
-                .saturating_add(1)
-                .min(MAX_MATERIALISE_RETRIES);
-            self.pending_materialise = Some(PendingMaterialise {
-                text: pending.text,
-                retry_at: tokio::time::Instant::now()
-                    + self.materialise_retry_delay_for(next_attempts),
-                attempts: next_attempts,
-                generation: pending.generation,
-            });
-            self.update_blocker();
-            return Ok(());
-        };
-        if self.baseline.as_deref() != Some(disk.as_str()) {
-            self.disk_changed = true;
-            self.update_blocker();
-            self.request_disk_merge(socket, disk).await?;
-            return Ok(());
-        }
-        if self
-            .materialise_with_attempt(pending.text, pending.attempts, pending.generation)
-            .await
-            == MaterialiseOutcome::ExternalChange
-            && let Ok(latest_disk) = self.disk.read().await
-        {
-            self.request_disk_merge(socket, latest_disk).await?;
-        }
-        Ok(())
-    }
-
-    async fn materialise(&mut self, text: String) -> MaterialiseOutcome {
-        let generation = self.projection_generation;
-        self.materialise_with_attempt(text, 0, generation).await
-    }
-
-    async fn materialise_with_attempt(
-        &mut self,
-        text: String,
-        attempts: u8,
-        generation: u64,
-    ) -> MaterialiseOutcome {
-        if !self.writable || self.shared_pending {
-            return MaterialiseOutcome::Skipped;
-        }
-        if !self.hub.can_edit(&self.relative) {
-            self.pending_materialise = None;
-            self.awaiting_projection = false;
-            self.publish_document();
-            self.update_blocker();
-            return MaterialiseOutcome::Skipped;
-        }
-        let Some(expected) = self.baseline.clone() else {
-            return MaterialiseOutcome::Skipped;
-        };
-        let text = normalise_line_endings(without_utf8_bom(&text));
-        let hub = self.hub.clone();
-        let revision = self.revision;
-        let head = self.head.clone();
-        let workspace = self.workspace.clone();
-        let relative = self.relative.clone();
-        let outcome = match self
-            .disk
-            .materialise(expected, text.clone(), head.clone(), move || {
-                !hub.checkout_gate().is_closing()
-                    && hub.workspace_ready()
-                    && hub.workspace() == workspace
-                    && hub.revision() == revision
-                    && hub.head() == head
-                    && hub.can_edit(&relative)
-            })
-            .await
-        {
-            Err(MaterialiseError::ExternalChange(error)) => {
-                self.pending_materialise = None;
-                self.disk_changed = true;
-                self.send_all(json!({"type":"error", "message":error}));
-                MaterialiseOutcome::ExternalChange
-            }
-            Err(MaterialiseError::Other(error)) => {
-                // Keep disk_changed false when the file itself did not diverge so a
-                // transient I/O/lock failure can retry materialisation (fast retries
-                // followed by bounded slower backoff) until the lock clears.
-                if attempts == 0 || attempts + 1 == MAX_MATERIALISE_RETRIES {
-                    self.send_all(json!({"type":"error", "message":error}));
-                }
-                let next_attempts = attempts.saturating_add(1).min(MAX_MATERIALISE_RETRIES);
-                self.pending_materialise = Some(PendingMaterialise {
-                    text,
-                    retry_at: tokio::time::Instant::now()
-                        + self.materialise_retry_delay_for(next_attempts),
-                    attempts: next_attempts,
-                    generation,
-                });
-                self.publish_variants();
-                MaterialiseOutcome::Deferred
-            }
-            Ok(()) => {
-                self.pending_materialise = None;
-                self.baseline = Some(text);
-                self.saved_base = true;
-                self.disk_changed = false;
-                self.awaiting_projection = false;
-                self.publish_variants();
-                self.publish_document();
-                MaterialiseOutcome::Written
-            }
-        };
-        self.update_blocker();
-        outcome
-    }
 }
 
-fn apply_projection_patch(base: &str, patch: &Value) -> Result<String, String> {
-    let pos = patch["positionByte"]
-        .as_u64()
-        .and_then(|v| usize::try_from(v).ok())
-        .ok_or("Некорректное смещение патча проекции.")?;
-    let del = patch["deleteBytes"]
-        .as_u64()
-        .and_then(|v| usize::try_from(v).ok())
-        .ok_or("Некорректная длина удаления патча проекции.")?;
-    let end = pos
-        .checked_add(del)
-        .ok_or("Смещение патча проекции выходит за пределы строки.")?;
-    let prefix = base
-        .get(..pos)
-        .ok_or("Смещение патча проекции не попадает на границу UTF-8.")?;
-    let suffix = base
-        .get(end..)
-        .ok_or("Конец патча проекции не попадает на границу UTF-8.")?;
-    let insert_b64 = patch["insertBase64"].as_str().unwrap_or("");
-    let insert_bytes = STANDARD
-        .decode(insert_b64)
-        .map_err(|error| error.to_string())?;
-    let insert = String::from_utf8(insert_bytes).map_err(|error| error.to_string())?;
-    let mut out = String::with_capacity(prefix.len() + insert.len() + suffix.len());
-    out.push_str(prefix);
-    out.push_str(&insert);
-    out.push_str(suffix);
-    Ok(out)
-}
-
-/// Resolves a `personal-projection` server response supporting `sameAs`, `baseSource`,
-/// incremental `patch`, and full `textBase64` (matching JS `personal-document.mjs:240-264`).
-/// Returns `Ok(None)` when the local base did not match `baseRevision` or `revision` so
-/// the caller re-requests a full snapshot with `use_cached_bases = false`.
-fn resolve_projection_text(
-    message: &Value,
-    proj: &ProjectionPending,
-) -> Result<Option<String>, String> {
-    let expected_rev = message["revision"].as_str().filter(|s| !s.is_empty());
-    let base_rev = message["baseRevision"].as_str().unwrap_or("");
-    let source = message["sameAs"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| message["baseSource"].as_str().filter(|s| !s.is_empty()));
-    let patch = message.get("patch").filter(|v| v.is_object());
-    if let Some(source) = source {
-        let base_pair = match source {
-            "shared" => proj.shared_base.as_ref(),
-            "git" => proj.git_base.as_ref(),
-            _ => None,
-        };
-        let Some((base_text, local_rev)) = base_pair else {
-            return Ok(None);
-        };
-        if local_rev != base_rev {
-            return Ok(None);
-        }
-        let projected = match patch {
-            Some(patch) => match apply_projection_patch(base_text, patch) {
-                Ok(text) => text,
-                Err(_) => return Ok(None),
-            },
-            None => base_text.clone(),
-        };
-        if let Some(want) = expected_rev
-            && hash_text(&projected) != want
-        {
-            return Ok(None);
-        }
-        return Ok(Some(projected));
-    }
-    if let Some(patch) = patch {
-        let Some((base_text, local_rev)) = proj.personal_base.as_ref() else {
-            return Ok(None);
-        };
-        if local_rev != base_rev {
-            return Ok(None);
-        }
-        let Ok(projected) = apply_projection_patch(base_text, patch) else {
-            return Ok(None);
-        };
-        if let Some(want) = expected_rev
-            && hash_text(&projected) != want
-        {
-            return Ok(None);
-        }
-        return Ok(Some(projected));
-    }
-    let encoded = message["textBase64"]
-        .as_str()
-        .ok_or("Hub не прислал полный снимок проекции.")?;
-    let bytes = STANDARD
-        .decode(encoded)
-        .map_err(|error| error.to_string())?;
-    let text = String::from_utf8(bytes).map_err(|error| error.to_string())?;
-    Ok(Some(text))
-}
-
-fn decode_base64_utf8_bounded(value: &Value, limit: usize) -> Result<String, String> {
-    let encoded = value.as_str().ok_or("Отсутствует текст правки.")?;
-    if encoded.len() > limit.div_ceil(3) * 4 {
-        return Err("Размер текста превышает допустимый лимит.".into());
-    }
-    let decoded = STANDARD
-        .decode(encoded)
-        .map_err(|error| format!("Некорректный base64: {error}"))?;
-    if decoded.len() > limit {
-        return Err("Размер текста превышает допустимый лимит.".into());
-    }
-    String::from_utf8(decoded).map_err(|error| format!("Некорректный UTF-8: {error}"))
-}
-
-fn hash_text(text: &str) -> String {
-    hex::encode(Sha256::digest(text))
-}
-
-async fn send(socket: &mut RoomSocket, message: Message) -> Result<(), String> {
+pub(super) async fn send(socket: &mut RoomSocket, message: Message) -> Result<(), String> {
     tokio::time::timeout(NETWORK_TIMEOUT, socket.send(message))
         .await
         .map_err(|_| "Истекло время отправки сообщения Hub.".to_owned())?
         .map_err(|error| error.to_string())
 }
 
-async fn send_json(socket: &mut RoomSocket, message: Value) -> Result<(), String> {
+pub(super) async fn send_json(socket: &mut RoomSocket, message: Value) -> Result<(), String> {
     let json = message.to_string();
     if json.len() > MAX_MESSAGE_BYTES {
         return Err("Сообщение превышает лимит Hub.".into());
     }
     send(socket, Message::Text(json.into())).await
-}
-
-/// Estimates the server's post-persist `stateBudgetBytes` (computed on a GC-enabled `Y.Doc`
-/// in `apps/server/src/document-room.mjs:1663`) so repeated confirmed edits with large
-/// DeleteSets do not accumulate stale overhead in `Room::server_state_bytes`.
-fn estimate_gc_state_bytes(doc: &Doc) -> usize {
-    let raw = doc
-        .transact()
-        .encode_state_as_update_v1(&StateVector::default());
-    let Ok(update) = decode_text_update(&raw) else {
-        return raw.len();
-    };
-    let gc_doc = Doc::with_options(yrs::Options {
-        offset_kind: yrs::OffsetKind::Utf16,
-        skip_gc: false,
-        ..Default::default()
-    });
-    let _ = gc_doc.get_or_insert_text("content");
-    if gc_doc.transact_mut().apply_update(update).is_err() {
-        return raw.len();
-    }
-    gc_doc
-        .transact()
-        .encode_state_as_update_v1(&StateVector::default())
-        .len()
-}
-
-/// Distinguishes a permanent CRDT/document size-limit rejection (`1009`, explicit size
-/// close reason, or `1008` immediately preceded by a server size/persistence limit error)
-/// from transient rate-limit closes (`1008` with generic `"Protocol resource limit exceeded"`
-/// after `"Document update rate exceeded the server limit"`), so rate limiting never
-/// quarantines a valid pending recovery file.
-fn is_definite_size_limit_close(
-    code: u16,
-    reason: &str,
-    last_error: Option<&(tokio::time::Instant, String)>,
-) -> bool {
-    if code == 1009 {
-        return true;
-    }
-    if code != 1008 {
-        return false;
-    }
-    let reason_lower = reason.to_ascii_lowercase();
-    if reason_lower.contains("too large")
-        || reason_lower.contains("payload")
-        || reason_lower.contains("size limit")
-        || reason_lower.contains("persistence limit")
-    {
-        return true;
-    }
-    if let Some((at, msg)) = last_error
-        && at.elapsed() <= Duration::from_secs(5)
-    {
-        let err = msg.to_ascii_lowercase();
-        let is_rate_limit = err.contains("rate") || err.contains("too many");
-        let is_size_limit = err.contains("persistence limit")
-            || err.contains("size limit")
-            || err.contains("too large")
-            || err.contains("document state exceeds")
-            || err.contains("crdt update exceeds")
-            || err.contains("message exceeds");
-        return is_size_limit && !is_rate_limit;
-    }
-    false
 }
 
 #[cfg(test)]
@@ -4568,8 +2523,7 @@ mod tests {
             message: json!({"type": "open"}),
             reply: reply_tx,
         });
-        room.clients[0].view_initialized = true;
-        room.clients[0].ready = true;
+        room.clients[0].view = ClientViewState::Ready;
 
         // Persist a clean edit, then mutate doc with an unpersisted/corrupted fragment.
         {
@@ -4586,13 +2540,12 @@ mod tests {
 
         room.reset_corrupted_doc().await.unwrap();
         assert!(!room.doc_corrupted);
-        assert!(
-            !room.clients[0].force_reset_sync,
-            "transient PersistError::Io reset must NOT set force_reset_sync=true so Review preserves unpersisted edits"
-        );
         assert_eq!(room.text.get_string(&room.doc.transact()), "clean_saved");
-        assert!(!room.clients[0].view_initialized);
-        assert!(!room.clients[0].ready);
+        assert_eq!(
+            room.clients[0].view,
+            ClientViewState::PendingSync { force_reset: false },
+            "transient PersistError::Io reset must NOT set force_reset=true so Review preserves unpersisted edits"
+        );
 
         // Verify the rebuilt UndoManager tracks edits on the fresh Doc.
         let origin = room.clients[0].origin.clone();
