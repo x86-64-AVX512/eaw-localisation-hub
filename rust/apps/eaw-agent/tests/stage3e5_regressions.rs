@@ -1229,6 +1229,10 @@ async fn rejected_oversized_review_update_desyncs_tab_and_blocks_dependent_edits
     let disc_err = recv_json_matching(&mut ws, |v| v["type"] == "discussionResult").await;
     assert_eq!(disc_err["requestId"], "req-desync-1");
     assert_eq!(disc_err["status"], "error");
+    assert_eq!(
+        disc_err["id"], "",
+        "discussionResult.id must be a string (never null) for apps/review parseAgentMessage"
+    );
     assert_eq!(binary_received.load(Ordering::Acquire), 0);
 
     server.close().await;
@@ -1910,8 +1914,10 @@ async fn pending_seed_does_not_overwrite_intentionally_emptied_ticket() {
     .unwrap();
 
     let mut latest_text = String::from("UNSET");
+    let mut saw_ready = false;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(frame)) = ws.next().await {
+        while let Some(frame_res) = ws.next().await {
+            let frame = frame_res.expect("unexpected WebSocket error on emptied ticket");
             if let ClientWsMsg::Text(txt) = frame
                 && let Ok(val) = serde_json::from_str::<Value>(&txt)
             {
@@ -1924,6 +1930,7 @@ async fn pending_seed_does_not_overwrite_intentionally_emptied_ticket() {
                     d.transact_mut().apply_update(upd).unwrap();
                     latest_text = t.get_string(&d.transact());
                 } else if val["type"] == "documentReady" {
+                    saw_ready = true;
                     break;
                 }
             }
@@ -1931,6 +1938,10 @@ async fn pending_seed_does_not_overwrite_intentionally_emptied_ticket() {
     })
     .await
     .expect("timed out waiting for documentReady on emptied ticket");
+    assert!(
+        saw_ready,
+        "WebSocket ended before documentReady arrived on emptied ticket"
+    );
     assert!(connections.load(Ordering::Acquire) >= 2);
     assert_eq!(
         binary_sent_by_client.load(Ordering::Acquire),
@@ -2101,6 +2112,43 @@ async fn readonly_contributor_opens_uninitialised_draft_ticket_and_receives_live
     assert_eq!(connections.load(Ordering::Acquire), 1);
     assert_eq!(client_text.get_string(&client_doc.transact()), base_text);
 
+    // Simulate real Review automatic `replay()` after `documentReady` (R2b #5): sending
+    // back the synthetic baseline preview MUST be silently ignored with zero errors.
+    let replay_bytes = client_doc
+        .transact()
+        .encode_state_as_update_v1(&StateVector::default());
+    ws.send(ClientWsMsg::Text(
+        json!({
+            "type": "reviewUpdate",
+            "path": file,
+            "documentId": format!("ticket-{ticket_id}:{rel}"),
+            "updateBase64": BASE64.encode(&replay_bytes)
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let spurious_err = tokio::time::timeout(Duration::from_millis(180), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let ClientWsMsg::Text(txt) = frame
+                && let Ok(val) = serde_json::from_str::<Value>(&txt)
+                && (val["type"] == "error"
+                    || (val["type"] == "documentStatus" && val["status"] == "crdt-desynced"))
+            {
+                return Some(val);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    assert!(
+        spurious_err.is_none(),
+        "synthetic preview replay() must not trigger error or crdt-desynced, got: {spurious_err:?}"
+    );
+
     let _ = trigger_seed_tx.send(());
     let live_sync = recv_json_matching(&mut ws, |v| v["type"] == "documentSync").await;
     assert_eq!(
@@ -2158,4 +2206,125 @@ async fn reject_session_bumps_revision_even_when_identity_is_none() {
         "reject_session must advance session_revision even when identity is already None"
     );
     hub.close().await;
+}
+
+/// Regression R2b #3: `watch_session()` MUST revoke the active session by token even if
+/// a role refresh bumped `session_revision` while keeping the same bearer token.
+#[tokio::test]
+async fn watch_session_revokes_same_token_after_role_change_bumps_revision() {
+    let tmp = TempDir::new("watch-session-role-bump");
+    let rel = "localisation/russian/ws_rev_l_russian.yml";
+    let (repo, state, _web, _file) = init_repo(&tmp, rel, "l_russian:\n k1:0 \"Ok\"\n");
+
+    let roles_version = Arc::new(AtomicUsize::new(0));
+    let roles_http = Arc::clone(&roles_version);
+    let (revoke_tx, revoke_rx) = tokio::sync::oneshot::channel::<()>();
+    let revoke_slot = Arc::new(tokio::sync::Mutex::new(Some(revoke_rx)));
+    let (connected_tx, connected_rx) = tokio::sync::oneshot::channel::<()>();
+    let connected_slot = Arc::new(tokio::sync::Mutex::new(Some(connected_tx)));
+
+    let app = Router::new()
+        .route(
+            "/api/auth/me",
+            get(move || {
+                let v = roles_http.load(Ordering::Acquire);
+                async move {
+                    let roles = if v == 0 {
+                        json!(["translator"])
+                    } else {
+                        json!(["translator", "reviewer"])
+                    };
+                    Json(json!({
+                        "user": { "id": "u1", "displayName": "Alice", "roles": roles }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/health",
+            get(|| async { Json(json!({ "ok": true, "version": "0.8.9-beta.7" })) }),
+        )
+        .route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let revoke_slot = Arc::clone(&revoke_slot);
+                let connected_slot = Arc::clone(&connected_slot);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        if let Some(tx) = connected_slot.lock().await.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = revoke_slot.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        let _ = socket
+                            .send(ServerWsMsg::Close(Some(axum::extract::ws::CloseFrame {
+                                code: 1008,
+                                reason: "Session revoked".into(),
+                            })))
+                            .await;
+                    })
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let hub = Arc::new(
+        AgentHub::new(AgentOptions {
+            server: format!("ws://127.0.0.1:{port}"),
+            repo,
+            user: "Alice".into(),
+            color: "#6aa9ff".into(),
+            token: "tok-same".into(),
+            workspace: "main".into(),
+            workspace_explicit: true,
+            state,
+            use_windows_credentials: false,
+            review_host_dir: None,
+        })
+        .unwrap(),
+    );
+    hub.refresh_account().await.unwrap();
+    let rev_before = eaw_agent::review_server::ReviewHubBackend::session_revision(hub.as_ref());
+
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let hub_watch = Arc::clone(&hub);
+    let watch_task = tokio::spawn(async move { hub_watch.watch_session(shutdown_rx).await });
+    tokio::time::timeout(Duration::from_secs(5), connected_rx)
+        .await
+        .expect("watch_session connected")
+        .unwrap();
+
+    // Role change bumps `session_revision` while keeping the EXACT same token `tok-same`.
+    roles_version.store(1, Ordering::Release);
+    hub.refresh_account().await.unwrap();
+    let rev_after_roles =
+        eaw_agent::review_server::ReviewHubBackend::session_revision(hub.as_ref());
+    assert_ne!(rev_before, rev_after_roles);
+    assert!(!eaw_agent::review_server::ReviewHubBackend::review_access_denied(hub.as_ref()));
+
+    // Now the session WS revokes `tok-same` -> MUST still revoke the hub session!
+    let _ = revoke_tx.send(());
+    let event = tokio::time::timeout(Duration::from_secs(5), watch_task)
+        .await
+        .expect("watch_session finished")
+        .unwrap();
+    assert!(
+        matches!(
+            event,
+            eaw_agent::session::SessionWatchEvent::Rejected { ref token, .. } if token == "tok-same"
+        ),
+        "expected Rejected for tok-same, got {event:?}"
+    );
+    assert!(
+        eaw_agent::review_server::ReviewHubBackend::review_access_denied(hub.as_ref()),
+        "watch_session must revoke the active session by token even after a role-change revision bump"
+    );
+
+    hub.close().await;
+    srv_task.abort();
 }

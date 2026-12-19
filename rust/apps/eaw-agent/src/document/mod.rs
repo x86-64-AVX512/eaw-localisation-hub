@@ -302,7 +302,9 @@ impl Room {
             .doc
             .transact()
             .encode_state_as_update_v1(&StateVector::default());
-        (STANDARD.encode(update), self.kind.is_readonly_ticket())
+        let always_reset = self.kind.is_readonly_ticket()
+            || (self.kind.is_ticket() && !self.hub.can_edit(&self.relative));
+        (STANDARD.encode(update), always_reset)
     }
 
     fn publish_document(&mut self) {
@@ -1052,6 +1054,19 @@ impl Room {
                     if bytes == [0, 0] {
                         return Ok(());
                     }
+                    if self.is_unseeded_ticket_reader()
+                        && let Some(base) = self.kind.baseline()
+                        && let Ok(upd) = decode_text_update(&bytes)
+                    {
+                        let (scratch_doc, scratch_text) = text_document();
+                        if scratch_doc.transact_mut().apply_update(upd).is_ok()
+                            && scratch_text.get_string(&scratch_doc.transact()) == base
+                        {
+                            // Ignore Review's automatic `replay()` of the synthetic read-only
+                            // baseline preview (even for files above the 8 MiB diff limit).
+                            return Ok(());
+                        }
+                    }
                     let preview = match self.preview_review_update(&bytes) {
                         Ok(preview) => preview,
                         Err((true, message)) => {
@@ -1360,7 +1375,9 @@ impl Room {
                 if matches!(request.message["mode"].as_str(), Some("git" | "mine"))
                     && !self.is_client_desynced(&request.reply)
                     && self.phase.is_writable()
-                    && !self.kind.is_disk_changed()
+                    && self.kind.regular().is_some_and(|reg| {
+                        !reg.sync.is_disk_changed() && reg.sync.pending_set().is_none()
+                    })
                     && self.hub.can_edit(&self.relative) =>
             {
                 let git_mode = request.message["mode"] == "git";
@@ -1631,17 +1648,34 @@ impl Room {
             }
             return Ok(());
         }
-        if self.pending_crdt.seed_text().is_some()
-            && (!self.server_image.is_empty()
+        if let Some(pinned) = self.pending_crdt.seed_text().map(str::to_owned) {
+            if !self.server_image.is_empty()
                 || !self.text.get_string(&self.doc.transact()).is_empty()
-                || (!self.kind.is_ticket()
-                    && (self.kind.is_disk_changed()
-                        || self.kind.baseline() != self.pending_crdt.seed_text())))
-        {
-            // Another peer already initialised the document (even if it was later emptied),
-            // or a regular document's local baseline/disk changed before retry.
-            self.pending_crdt = PendingCrdt::None;
-            self.hub.clear_pending_seed(self.revision, &self.id);
+            {
+                // Another peer already initialised the document (even if it was later emptied).
+                self.pending_crdt = PendingCrdt::None;
+                self.hub.clear_pending_seed(self.revision, &self.id);
+            } else if !self.kind.is_ticket() {
+                if self.kind.is_disk_changed() {
+                    self.pending_crdt = PendingCrdt::None;
+                    self.hub.clear_pending_seed(self.revision, &self.id);
+                } else if let Some(current_base) = self.kind.baseline().map(str::to_owned) {
+                    if current_base.is_empty() {
+                        self.pending_crdt = PendingCrdt::None;
+                        self.hub.clear_pending_seed(self.revision, &self.id);
+                    } else if current_base != pinned {
+                        // Checkout moved cleanly to another HEAD on the same branch while
+                        // the server room is still empty: re-target the pending seed to the
+                        // new clean baseline rather than allowing an empty projection overwrite.
+                        self.pending_crdt = PendingCrdt::Seed(current_base.clone());
+                        self.hub
+                            .record_pending_seed(self.revision, &self.id, &current_base);
+                    }
+                } else {
+                    self.pending_crdt = PendingCrdt::None;
+                    self.hub.clear_pending_seed(self.revision, &self.id);
+                }
+            }
         }
         if (self.phase.can_seed() || self.pending_crdt.seed_text().is_some())
             && !self.kind.is_disk_changed()
@@ -1669,18 +1703,26 @@ impl Room {
                         // Ticket rooms are seeded from `ticket.baseCommit` / server snapshot,
                         // never from the local working tree.
                         let can_seed_base = if let Some(reg) = self.kind.regular_mut() {
-                            let actual = reg.disk.read().await.ok();
-                            if actual.as_deref() == Some(base.as_str()) {
-                                true
-                            } else {
-                                if actual.is_some() {
-                                    // Disk changed externally before the watcher event fired;
+                            match reg.disk.read().await {
+                                Ok(actual) if actual == base => true,
+                                Ok(_) => {
+                                    // Confirmed external disk change before watcher fired:
                                     // do not seed a stale saved baseline.
-                                    reg.sync.enter_external_conflict();
+                                    reg.sync.mark_external_disk_change();
+                                    self.pending_crdt = PendingCrdt::None;
+                                    self.hub.clear_pending_seed(self.revision, &self.id);
+                                    false
                                 }
-                                self.pending_crdt = PendingCrdt::None;
-                                self.hub.clear_pending_seed(self.revision, &self.id);
-                                false
+                                Err(error) => {
+                                    // Transient read lock (e.g. Windows handle): preserve
+                                    // `PendingCrdt::Seed` and reconnect so an empty projection
+                                    // never overwrites the working file.
+                                    drop(permit);
+                                    self.update_blocker();
+                                    return Err(format!(
+                                        "Временная ошибка чтения файла перед инициализацией документа: {error}"
+                                    ));
+                                }
                             }
                         } else {
                             true

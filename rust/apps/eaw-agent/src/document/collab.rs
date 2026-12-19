@@ -38,7 +38,7 @@ impl Room {
                         "type": if is_reservation { "reservationUpdateResult" } else { "discussionResult" },
                         "path": request.path,
                         "requestId": id,
-                        "id": request.message["id"],
+                        "id": request.message["id"].as_str().unwrap_or(""),
                         "status": "error",
                         "message": message,
                     })
@@ -129,7 +129,7 @@ impl Room {
         let reject = |message: &str| {
             let response = if let Some(id) = request_id {
                 json!({"type":if is_reservation {"reservationUpdateResult"} else {"discussionResult"},
-                    "path":request.path,"requestId":id,"id":request.message["id"],"status":"error","message":message})
+                    "path":request.path,"requestId":id,"id":request.message["id"].as_str().unwrap_or(""),"status":"error","message":message})
             } else {
                 json!({"type":"notice", "path":request.path, "message":message})
             };

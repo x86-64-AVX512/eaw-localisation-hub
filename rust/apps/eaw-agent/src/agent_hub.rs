@@ -203,9 +203,9 @@ impl AgentHub {
         mut shutdown: watch::Receiver<bool>,
     ) -> crate::session::SessionWatchEvent {
         let mut cred_rx = self.credential_changes();
-        let (token, revision) = {
+        let token = {
             let state = self.0.state.lock().expect("hub state");
-            (state.token.clone(), state.revision)
+            state.token.clone()
         };
         if token.is_empty() {
             return crate::session::SessionWatchEvent::Unsupported;
@@ -244,10 +244,9 @@ impl AgentHub {
         .await;
         relay.abort();
         if matches!(event, crate::session::SessionWatchEvent::Rejected { .. }) {
-            // Only reject if this token is still active (avoid rejecting a freshly loaded account).
-            if self.token().as_str() == token.as_str() {
-                self.reject_session_if_revision(revision);
-            }
+            // Reject by exact token (not pre-role-change revision) so a role refresh
+            // during async recovery migration cannot mask revocation of the same token.
+            self.reject_session_if_token(token.as_str());
         }
         event
     }

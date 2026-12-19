@@ -216,9 +216,18 @@ impl DiskSyncState {
         }
     }
 
+    /// Take an active `PendingMaterialise` for execution, transitioning to
+    /// `AwaitingProjection` (never `Ready`) so cancelling or aborting the retry
+    /// cannot falsely mark disk sync ready without re-fetching projection.
     pub(super) fn take_pending_materialise(&mut self) -> Option<PendingMaterialise> {
         if matches!(self, Self::PendingMaterialise(_)) {
-            let prev = std::mem::replace(self, Self::Ready);
+            let prev = std::mem::replace(
+                self,
+                Self::AwaitingProjection {
+                    disk_diverged: false,
+                    pending_set: None,
+                },
+            );
             if let Self::PendingMaterialise(pending) = prev {
                 return Some(pending);
             }
@@ -251,12 +260,47 @@ impl DiskSyncState {
         }
     }
 
-    /// Enter `ExternalConflict`, preserving any existing `DiskResolution` if already
-    /// reconciling an external conflict.
+    /// Record a confirmed external modification of the working-tree file.
+    ///
+    /// Centralises all transition invariants:
+    /// - preserves an unconfirmed `pending_set` (setting `disk_diverged = true`) until
+    ///   flush/reconnect verification finishes;
+    /// - preserves `awaiting_projection = true` when transitioning out of
+    ///   `AwaitingProjection` or `PendingMaterialise` so reverting the file back to
+    ///   baseline still completes the unmaterialised projection;
+    /// - preserves an existing `ExternalConflict` (including any `DiskResolution`).
+    pub(super) fn mark_external_disk_change(&mut self) {
+        match self {
+            Self::AwaitingProjection {
+                disk_diverged,
+                pending_set: Some(_),
+            } => {
+                *disk_diverged = true;
+            }
+            Self::AwaitingProjection {
+                pending_set: None, ..
+            }
+            | Self::PendingMaterialise(_) => {
+                *self = Self::external_conflict(true);
+            }
+            Self::Ready => {
+                *self = Self::external_conflict(false);
+            }
+            Self::ExternalConflict { .. } => {}
+        }
+    }
+
+    /// Enter `ExternalConflict` when projection reconciliation sees `disk != text`
+    /// (after any `pending_set` has already been handled).
     pub(super) fn enter_external_conflict(&mut self) {
-        if !matches!(self, Self::ExternalConflict { .. }) {
-            let awaiting = self.is_awaiting_projection();
-            *self = Self::external_conflict(awaiting);
+        match self {
+            Self::ExternalConflict { .. } => {}
+            Self::AwaitingProjection { .. } | Self::PendingMaterialise(_) => {
+                *self = Self::external_conflict(true);
+            }
+            Self::Ready => {
+                *self = Self::external_conflict(false);
+            }
         }
     }
 
@@ -823,5 +867,57 @@ mod tests {
         pending = PendingCrdt::Recovery;
         assert!(pending.is_recovery());
         assert_eq!(pending.seed_text(), None);
+    }
+
+    #[test]
+    fn external_disk_change_preserves_pending_set_and_pending_materialise_requirement() {
+        let pending = PendingProjection {
+            target_text: "with-k1".into(),
+            expected_personal: Some("old".into()),
+            expected_shared: "shared".into(),
+            expected_disk: Some("disk".into()),
+            workspace: "main".into(),
+            head: "abc".into(),
+            from_disk_merge: false,
+            sent_on_current_socket: true,
+            verified_needed_on_reconnect: false,
+        };
+        let mut sync = DiskSyncState::AwaitingProjection {
+            disk_diverged: false,
+            pending_set: Some(pending),
+        };
+        sync.mark_external_disk_change();
+        assert!(sync.is_disk_changed());
+        assert!(
+            sync.pending_set().is_some(),
+            "external disk edit must preserve unconfirmed pending_set"
+        );
+
+        let mut mat = DiskSyncState::PendingMaterialise(super::PendingMaterialise {
+            text: "proj-b".into(),
+            retry_at: tokio::time::Instant::now(),
+            attempts: 1,
+            generation: 1,
+        });
+        mat.mark_external_disk_change();
+        assert!(matches!(
+            mat,
+            DiskSyncState::ExternalConflict {
+                awaiting_projection: true,
+                ..
+            }
+        ));
+
+        let mut cancelled = DiskSyncState::PendingMaterialise(super::PendingMaterialise {
+            text: "proj-b".into(),
+            retry_at: tokio::time::Instant::now(),
+            attempts: 1,
+            generation: 1,
+        });
+        assert!(cancelled.take_pending_materialise().is_some());
+        assert!(
+            cancelled.is_awaiting_projection() && !cancelled.is_ready(),
+            "taking PendingMaterialise must leave state AwaitingProjection, not Ready"
+        );
     }
 }

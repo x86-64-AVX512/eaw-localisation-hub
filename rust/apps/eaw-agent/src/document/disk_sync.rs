@@ -201,23 +201,13 @@ impl Room {
         }
         if changed && !was_disk_changed {
             if let Some(reg) = self.kind.regular_mut() {
-                let awaiting = reg.sync.is_awaiting_projection();
-                reg.sync = DiskSyncState::external_conflict(awaiting);
+                reg.sync.mark_external_disk_change();
             }
             self.send_all(json!({
                 "type": "notice", "message": "Файл изменён вне Review. Автоматическая запись приостановлена.",
             }));
-        } else if changed
-            && let Some(reg) = self.kind.regular_mut()
-            && matches!(
-                reg.sync,
-                DiskSyncState::AwaitingProjection {
-                    pending_set: None,
-                    ..
-                }
-            )
-        {
-            reg.sync = DiskSyncState::external_conflict(true);
+        } else if changed && let Some(reg) = self.kind.regular_mut() {
+            reg.sync.mark_external_disk_change();
         }
         self.update_blocker();
         if !changed {
@@ -737,6 +727,10 @@ impl Room {
         pending: PendingMaterialise,
     ) -> Result<(), String> {
         if !self.phase.is_writable() || self.pending_crdt.is_recovery() {
+            // `take_pending_materialise()` transitioned to `AwaitingProjection`; refresh
+            // blocker so e.g. `file-outdated` immediately clears `dirty` while ensuring
+            // projection is re-fetched once writable returns.
+            self.update_blocker();
             return Ok(());
         }
         let disk_read = {
@@ -747,6 +741,7 @@ impl Room {
                 || reg.projection_rerun
                 || pending.generation != reg.projection_generation
             {
+                self.update_blocker();
                 return Ok(());
             }
             reg.disk.read().await
@@ -774,7 +769,8 @@ impl Room {
             .is_some_and(|reg| reg.baseline.as_deref() == Some(disk.as_str()));
         if !matches_baseline {
             if let Some(reg) = self.kind.regular_mut() {
-                reg.sync = DiskSyncState::external_conflict(false);
+                // Unmaterialised projection never landed: preserve `awaiting_projection = true`.
+                reg.sync.mark_external_disk_change();
             }
             self.update_blocker();
             self.request_disk_merge(socket, disk).await?;
@@ -846,7 +842,9 @@ impl Room {
         {
             Err(MaterialiseError::ExternalChange(error)) => {
                 if let Some(reg) = self.kind.regular_mut() {
-                    reg.sync = DiskSyncState::external_conflict(false);
+                    // The target projection did not land on disk: require fresh projection
+                    // if the external edit is later reverted back to baseline.
+                    reg.sync = DiskSyncState::external_conflict(true);
                 }
                 self.send_all(json!({"type":"error", "message":error}));
                 MaterialiseOutcome::ExternalChange

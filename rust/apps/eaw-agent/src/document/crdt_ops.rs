@@ -61,6 +61,11 @@ impl Room {
             .doc
             .transact()
             .encode_state_as_update_v1(&StateVector::default());
+        if let Err(error) = decode_text_update(&full) {
+            return Err(PersistError::Oversized(format!(
+                "Полное состояние документа превышает допустимые структурные лимиты восстановления ({error})."
+            )));
+        }
         match self
             .recovery
             .save_checked(full, &self.recovery_sources)
@@ -110,6 +115,11 @@ impl Room {
                     .doc
                     .transact()
                     .encode_state_as_update_v1(&StateVector::default());
+                if let Err(error) = decode_text_update(&merged_full) {
+                    return Err(PersistError::Oversized(format!(
+                        "Объединённое состояние восстановления превышает допустимые структурные лимиты ({error})."
+                    )));
+                }
                 match self
                     .recovery
                     .save_checked(merged_full, &self.recovery_sources)
