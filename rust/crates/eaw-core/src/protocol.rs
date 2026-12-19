@@ -322,7 +322,7 @@ fn client_schema(msg_type: &str) -> Option<&'static [(&'static str, FieldSpec)]>
     }
 }
 
-fn json_safe_nonneg_int(value: &Value) -> Option<u64> {
+pub fn json_safe_nonneg_int(value: &Value) -> Option<u64> {
     let num = value.as_number()?;
     if let Some(u) = num.as_u64() {
         return (u <= MAX_SAFE_INTEGER).then_some(u);

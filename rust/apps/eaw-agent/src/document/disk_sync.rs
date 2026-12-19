@@ -205,6 +205,9 @@ impl Room {
         } else if changed && let Some(reg) = self.kind.regular_mut() {
             reg.sync.mark_external_disk_change();
         }
+        if changed {
+            self.pause_ready_clients_for_disk_sync();
+        }
         self.update_blocker();
         if !changed {
             if self.kind.is_disk_ready() {
@@ -615,6 +618,7 @@ impl Room {
                 self.send_all(&AgentToReview::ExternalConflictReset {
                     source: ConflictSource::Disk,
                 });
+                self.pause_ready_clients_for_disk_sync();
                 self.update_blocker();
             } else {
                 self.handle_disk_reverted_to_baseline(socket).await?;
@@ -710,6 +714,7 @@ impl Room {
                 }),
             };
         }
+        self.pause_ready_clients_for_disk_sync();
         self.update_blocker();
         if let Some(update) = update {
             self.publish_update(&update, None);
@@ -788,6 +793,7 @@ impl Room {
                 // Unmaterialised projection never landed: preserve `awaiting_projection = true`.
                 reg.sync.mark_external_disk_change();
             }
+            self.pause_ready_clients_for_disk_sync();
             self.update_blocker();
             self.request_disk_merge(socket, disk).await?;
             return Ok(());
@@ -862,6 +868,7 @@ impl Room {
                     // if the external edit is later reverted back to baseline.
                     reg.sync = DiskSyncState::external_conflict(true);
                 }
+                self.pause_ready_clients_for_disk_sync();
                 self.send_all(&AgentToReview::Error { message: error });
                 MaterialiseOutcome::ExternalChange
             }

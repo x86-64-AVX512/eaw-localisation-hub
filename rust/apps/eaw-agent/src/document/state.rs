@@ -129,6 +129,11 @@ pub(super) struct Client {
     pub(super) origin: String,
     pub(super) undo: UndoManager,
     pub(super) view: ClientViewState,
+    /// When a read-only ticket reader receives a synthetic baseline preview before the
+    /// live CRDT is seeded, retains that baseline text so an in-flight `replay()` or
+    /// preview-anchored `activate`/`cursor` arriving even AFTER a live seed is silently
+    /// absorbed rather than treated as an unauthorised edit or stale selection.
+    pub(super) synthetic_preview_base: Option<String>,
 }
 
 /// Disk reconciliation state machine for a `RoomKind::Regular` workspace document.
@@ -624,7 +629,7 @@ impl RoomPhase {
 
     /// Record a failed ambiguous-seed check; returns `Err(terminal_msg)` once
     /// `MAX_SEED_AMBIGUOUS_RETRIES` is reached (transitioning directly to `Terminal`).
-    pub(super) fn record_seed_ambiguous(&mut self) -> Result<u8, String> {
+    pub(super) fn record_seed_ambiguous(&mut self, is_ticket: bool) -> Result<u8, String> {
         let prev = match self {
             Self::Connecting {
                 seed_ambiguous_attempts,
@@ -635,8 +640,12 @@ impl RoomPhase {
         };
         let next = prev.saturating_add(1);
         if next >= MAX_SEED_AMBIGUOUS_RETRIES {
-            let msg = "Инициализация тикета не завершилась на сервере; закройте вкладку и откройте тикет повторно через минуту."
-                .to_owned();
+            let msg = if is_ticket {
+                "Инициализация тикета не завершилась на сервере; закройте вкладку и откройте тикет повторно через минуту."
+            } else {
+                "Инициализация документа на сервере не завершилась; сохраните файл и откройте документ повторно через минуту."
+            }
+            .to_owned();
             *self = Self::Terminal {
                 error: Some(msg.clone()),
             };
@@ -808,16 +817,16 @@ mod tests {
         assert!(!phase.is_terminal());
 
         // First two ambiguous-seed attempts enter AwaitingSeed and survive `begin_connect()`.
-        assert_eq!(phase.record_seed_ambiguous(), Ok(1));
+        assert_eq!(phase.record_seed_ambiguous(true), Ok(1));
         assert!(!phase.is_synced());
         assert!(!phase.is_terminal());
         phase.begin_connect();
-        assert_eq!(phase.record_seed_ambiguous(), Ok(2));
+        assert_eq!(phase.record_seed_ambiguous(true), Ok(2));
         phase.begin_connect();
 
         // Third attempt transitions directly to Terminal with an error message.
         let err = phase
-            .record_seed_ambiguous()
+            .record_seed_ambiguous(true)
             .expect_err("3rd attempt must become terminal");
         assert!(err.contains("Инициализация тикета не завершилась"));
         assert!(phase.is_terminal());

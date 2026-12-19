@@ -84,56 +84,78 @@ impl Room {
                 Ok(())
             }
             SaveOutcome::ChangedOnDisk => {
-                // Recovery file on disk changed since we loaded/saved it: merge the external
-                // update into our Doc before saving so no edits are overwritten.
+                // Recovery file on disk changed since we loaded/saved it: merge on a scratch
+                // `Doc`, validate structural limits, and atomically save BEFORE mutating
+                // `self.doc` or publishing any delta to attached Review tabs.
                 let loaded = self.recovery.read_all().await.map_err(PersistError::Io)?;
-                let before_sv = self.doc.transact().state_vector();
+                let (before_sv, current_full) = {
+                    let txn = self.doc.transact();
+                    (
+                        txn.state_vector(),
+                        txn.encode_state_as_update_v1(&StateVector::default()),
+                    )
+                };
+                let (scratch, _) = text_document();
+                let current_upd = decode_text_update(&current_full)
+                    .map_err(|e| PersistError::Io(e.to_string()))?;
+                scratch
+                    .transact_mut()
+                    .apply_update(current_upd)
+                    .map_err(|e| PersistError::Io(e.to_string()))?;
                 for bytes in &loaded.updates {
                     let update =
                         decode_text_update(bytes).map_err(|e| PersistError::Io(e.to_string()))?;
-                    self.doc
+                    scratch
                         .transact_mut()
                         .apply_update(update)
                         .map_err(|e| PersistError::Io(e.to_string()))?;
                 }
-                let merged_delta = self.doc.transact().encode_state_as_update_v1(&before_sv);
-                if merged_delta != [0, 0] {
-                    self.publish_update(&merged_delta, None);
-                }
-                for src in loaded.sources {
-                    if let Some(existing) = self
-                        .recovery_sources
-                        .iter_mut()
-                        .find(|item| item.path == src.path)
-                    {
-                        existing.digest = src.digest;
-                    } else {
-                        self.recovery_sources.push(src);
-                    }
-                }
-                let merged_full = self
-                    .doc
-                    .transact()
-                    .encode_state_as_update_v1(&StateVector::default());
+                let (merged_delta, merged_full) = {
+                    let txn = scratch.transact();
+                    (
+                        txn.encode_state_as_update_v1(&before_sv),
+                        txn.encode_state_as_update_v1(&StateVector::default()),
+                    )
+                };
                 if let Err(error) = decode_text_update(&merged_full) {
                     return Err(PersistError::Oversized(format!(
                         "Объединённое состояние восстановления превышает допустимые структурные лимиты ({error})."
                     )));
                 }
+                let mut merged_sources = self.recovery_sources.clone();
+                for src in loaded.sources {
+                    if let Some(existing) =
+                        merged_sources.iter_mut().find(|item| item.path == src.path)
+                    {
+                        existing.digest = src.digest;
+                    } else {
+                        merged_sources.push(src);
+                    }
+                }
                 match self
                     .recovery
-                    .save_checked(merged_full, &self.recovery_sources)
+                    .save_checked(merged_full, &merged_sources)
                     .await?
                 {
                     SaveOutcome::Saved(saved) => {
-                        if let Some(existing) = self
-                            .recovery_sources
-                            .iter_mut()
-                            .find(|src| src.path == saved.path)
+                        if let Some(existing) =
+                            merged_sources.iter_mut().find(|src| src.path == saved.path)
                         {
                             existing.digest = saved.digest;
                         } else {
-                            self.recovery_sources.push(saved);
+                            merged_sources.push(saved);
+                        }
+                        self.recovery_sources = merged_sources;
+                        for bytes in &loaded.updates {
+                            let update = decode_text_update(bytes)
+                                .map_err(|e| PersistError::Io(e.to_string()))?;
+                            self.doc
+                                .transact_mut()
+                                .apply_update(update)
+                                .map_err(|e| PersistError::Io(e.to_string()))?;
+                        }
+                        if merged_delta != [0, 0] {
+                            self.publish_update(&merged_delta, None);
                         }
                         self.pending_crdt = PendingCrdt::Recovery;
                         self.doc_corrupted = true;

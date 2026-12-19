@@ -2,6 +2,7 @@ use std::path::Path;
 
 use eaw_core::merge::SelectionChangeEntry;
 use eaw_core::merge::wire::MergeTextPatch;
+use eaw_core::protocol::json_safe_nonneg_int;
 use serde::de::{DeserializeOwned, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -160,6 +161,24 @@ pub(super) struct GitStatusPayload {
     pub(super) changed_files: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) conflicts: Vec<Map<String, Value>>,
+}
+
+impl GitStatusPayload {
+    pub(super) fn ui_status(&self) -> &'static str {
+        match self.status.as_str() {
+            "current" => "online",
+            "checking" => "git-checking",
+            "branch-outdated" => "git-branch-outdated",
+            "branch-deleted" => "git-branch-deleted",
+            "git-unavailable" => "git-unavailable",
+            "conflict" => "git-conflict",
+            _ => "git-file-outdated",
+        }
+    }
+
+    pub(super) fn is_writable(&self) -> bool {
+        matches!(self.status.as_str(), "current" | "branch-outdated")
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -757,12 +776,11 @@ impl ClientCommand {
                 update_base64: message["updateBase64"].as_str().map(str::to_owned),
             },
             Some("edit") => {
-                let position_byte = message["positionByte"]
-                    .as_u64()
+                let position_byte = json_safe_nonneg_int(&message["positionByte"])
                     .and_then(|v| usize::try_from(v).ok());
                 let delete_bytes = match message.get("deleteBytes") {
                     None => Some(0usize),
-                    Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()),
+                    Some(v) => json_safe_nonneg_int(v).and_then(|n| usize::try_from(n).ok()),
                 };
                 Self::Edit {
                     position_byte,
@@ -793,7 +811,7 @@ impl ClientCommand {
             Some("personalFileSelectionSet") => Self::PersonalFileSelectionSet {
                 revision: message["revision"].as_str().unwrap_or("").to_owned(),
                 change_id: message["changeId"].as_str().unwrap_or("").to_owned(),
-                include: message["include"] == 1,
+                include: json_safe_nonneg_int(&message["include"]) == Some(1),
             },
             Some("externalConflictResolve") if message["source"] == "disk" => {
                 Self::ExternalDiskConflictResolve {
@@ -1001,5 +1019,60 @@ mod tests {
         assert!(msg.get("subjectAuthorId").is_none());
         assert!(msg.get("sharedRevision").is_none());
         assert!(msg.get("gitBaseRevision").is_none());
+    }
+
+    #[test]
+    fn client_command_accepts_float_encoded_safe_integers_and_rejects_fractions() {
+        match super::ClientCommand::parse(json!({
+            "type": "edit",
+            "positionByte": 120.0,
+            "deleteBytes": 4.0,
+            "insertBase64": ""
+        })) {
+            super::ClientCommand::Edit {
+                position_byte,
+                delete_bytes,
+                ..
+            } => {
+                assert_eq!(position_byte, Some(120));
+                assert_eq!(delete_bytes, Some(4));
+            }
+            _ => panic!("expected Edit"),
+        }
+        match super::ClientCommand::parse(json!({
+            "type": "edit",
+            "positionByte": 120.5,
+            "insertBase64": ""
+        })) {
+            super::ClientCommand::Edit { position_byte, .. } => {
+                assert_eq!(position_byte, None);
+            }
+            _ => panic!("expected Edit"),
+        }
+        match super::ClientCommand::parse(json!({
+            "type": "personalFileSelectionSet",
+            "revision": "r1",
+            "changeId": "k1",
+            "include": 1.0
+        })) {
+            super::ClientCommand::PersonalFileSelectionSet { include, .. } => {
+                assert!(include);
+            }
+            _ => panic!("expected PersonalFileSelectionSet"),
+        }
+    }
+
+    #[test]
+    fn empty_git_status_object_is_neither_online_nor_writable() {
+        let git = super::GitStatusPayload::default();
+        assert_eq!(git.ui_status(), "git-file-outdated");
+        assert!(!git.is_writable());
+
+        let current = super::GitStatusPayload {
+            status: "current".into(),
+            ..Default::default()
+        };
+        assert_eq!(current.ui_status(), "online");
+        assert!(current.is_writable());
     }
 }

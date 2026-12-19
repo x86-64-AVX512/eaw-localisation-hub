@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use eaw_core::merge::localisation_selection_changes;
+use eaw_core::protocol::json_safe_nonneg_int;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use yrs::{Assoc, GetString, ReadTxn, Transact};
@@ -68,6 +69,17 @@ impl Room {
             }
             return Ok(());
         }
+        let sender_has_synthetic_preview = self.clients.iter().any(|client| {
+            client.reply.same_channel(&request.reply) && client.synthetic_preview_base.is_some()
+        });
+        let is_presence_control = matches!(
+            request.message["type"].as_str(),
+            Some("activate" | "cursor")
+        );
+        if is_presence_control && self.is_unseeded_ticket_reader() {
+            // Synthetic read-only preview anchors do not belong to the empty live `Doc`.
+            return Ok(());
+        }
         let control: Result<Option<OutboundControl>, String> = (|| {
             let txn = self.doc.transact();
             let source = self.text.get_string(&txn);
@@ -80,10 +92,15 @@ impl Room {
             )?;
             match request.message["type"].as_str() {
                 Some("activate" | "cursor") => {
-                    let position = request.message["positionByte"].as_u64().unwrap_or(0) as usize;
-                    let anchor = request.message["anchorByte"]
-                        .as_u64()
-                        .map_or(position, |byte| byte as usize);
+                    let position = json_safe_nonneg_int(&request.message["positionByte"])
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or("Некорректная позиция курсора.")?;
+                    let anchor = match request.message.get("anchorByte") {
+                        None => position,
+                        Some(v) => json_safe_nonneg_int(v)
+                            .and_then(|byte| usize::try_from(byte).ok())
+                            .ok_or("Некорректная позиция выделения.")?,
+                    };
                     Ok(Some(OutboundControl::Typed(Box::new(
                         AgentToHub::Presence {
                             client_id: self.presence_id.clone(),
@@ -118,7 +135,9 @@ impl Room {
                     },
                 )))),
                 Some("reservationDeleteAt") => {
-                    let caret = request.message["positionByte"].as_u64().unwrap_or(0) as usize;
+                    let caret = json_safe_nonneg_int(&request.message["positionByte"])
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or("Некорректная позиция курсора.")?;
                     let index = crate::document_actions::Utf16ByteIndex::new(&source);
                     let id = self
                         .reservations
@@ -165,6 +184,21 @@ impl Room {
                 .map(|opt| opt.map(OutboundControl::Raw)),
             }
         })();
+        if is_presence_control && sender_has_synthetic_preview && !self.hub.can_edit(&self.relative)
+        {
+            if control.is_err() {
+                // Suppress stale preview-anchored `activate`/`cursor` frames queued just before
+                // a live seed reset the reader's `Y.Doc`.
+                return Ok(());
+            }
+            if let Some(client) = self
+                .clients
+                .iter_mut()
+                .find(|client| client.reply.same_channel(&request.reply))
+            {
+                client.synthetic_preview_base = None;
+            }
+        }
         let request_id = request.message["requestId"]
             .as_str()
             .filter(|id| !id.is_empty());
@@ -260,6 +294,7 @@ impl Room {
                     pending_set,
                 };
             }
+            self.pause_ready_clients_for_disk_sync();
             self.update_blocker();
             self.request_projection(socket).await?;
         }
@@ -270,15 +305,7 @@ impl Room {
         &self,
         git: Option<&GitStatusPayload>,
     ) -> (String, Vec<AgentToReview>) {
-        let status = match git.map(|g| g.status.as_str()).filter(|s| !s.is_empty()) {
-            None | Some("current") => "online",
-            Some("checking") => "git-checking",
-            Some("branch-outdated") => "git-branch-outdated",
-            Some("branch-deleted") => "git-branch-deleted",
-            Some("git-unavailable") => "git-unavailable",
-            Some("conflict") => "git-conflict",
-            _ => "git-file-outdated",
-        };
+        let status = git.map_or("online", GitStatusPayload::ui_status);
         let status_msg = if let Some(git) = git {
             DocumentStatusMessage {
                 status: status.to_owned(),
@@ -588,6 +615,17 @@ impl Room {
                     record["endByte"] = json!(end);
                     record["keyCount"] = json!(item["initialKeys"].as_array().map_or(0, Vec::len));
                     record["status"] = json!(status);
+                    // Server anonymisation sets `assigneeId: null` / `createdById: null`;
+                    // `apps/review/src/agent-message.ts` requires string `assigneeId`.
+                    record["assigneeId"] = json!(item["assigneeId"].as_str().unwrap_or(""));
+                    if record.get("createdById").is_some_and(Value::is_null) {
+                        record["createdById"] = json!("");
+                    }
+                    if record.get("revision").is_some_and(Value::is_null)
+                        && let Some(obj) = record.as_object_mut()
+                    {
+                        obj.remove("revision");
+                    }
                     record
                 })
                 .collect();
@@ -630,6 +668,12 @@ impl Room {
                     .filter(|note| note["deleted"] != true)
                     .collect();
                 let last = messages.last().copied().unwrap_or(&Value::Null);
+                if fields.get("authorId").is_some_and(Value::is_null) {
+                    fields.insert("authorId".into(), json!(""));
+                }
+                if fields.get("decidedById").is_some_and(Value::is_null) {
+                    fields.insert("decidedById".into(), json!(""));
+                }
                 fields.insert("startByte".into(), json!(start));
                 fields.insert("endByte".into(), json!(end));
                 fields.insert("messageCount".into(), json!(messages.len()));
@@ -696,6 +740,15 @@ impl Room {
                     );
                     msg_fields.insert("messageId".into(), message["id"].clone());
                     msg_fields.insert("id".into(), item["id"].clone());
+                    msg_fields.insert(
+                        "authorId".into(),
+                        json!(message["authorId"].as_str().unwrap_or("")),
+                    );
+                    for opt_key in ["messageId", "editedAt", "revision", "mergeConflict"] {
+                        if msg_fields.get(opt_key).is_some_and(Value::is_null) {
+                            msg_fields.remove(opt_key);
+                        }
+                    }
                     msg_fields.insert(
                         "bodyBase64".into(),
                         json!(STANDARD.encode(message["body"].as_str().unwrap_or(""))),
@@ -777,7 +830,7 @@ impl Room {
         let (_, git_msgs) = self.build_git_status_messages(self.last_git_status.as_ref());
         batch.extend(git_msgs);
 
-        let (full_b64, always_reset) = self.encode_client_full_sync();
+        let (full_b64, always_reset, synthetic_preview_base) = self.encode_client_full_sync();
         let needs_reset = always_reset
             || self
                 .clients
@@ -827,6 +880,9 @@ impl Room {
                 .iter_mut()
                 .find(|client| client.reply.same_channel(reply))
             {
+                if synthetic_preview_base.is_some() {
+                    client.synthetic_preview_base = synthetic_preview_base;
+                }
                 client.view = if can_be_ready {
                     ClientViewState::Ready
                 } else {

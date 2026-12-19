@@ -88,6 +88,7 @@ struct Room {
     anchor_fingerprint: String,
     discussion_requests: HashMap<String, (mpsc::Sender<Value>, PathBuf, tokio::time::Instant)>,
     history: HistoryPayload,
+    disk_paused_clients: bool,
 }
 
 pub(crate) fn start(
@@ -146,6 +147,7 @@ pub(crate) fn start(
         anchor_fingerprint: String::new(),
         discussion_requests: HashMap::new(),
         history: HistoryPayload::default(),
+        disk_paused_clients: false,
         hub,
         id,
         relative,
@@ -282,6 +284,24 @@ impl Room {
         )));
     }
 
+    /// Demote any `Ready` Review tabs back to `Synced` and pause editing (`syncing`)
+    /// whenever `DiskSyncState` temporarily blocks writes (e.g. `AwaitingProjection` or
+    /// `ExternalConflict`), guaranteeing a subsequent `documentReady` + `replay()` once
+    /// disk reconciliation settles.
+    pub(super) fn pause_ready_clients_for_disk_sync(&mut self) {
+        if self.can_emit_document_ready() {
+            return;
+        }
+        let had_ready = self
+            .clients
+            .iter()
+            .any(|client| client.view == ClientViewState::Ready);
+        if had_ready {
+            self.disk_paused_clients = true;
+            self.status("syncing");
+        }
+    }
+
     fn can_emit_document_ready(&self) -> bool {
         let synced_ready = match &self.phase {
             RoomPhase::Synced { writable, .. } => *writable || self.kind.is_readonly_ticket(),
@@ -290,7 +310,7 @@ impl Room {
         synced_ready && self.pending_crdt.is_none() && self.kind.is_disk_ready()
     }
 
-    fn is_unseeded_ticket_reader(&self) -> bool {
+    pub(super) fn is_unseeded_ticket_reader(&self) -> bool {
         self.kind.ticket().is_some_and(|t| {
             t.writable && !t.initialised && t.baseline.as_deref().is_some_and(|b| !b.is_empty())
         }) && !self.hub.can_edit(&self.relative)
@@ -298,7 +318,7 @@ impl Room {
             && self.text.get_string(&self.doc.transact()).is_empty()
     }
 
-    fn encode_client_full_sync(&self) -> (String, bool) {
+    pub(super) fn encode_client_full_sync(&self) -> (String, bool, Option<String>) {
         if self.is_unseeded_ticket_reader()
             && let Some(base) = self.kind.baseline()
         {
@@ -308,7 +328,7 @@ impl Room {
                 preview_text.insert(&mut txn, 0, base);
                 txn.encode_state_as_update_v1(&StateVector::default())
             };
-            return (STANDARD.encode(bytes), true);
+            return (STANDARD.encode(bytes), true, Some(base.to_owned()));
         }
         let update = self
             .doc
@@ -316,12 +336,23 @@ impl Room {
             .encode_state_as_update_v1(&StateVector::default());
         let always_reset = self.kind.is_readonly_ticket()
             || (self.kind.is_ticket() && !self.hub.can_edit(&self.relative));
-        (STANDARD.encode(update), always_reset)
+        (STANDARD.encode(update), always_reset, None)
     }
 
     fn publish_document(&mut self) {
         self.clients.retain(|client| !client.reply.is_closed());
         let can_be_ready = self.can_emit_document_ready();
+        if can_be_ready && self.disk_paused_clients {
+            self.disk_paused_clients = false;
+            if self
+                .last_git_status
+                .as_ref()
+                .is_some_and(|g| g.ui_status() == "git-branch-outdated")
+            {
+                let git_snapshot = self.last_git_status.clone();
+                self.publish_git_status(git_snapshot.as_ref());
+            }
+        }
         let full = self
             .clients
             .iter()
@@ -329,7 +360,7 @@ impl Room {
             .then(|| self.encode_client_full_sync());
         for client in &mut self.clients {
             if let ClientViewState::PendingSync { force_reset } = client.view
-                && let Some((full_b64, always_reset)) = &full
+                && let Some((full_b64, always_reset, synthetic_preview_base)) = &full
             {
                 let sync_msg = AgentToReview::DocumentSync {
                     document_id: self.id.clone(),
@@ -341,6 +372,9 @@ impl Room {
                     .try_send(sync_msg.to_value(&client.path))
                     .is_ok()
                 {
+                    if synthetic_preview_base.is_some() {
+                        client.synthetic_preview_base = synthetic_preview_base.clone();
+                    }
                     client.view = ClientViewState::Synced;
                 }
             }
@@ -459,6 +493,15 @@ impl Room {
             {
                 break;
             }
+            let head = self.hub.head();
+            if head != self.head {
+                self.head = head;
+                if let Some(reg) = self.kind.regular_mut() {
+                    reg.sync.reset_for_reconnect();
+                    let _ = self.reset_disk_baseline().await;
+                }
+                retry = Duration::from_millis(500);
+            }
             if self.kind.is_ticket()
                 && let Err(error) = self.reset_disk_baseline().await
             {
@@ -501,6 +544,7 @@ impl Room {
                 break;
             }
             self.phase.begin_connect();
+            self.disk_paused_clients = false;
             for client in &mut self.clients {
                 client.view.request_resync(false);
             }
@@ -542,13 +586,7 @@ impl Room {
             {
                 break;
             }
-            let head = self.hub.head();
-            if head != self.head {
-                self.head = head;
-                if let Some(reg) = self.kind.regular_mut() {
-                    reg.sync.reset_for_reconnect();
-                    let _ = self.reset_disk_baseline().await;
-                }
+            if self.hub.head() != self.head {
                 retry = Duration::from_millis(500);
                 continue;
             }
@@ -960,6 +998,7 @@ impl Room {
             .find(|client| client.reply.same_channel(&reply))
         {
             existing.path = path;
+            existing.synthetic_preview_base = None;
             existing.view.reattach();
             return;
         }
@@ -976,6 +1015,7 @@ impl Room {
             origin,
             undo,
             view: ClientViewState::PendingSync { force_reset: false },
+            synthetic_preview_base: None,
         });
     }
 
@@ -1119,8 +1159,17 @@ impl Room {
                     if bytes == [0, 0] {
                         return Ok(());
                     }
-                    if self.is_unseeded_ticket_reader()
-                        && let Some(base) = self.kind.baseline()
+                    let synthetic_preview_base = if self.is_unseeded_ticket_reader() {
+                        self.kind.baseline().map(str::to_owned)
+                    } else if !self.hub.can_edit(&self.relative) {
+                        self.clients
+                            .iter()
+                            .find(|c| c.reply.same_channel(&reply))
+                            .and_then(|c| c.synthetic_preview_base.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(base) = synthetic_preview_base
                         && let Ok(upd) = decode_text_update(&bytes)
                     {
                         let (scratch_doc, scratch_text) = text_document();
@@ -1128,7 +1177,7 @@ impl Room {
                             && scratch_text.get_string(&scratch_doc.transact()) == base
                         {
                             // Ignore Review's automatic `replay()` of the synthetic read-only
-                            // baseline preview (even for files above the 8 MiB diff limit).
+                            // baseline preview (both before and immediately after a live seed).
                             return Ok(());
                         }
                     }
@@ -1194,6 +1243,7 @@ impl Room {
                     }
                 };
                 if can_write_now().is_none() {
+                    self.pause_ready_clients_for_disk_sync();
                     Self::send_to_reply(
                         &reply,
                         &path,
@@ -1206,6 +1256,7 @@ impl Room {
                 let permit = self.hub.checkout_gate().document_write().await;
                 let attached = permit.as_ref().and_then(|_| can_write_now());
                 let Some(client_index) = attached else {
+                    self.pause_ready_clients_for_disk_sync();
                     Self::send_to_reply(
                         &reply,
                         &path,
@@ -1497,11 +1548,7 @@ impl Room {
             } if !self.is_client_desynced(&reply)
                 && self.phase.is_writable()
                 && !self.pending_crdt.is_recovery()
-                && self.kind.regular().is_some_and(|reg| {
-                    !reg.sync.is_disk_changed()
-                        && !reg.sync.is_awaiting_projection()
-                        && reg.sync.pending_set().is_none()
-                })
+                && self.kind.regular().is_some_and(|reg| reg.sync.is_ready())
                 && self.hub.can_edit(&self.relative) =>
             {
                 let shared = self.text.get_string(&self.doc.transact());
@@ -1541,6 +1588,7 @@ impl Room {
                         }),
                     };
                 }
+                self.pause_ready_clients_for_disk_sync();
                 self.update_blocker();
                 send_hub(
                     socket,
@@ -1587,6 +1635,7 @@ impl Room {
                     self.send_all(&AgentToReview::ExternalConflictReset {
                         source: ConflictSource::Disk,
                     });
+                    self.pause_ready_clients_for_disk_sync();
                     self.request_disk_merge(socket, disk).await?;
                     return Ok(());
                 }
@@ -1913,10 +1962,9 @@ impl Room {
                 let next_writable = if let Some(t) = self.kind.ticket() {
                     t.writable
                 } else {
-                    matches!(
-                        self.last_git_status.as_ref().map(|g| g.status.as_str()),
-                        None | Some("" | "current" | "branch-outdated"),
-                    )
+                    self.last_git_status
+                        .as_ref()
+                        .is_none_or(GitStatusPayload::is_writable)
                 };
                 let next_can_seed = if self.kind.is_readonly_ticket() {
                     false
@@ -1993,29 +2041,40 @@ impl Room {
                     self.pending_crdt = PendingCrdt::None;
                     self.hub.clear_pending_seed(self.revision, &self.id);
                 }
-                // Guard against opening an unseeded writable ticket whose earlier client claimed
+                // Guard against opening an unseeded room whose earlier client claimed
                 // `seedClaimed = true` on the server and failed before delivering any CRDT ops:
-                // an intentionally emptied ticket still has a non-empty `server_image` StateVector.
-                // Readers (`!can_edit`) on an uninitialised draft ticket (`!ticket_initialised`)
-                // view the read-only baseline snapshot instead of entering `AwaitingSeed`.
+                // an intentionally emptied document still has a non-empty `server_image` StateVector.
+                // Applies both to writable tickets and to regular rooms without canonical Git
+                // (so an empty server projection can never overwrite a clean non-empty working file).
                 let expected_non_empty = self.kind.baseline().is_some_and(|b| !b.is_empty())
                     || self.kind.git_base().is_some_and(|b| !b.is_empty());
-                if let Some(t) = self.kind.ticket()
-                    && t.writable
-                    && (self.hub.can_edit(&self.relative) || t.initialised)
+                let ticket_seed_ambiguous = self.kind.ticket().is_some_and(|t| {
+                    t.writable && (self.hub.can_edit(&self.relative) || t.initialised)
+                }) && expected_non_empty;
+                let regular_seed_ambiguous = self.last_git_status.is_none()
+                    && next_writable
+                    && self.hub.can_edit(&self.relative)
+                    && self.kind.regular().is_some_and(|reg| {
+                        !reg.git_mode
+                            && !reg.sync.is_disk_changed()
+                            && reg.baseline.as_deref().is_some_and(|b| !b.is_empty())
+                    });
+                if (ticket_seed_ambiguous || regular_seed_ambiguous)
                     && self.pending_crdt.is_none()
                     && !next_can_seed
                     && self.server_image.is_empty()
                     && self.text.get_string(&self.doc.transact()).is_empty()
-                    && expected_non_empty
                 {
-                    match self.phase.record_seed_ambiguous() {
+                    let is_ticket = self.kind.is_ticket();
+                    match self.phase.record_seed_ambiguous(is_ticket) {
                         Ok(_) => {
                             self.update_blocker();
-                            return Err(
+                            let msg = if is_ticket {
                                 "Инициализация тикета ещё не завершена другим клиентом; ожидание базового снимка."
-                                    .into(),
-                            );
+                            } else {
+                                "Инициализация документа ещё не завершена другим клиентом; ожидание базового содержимого."
+                            };
+                            return Err(msg.into());
                         }
                         Err(msg) => {
                             self.fail_terminal(msg);
@@ -2048,7 +2107,7 @@ impl Room {
                 self.request_projection(socket).await?;
             }
             HubMessage::GitStatus(git) => {
-                let next_writable = matches!(git.status.as_str(), "current" | "branch-outdated");
+                let next_writable = git.is_writable();
                 self.last_git_status = Some(*git);
                 let prev_writable = self.phase.set_writable(next_writable);
                 self.resume_pending_if_writable(socket).await?;
@@ -2318,17 +2377,29 @@ impl Room {
                                 }
                             }
                         }
-                        if pending.from_disk_merge
-                            && let Some(reg) = self.kind.regular_mut()
-                        {
-                            reg.sync.enter_external_conflict();
+                        if pending.from_disk_merge {
+                            if let Some(reg) = self.kind.regular_mut() {
+                                reg.sync.enter_external_conflict();
+                            }
+                            self.pause_ready_clients_for_disk_sync();
+                        } else {
+                            self.send_all(&AgentToReview::Notice {
+                                message: "Неподтверждённый выбор локальных ключей отменён: рабочий файл или документ изменились во время переподключения. Повторите выбор после согласования."
+                                    .into(),
+                            });
                         }
-                    } else if pending.from_disk_merge
-                        && let Some(reg) = self.kind.regular_mut()
-                    {
+                    } else if pending.from_disk_merge {
                         // Another session independently changed the personal projection;
                         // do not overwrite it with our stale pending choice.
-                        reg.sync.enter_external_conflict();
+                        if let Some(reg) = self.kind.regular_mut() {
+                            reg.sync.enter_external_conflict();
+                        }
+                        self.pause_ready_clients_for_disk_sync();
+                    } else {
+                        self.send_all(&AgentToReview::Notice {
+                            message: "Неподтверждённый выбор локальных ключей отменён: персональная проекция изменилась в другой сессии. Повторите выбор при необходимости."
+                                .into(),
+                        });
                     }
                 }
                 let (has_git_conflicts, text, disk_handle, has_baseline) = {
@@ -2356,6 +2427,7 @@ impl Room {
                     )
                 };
                 if has_git_conflicts {
+                    self.pause_ready_clients_for_disk_sync();
                     self.publish_variants();
                     self.update_blocker();
                     if rerun {
@@ -2395,6 +2467,7 @@ impl Room {
                         if let Some(reg) = self.kind.regular_mut() {
                             reg.sync.enter_external_conflict();
                         }
+                        self.pause_ready_clients_for_disk_sync();
                         self.publish_variants();
                         self.update_blocker();
                         self.request_disk_merge(socket, disk).await?;
@@ -2455,6 +2528,7 @@ impl Room {
                         if let Some(reg) = self.kind.regular_mut() {
                             reg.sync.enter_external_conflict();
                         }
+                        self.pause_ready_clients_for_disk_sync();
                         self.publish_variants();
                         self.update_blocker();
                         self.request_disk_merge(socket, disk).await?;
@@ -2701,6 +2775,7 @@ mod tests {
             anchor_fingerprint: String::new(),
             discussion_requests: HashMap::new(),
             history: HistoryPayload::default(),
+            disk_paused_clients: false,
             hub,
             id: "main:localisation/russian/test_l_russian.yml".into(),
             relative: "localisation/russian/test_l_russian.yml".into(),
