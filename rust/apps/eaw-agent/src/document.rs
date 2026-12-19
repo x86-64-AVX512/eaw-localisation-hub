@@ -177,6 +177,7 @@ struct Room {
     baseline: Option<String>,
     saved_base: bool,
     ticket_writable: bool,
+    ticket_initialised: bool,
     git_base: Option<String>,
     git_mode: bool,
     clients: Vec<Client>,
@@ -301,6 +302,7 @@ pub(crate) fn start(
         baseline: None,
         saved_base: false,
         ticket_writable: true,
+        ticket_initialised: false,
         git_base: None,
         git_mode: false,
         clients: Vec::new(),
@@ -494,6 +496,38 @@ impl Room {
             && !self.awaiting_projection
     }
 
+    fn is_unseeded_ticket_reader(&self) -> bool {
+        self.ticket
+            && self.ticket_writable
+            && !self.ticket_initialised
+            && !self.hub.can_edit(&self.relative)
+            && self.server_image.is_empty()
+            && self.text.get_string(&self.doc.transact()).is_empty()
+            && self.baseline.as_deref().is_some_and(|b| !b.is_empty())
+    }
+
+    fn encode_client_full_sync(&self) -> (String, bool) {
+        if self.is_unseeded_ticket_reader()
+            && let Some(base) = &self.baseline
+        {
+            let (preview_doc, preview_text) = text_document();
+            let bytes = {
+                let mut txn = preview_doc.transact_mut();
+                preview_text.insert(&mut txn, 0, base);
+                txn.encode_state_as_update_v1(&StateVector::default())
+            };
+            return (STANDARD.encode(bytes), true);
+        }
+        let update = self
+            .doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        (
+            STANDARD.encode(update),
+            self.ticket && !self.ticket_writable,
+        )
+    }
+
     fn publish_document(&mut self) {
         self.clients.retain(|client| !client.reply.is_closed());
         let can_be_ready = self.can_emit_document_ready();
@@ -501,24 +535,18 @@ impl Room {
             .clients
             .iter()
             .any(|client| !client.desynced && !client.view_initialized)
-            .then(|| {
-                let update = self
-                    .doc
-                    .transact()
-                    .encode_state_as_update_v1(&StateVector::default());
-                STANDARD.encode(update)
-            });
+            .then(|| self.encode_client_full_sync());
         for client in &mut self.clients {
             if client.desynced {
                 continue;
             }
             if !client.view_initialized
-                && let Some(full) = &full
+                && let Some((full_b64, always_reset)) = &full
             {
                 let mut sync_msg = json!({
-                    "type": "documentSync", "path": client.path, "documentId": self.id, "updateBase64": full,
+                    "type": "documentSync", "path": client.path, "documentId": self.id, "updateBase64": full_b64,
                 });
-                if client.force_reset_sync || (self.ticket && !self.ticket_writable) {
+                if client.force_reset_sync || *always_reset {
                     sync_msg["reset"] = json!(true);
                 }
                 if client.reply.try_send(sync_msg).is_ok() {
@@ -581,6 +609,7 @@ impl Room {
             } else {
                 true
             };
+            self.ticket_initialised = snapshot["ticketInitialised"] == true;
             self.baseline = snapshot["text"].as_str().map(normalise_line_endings);
             self.git_base = snapshot["gitBase"].as_str().map(normalise_line_endings);
             return Ok(());
@@ -911,16 +940,20 @@ impl Room {
                     match frame.map_err(|error| error.to_string())? {
                         Message::Binary(bytes) => {
                             let incoming_len = bytes.len();
+                            let was_unseeded_reader = self.is_unseeded_ticket_reader();
+                            let update_has_ops;
                             {
                                 let update = decode_text_update(&bytes).map_err(|error| error.to_string())?;
+                                let sv = update.state_vector();
+                                update_has_ops = !sv.is_empty();
                                 if !self.synced {
                                     if self.ticket && self.shared_pending {
                                         self.confirmed_server_updates.push(bytes.to_vec());
                                     }
-                                    self.server_image.merge(update.state_vector());
                                     self.server_state_bytes =
                                         self.server_state_bytes.saturating_add(incoming_len);
                                 }
+                                self.server_image.merge(sv);
                                 if let Err(error) = self.doc.transact_mut().apply_update(update) {
                                     self.doc_corrupted = true;
                                     return Err(error.to_string());
@@ -940,8 +973,19 @@ impl Room {
                                     self.server_state_bytes =
                                         self.server_state_bytes.saturating_add(incoming_len);
                                 }
-                                self.publish_update(&bytes, None);
-                                self.publish_document();
+                                if was_unseeded_reader && update_has_ops {
+                                    // Transition seamlessly from local baseline preview to the
+                                    // authoritative server CRDT via `reset: true`.
+                                    self.ticket_initialised = true;
+                                    for client in &mut self.clients {
+                                        client.view_initialized = false;
+                                        client.force_reset_sync = true;
+                                    }
+                                    self.publish_document();
+                                } else {
+                                    self.publish_update(&bytes, None);
+                                    self.publish_document();
+                                }
                                 self.republish_anchored_collaboration().await;
                                 self.publish_presence();
                                 self.trigger_projection_refresh(socket).await?;
@@ -1813,7 +1857,7 @@ impl Room {
     ) -> Result<(), String> {
         let is_read_only_control = matches!(
             request.message["type"].as_str(),
-            Some("historyVersion" | "cursor" | "activate" | "deactivate")
+            Some("historyRequest" | "cursor" | "activate" | "deactivate")
         );
         if !self.synced
             || !self.clients.iter().any(|client| {
@@ -1822,11 +1866,28 @@ impl Room {
             })
         {
             if !is_read_only_control && self.is_client_desynced(&request.reply) {
-                let _ = request.reply.try_send(json!({
-                    "type": "error",
-                    "path": request.path,
-                    "message": "Вкладка рассинхронизирована после отклонённой правки; сохраните черновик и перезагрузите вкладку.",
-                }));
+                let message = "Вкладка рассинхронизирована после отклонённой правки; сохраните черновик и перезагрузите вкладку.";
+                let request_id = request.message["requestId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty());
+                let response = if let Some(id) = request_id {
+                    let is_reservation = request.message["type"] == "reservationUpdate";
+                    json!({
+                        "type": if is_reservation { "reservationUpdateResult" } else { "discussionResult" },
+                        "path": request.path,
+                        "requestId": id,
+                        "id": request.message["id"],
+                        "status": "error",
+                        "message": message,
+                    })
+                } else {
+                    json!({
+                        "type": "error",
+                        "path": request.path,
+                        "message": message,
+                    })
+                };
+                let _ = request.reply.try_send(response);
             }
             return Ok(());
         }
@@ -2164,6 +2225,7 @@ impl Room {
             || !self.synced
             || !self.writable
             || self.shared_pending
+            || self.pending_seed_text.is_some()
             || self
                 .pending_projection
                 .as_ref()
@@ -2293,15 +2355,21 @@ impl Room {
             return Ok(());
         }
         if self.pending_seed_text.is_some()
-            && !self.text.get_string(&self.doc.transact()).is_empty()
+            && (!self.server_image.is_empty()
+                || !self.text.get_string(&self.doc.transact()).is_empty()
+                || (!self.ticket
+                    && (self.disk_changed
+                        || self.baseline.as_deref() != self.pending_seed_text.as_deref())))
         {
-            // Another peer already populated the document while we reconnected.
+            // Another peer already initialised the document (even if it was later emptied),
+            // or a regular document's local baseline/disk changed before retry.
             self.pending_seed_text = None;
             self.hub.clear_pending_seed(self.revision, &self.id);
         }
         if (self.can_seed || self.pending_seed_text.is_some())
             && !self.disk_changed
             && self.hub.can_edit(&self.relative)
+            && self.server_image.is_empty()
             && self.text.get_string(&self.doc.transact()).is_empty()
             && let Some(base) = self
                 .pending_seed_text
@@ -2309,12 +2377,11 @@ impl Room {
                 .or_else(|| self.baseline.clone())
             && !base.is_empty()
         {
-            // Pin unfinished ticket seed intent BEFORE awaiting CheckoutGate so a checkout
-            // flip while waiting cannot drop `canSeed` and publish an empty `documentReady`.
-            if self.ticket {
-                self.pending_seed_text = Some(base.clone());
-                self.hub.record_pending_seed(self.revision, &self.id, &base);
-            }
+            // Pin unfinished seed intent BEFORE awaiting CheckoutGate for both tickets and
+            // regular documents so a transient checkout flip cannot lose `canSeed` and let
+            // an empty projection overwrite the working file.
+            self.pending_seed_text = Some(base.clone());
+            self.hub.record_pending_seed(self.revision, &self.id, &base);
             if let Some(permit) = self.hub.checkout_gate().document_write().await
                 && self.hub.can_edit(&self.relative)
             {
@@ -2564,13 +2631,22 @@ impl Room {
                     }
                 }
                 self.confirmed_server_updates.clear();
+                if self.pending_seed_text.is_some() && !self.server_image.is_empty() {
+                    // Server already has CRDT history (including an intentionally emptied doc);
+                    // never re-seed over it.
+                    self.pending_seed_text = None;
+                    self.hub.clear_pending_seed(self.revision, &self.id);
+                }
                 // Guard against opening an unseeded writable ticket whose earlier client claimed
                 // `seedClaimed = true` on the server and failed before delivering any CRDT ops:
                 // an intentionally emptied ticket still has a non-empty `server_image` StateVector.
+                // Readers (`!can_edit`) on an uninitialised draft ticket (`!ticket_initialised`)
+                // view the read-only baseline snapshot instead of triggering `seed_ambiguous`.
                 let expected_non_empty = self.baseline.as_deref().is_some_and(|b| !b.is_empty())
                     || self.git_base.as_deref().is_some_and(|b| !b.is_empty());
                 if self.ticket
                     && self.ticket_writable
+                    && (self.hub.can_edit(&self.relative) || self.ticket_initialised)
                     && !self.shared_pending
                     && !self.can_seed
                     && self.pending_seed_text.is_none()
@@ -3060,13 +3136,13 @@ impl Room {
         let _ = scratch.get_or_insert_text("content");
         let base = decode_text_update(&current_state).map_err(|error| {
             (
-                false,
+                true,
                 format!("Не удалось проверить CRDT-состояние: {error}"),
             )
         })?;
         scratch.transact_mut().apply_update(base).map_err(|error| {
             (
-                false,
+                true,
                 format!("Не удалось проверить CRDT-состояние: {error}"),
             )
         })?;
@@ -3111,6 +3187,14 @@ impl Room {
                 true,
                 "Полное состояние документа превышает допустимый лимит восстановления (12 МиБ); сохраните черновик и перезагрузите вкладку."
                     .into(),
+            ));
+        }
+        if let Err(error) = decode_text_update(&resulting_full) {
+            return Err((
+                true,
+                format!(
+                    "Полное состояние документа превышает допустимые структурные лимиты восстановления ({error}); сохраните черновик и перезагрузите вкладку."
+                ),
             ));
         }
         Ok(Some(diff))
@@ -3192,6 +3276,11 @@ impl Room {
                 "Полное состояние документа превышает допустимый лимит восстановления (12 МиБ)."
                     .into(),
             );
+        }
+        if let Err(error) = decode_text_update(&full) {
+            return Err(format!(
+                "Полное состояние документа превышает допустимые структурные лимиты восстановления ({error})."
+            ));
         }
         Ok(())
     }
@@ -3635,11 +3724,8 @@ impl Room {
         let (_, git_msgs) = self.build_git_status_messages(&self.last_git_status);
         batch.extend(git_msgs);
 
-        let full_update = self
-            .doc
-            .transact()
-            .encode_state_as_update_v1(&StateVector::default());
-        let needs_reset = (self.ticket && !self.ticket_writable)
+        let (full_b64, always_reset) = self.encode_client_full_sync();
+        let needs_reset = always_reset
             || self
                 .clients
                 .iter()
@@ -3647,7 +3733,7 @@ impl Room {
         let mut sync_msg = json!({
             "type": "documentSync",
             "documentId": self.id,
-            "updateBase64": STANDARD.encode(full_update),
+            "updateBase64": full_b64,
         });
         if needs_reset {
             sync_msg["reset"] = json!(true);
@@ -4436,6 +4522,7 @@ mod tests {
             baseline: None,
             saved_base: false,
             ticket_writable: true,
+            ticket_initialised: false,
             git_base: None,
             git_mode: false,
             clients: Vec::new(),

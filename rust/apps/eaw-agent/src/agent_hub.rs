@@ -538,10 +538,14 @@ impl AgentHub {
     pub fn reject_session(&self) {
         let mut state = self.0.state.lock().expect("hub state");
         state.pending_seeds.clear();
-        if state.identity.take().is_some() {
-            state.rooms.clear();
-            state.clients.clear();
-            state.revision = state.revision.wrapping_add(1);
+        let had_identity = state.identity.take().is_some();
+        state.rooms.clear();
+        state.clients.clear();
+        // Always bump `revision` even when `identity` was already cleared (e.g., while
+        // `refresh_account()` is running async recovery migration) so no late publication
+        // can restore a revoked session.
+        state.revision = state.revision.wrapping_add(1);
+        if had_identity {
             self.0
                 .lifecycle
                 .send_modify(|rev| *rev = rev.wrapping_add(1));
@@ -557,10 +561,11 @@ impl AgentHub {
             return;
         }
         state.pending_seeds.clear();
-        if state.identity.take().is_some() {
-            state.rooms.clear();
-            state.clients.clear();
-            state.revision = state.revision.wrapping_add(1);
+        let had_identity = state.identity.take().is_some();
+        state.rooms.clear();
+        state.clients.clear();
+        state.revision = state.revision.wrapping_add(1);
+        if had_identity {
             self.0
                 .lifecycle
                 .send_modify(|rev| *rev = rev.wrapping_add(1));
@@ -568,6 +573,30 @@ impl AgentHub {
                 .access_lost
                 .send_modify(|rev| *rev = rev.wrapping_add(1));
         }
+    }
+
+    fn reject_session_if_token(&self, used_token: &str) -> bool {
+        if used_token.is_empty() {
+            return false;
+        }
+        let mut state = self.0.state.lock().expect("hub state");
+        if state.token.as_str() != used_token {
+            return false;
+        }
+        state.pending_seeds.clear();
+        let had_identity = state.identity.take().is_some();
+        state.rooms.clear();
+        state.clients.clear();
+        state.revision = state.revision.wrapping_add(1);
+        if had_identity {
+            self.0
+                .lifecycle
+                .send_modify(|rev| *rev = rev.wrapping_add(1));
+            self.0
+                .access_lost
+                .send_modify(|rev| *rev = rev.wrapping_add(1));
+        }
+        true
     }
 
     /// Re-reads the stored Windows Credential Manager token (when enabled), invalidates
@@ -613,7 +642,7 @@ impl AgentHub {
             self.reject_session();
             return Err((false, crate::session::REVIEW_LOGIN_REQUIRED.into()));
         }
-        self.refresh_account().await.map_err(|e| (false, e))
+        self.refresh_account_locked().await.map_err(|e| (false, e))
     }
 
     pub async fn reload_review_credential(&self) -> Result<(), String> {
@@ -642,6 +671,11 @@ impl AgentHub {
     }
 
     pub async fn refresh_account(&self) -> Result<(), String> {
+        let _reload = self.0.reload_lock.lock().await;
+        self.refresh_account_locked().await
+    }
+
+    async fn refresh_account_locked(&self) -> Result<(), String> {
         let (revision, used_token) = {
             let state = self.0.state.lock().expect("hub state");
             (state.revision, state.token.clone())
@@ -778,25 +812,34 @@ impl AgentHub {
             },
         )
         .await;
-        if expected_revision != self.revision() {
-            return Err("Сессия Hub изменилась.".into());
-        }
-        result.map_err(|error| {
-            if matches!(
-                error.code.as_deref(),
-                Some(
-                    "token_required"
-                        | "invalid_session"
-                        | "expired_session"
-                        | "account_disabled"
-                        | "temporary_password_change_required"
-                )
-            ) || (route == "/api/auth/me" && matches!(error.status, Some(401 | 403)))
-            {
-                self.reject_session_if_revision(expected_revision);
+        match result {
+            Ok(value) => {
+                if expected_revision != self.revision() {
+                    return Err("Сессия Hub изменилась.".into());
+                }
+                Ok(value)
             }
-            error.message
-        })
+            Err(error) => {
+                let is_revocation_err = matches!(
+                    error.code.as_deref(),
+                    Some(
+                        "token_required"
+                            | "invalid_session"
+                            | "expired_session"
+                            | "account_disabled"
+                            | "temporary_password_change_required"
+                    )
+                ) || (route == "/api/auth/me"
+                    && matches!(error.status, Some(401 | 403)));
+                if is_revocation_err && self.reject_session_if_token(token.as_str()) {
+                    return Err(error.message);
+                }
+                if expected_revision != self.revision() {
+                    return Err("Сессия Hub изменилась.".into());
+                }
+                Err(error.message)
+            }
+        }
     }
 
     pub(crate) async fn git_text(&self, commit: &str, relative: &str) -> Result<String, String> {
@@ -846,7 +889,8 @@ impl AgentHub {
             .as_array()
             .and_then(|files| files.iter().find(|file| file["path"] == relative))
             .ok_or("Файл тикета не найден на сервере.")?;
-        let text = if file["ticketInitialised"] == true {
+        let ticket_initialised = file["ticketInitialised"] == true;
+        let text = if ticket_initialised {
             let bytes = STANDARD
                 .decode(
                     file["ticketTextBase64"]
@@ -859,7 +903,12 @@ impl AgentHub {
         } else {
             base.clone()
         };
-        Ok(json!({"ticket": ticket, "text": text, "gitBase": base}))
+        Ok(json!({
+            "ticket": ticket,
+            "text": text,
+            "gitBase": base,
+            "ticketInitialised": ticket_initialised,
+        }))
     }
 
     pub async fn close(&self) {
@@ -1159,6 +1208,7 @@ impl ReviewHubBackend for AgentHub {
             if roles_changed {
                 state.revision = state.revision.wrapping_add(1);
                 state.rooms.clear();
+                state.pending_seeds.clear();
                 self.0
                     .lifecycle
                     .send_modify(|rev| *rev = rev.wrapping_add(1));
