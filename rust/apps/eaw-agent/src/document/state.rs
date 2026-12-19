@@ -437,6 +437,186 @@ pub(super) struct FlushPending {
     pub(super) ambiguous_error: bool,
 }
 
+/// Durable CRDT work that must survive WebSocket disconnects/reconnects.
+///
+/// Replaces the two loose fields (`shared_pending: bool`, `pending_seed_text: Option<String>`),
+/// enforcing that an initial seed and persisted recovery edits are mutually exclusive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PendingCrdt {
+    None,
+    /// Unfinished initial seed pinned before `CheckoutGate` / across transient I/O errors.
+    Seed(String),
+    /// Unconfirmed local CRDT edits saved in recovery and awaiting `sync-flushed`.
+    Recovery,
+}
+
+impl PendingCrdt {
+    pub(super) fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub(super) fn is_recovery(&self) -> bool {
+        matches!(self, Self::Recovery)
+    }
+
+    pub(super) fn seed_text(&self) -> Option<&str> {
+        match self {
+            Self::Seed(text) => Some(text.as_str()),
+            Self::None | Self::Recovery => None,
+        }
+    }
+}
+
+/// Explicit connection and protocol lifecycle of a document `Room`.
+///
+/// Replaces nine loose fields (`synced`, `writable`, `terminal`, `terminal_error`,
+/// `seed_ambiguous`, `seed_ambiguous_attempts`, `flush`, `confirmed_server_updates`,
+/// `can_seed`) so impossible combinations cannot be represented:
+/// - `flush`, `writable`, and `can_seed` exist ONLY while `Synced`;
+/// - `confirmed_server_updates` exists ONLY while `Connecting` (pre-`synced`);
+/// - `AwaitingSeed` and `Terminal` can never emit `documentReady` or accept edits.
+pub(super) enum RoomPhase {
+    /// Disconnected or awaiting the server `synced` handshake.
+    Connecting {
+        confirmed_server_updates: Vec<Vec<u8>>,
+        seed_ambiguous_attempts: u8,
+    },
+    /// Writable ticket whose server CRDT is empty with `canSeed=false`; waiting for
+    /// another peer's seed to arrive across bounded reconnect attempts.
+    AwaitingSeed { attempts: u8 },
+    /// Live `synced` session on the current WebSocket.
+    Synced {
+        writable: bool,
+        can_seed: bool,
+        flush: Option<FlushPending>,
+    },
+    /// Permanently closed (merged branch, deleted ticket, quarantine, or exhausted seed).
+    Terminal { error: Option<String> },
+}
+
+impl RoomPhase {
+    pub(super) fn connecting() -> Self {
+        Self::Connecting {
+            confirmed_server_updates: Vec::new(),
+            seed_ambiguous_attempts: 0,
+        }
+    }
+
+    pub(super) fn is_synced(&self) -> bool {
+        matches!(self, Self::Synced { .. })
+    }
+
+    pub(super) fn is_writable(&self) -> bool {
+        matches!(self, Self::Synced { writable: true, .. })
+    }
+
+    pub(super) fn is_terminal(&self) -> bool {
+        matches!(self, Self::Terminal { .. })
+    }
+
+    pub(super) fn terminal_error(&self) -> Option<&str> {
+        match self {
+            Self::Terminal { error } => error.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn flush(&self) -> Option<&FlushPending> {
+        match self {
+            Self::Synced { flush, .. } => flush.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn flush_mut(&mut self) -> Option<&mut FlushPending> {
+        match self {
+            Self::Synced { flush, .. } => flush.as_mut(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_flush(&mut self) -> Option<FlushPending> {
+        match self {
+            Self::Synced { flush, .. } => flush.take(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn can_seed(&self) -> bool {
+        matches!(self, Self::Synced { can_seed: true, .. })
+    }
+
+    pub(super) fn clear_can_seed(&mut self) {
+        if let Self::Synced { can_seed, .. } = self {
+            *can_seed = false;
+        }
+    }
+
+    pub(super) fn set_writable(&mut self, next_writable: bool) -> bool {
+        if let Self::Synced { writable, .. } = self {
+            let prev = *writable;
+            *writable = next_writable;
+            prev
+        } else {
+            false
+        }
+    }
+
+    /// Transition into `Connecting` for a fresh WebSocket attempt, carrying forward any
+    /// consecutive `seed_ambiguous` retry counter and clearing per-socket state.
+    pub(super) fn begin_connect(&mut self) {
+        let seed_ambiguous_attempts = match self {
+            Self::AwaitingSeed { attempts } => *attempts,
+            Self::Connecting {
+                seed_ambiguous_attempts,
+                ..
+            } => *seed_ambiguous_attempts,
+            Self::Synced { .. } | Self::Terminal { .. } => 0,
+        };
+        *self = Self::Connecting {
+            confirmed_server_updates: Vec::new(),
+            seed_ambiguous_attempts,
+        };
+    }
+
+    /// Record a failed ambiguous-seed check; returns `Err(terminal_msg)` once
+    /// `MAX_SEED_AMBIGUOUS_RETRIES` is reached (transitioning directly to `Terminal`).
+    pub(super) fn record_seed_ambiguous(&mut self) -> Result<u8, String> {
+        let prev = match self {
+            Self::Connecting {
+                seed_ambiguous_attempts,
+                ..
+            } => *seed_ambiguous_attempts,
+            Self::AwaitingSeed { attempts } => *attempts,
+            Self::Synced { .. } | Self::Terminal { .. } => 0,
+        };
+        let next = prev.saturating_add(1);
+        if next >= MAX_SEED_AMBIGUOUS_RETRIES {
+            let msg = "Инициализация тикета не завершилась на сервере; закройте вкладку и откройте тикет повторно через минуту."
+                .to_owned();
+            *self = Self::Terminal {
+                error: Some(msg.clone()),
+            };
+            Err(msg)
+        } else {
+            *self = Self::AwaitingSeed { attempts: next };
+            Ok(next)
+        }
+    }
+
+    pub(super) fn enter_synced(&mut self, writable: bool, can_seed: bool) {
+        *self = Self::Synced {
+            writable,
+            can_seed,
+            flush: None,
+        };
+    }
+
+    pub(super) fn enter_terminal(&mut self, error: Option<String>) {
+        *self = Self::Terminal { error };
+    }
+}
+
 pub(super) struct ProjectionPending {
     pub(super) id: String,
     pub(super) deadline: tokio::time::Instant,
@@ -504,7 +684,10 @@ pub(super) struct DiskResolution {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientViewState, DiskSyncState, PendingProjection, RoomKind, TicketRoomState};
+    use super::{
+        ClientViewState, DiskSyncState, FlushPending, MAX_SEED_AMBIGUOUS_RETRIES, PendingCrdt,
+        PendingProjection, RoomKind, RoomPhase, TicketRoomState,
+    };
 
     #[test]
     fn desynced_client_ignores_resync_and_ready_invalidation_until_explicit_reattach() {
@@ -572,5 +755,73 @@ mod tests {
         assert!(kind.is_disk_ready());
         assert!(!kind.is_disk_changed());
         assert!(kind.regular().is_none());
+    }
+
+    #[test]
+    fn room_phase_enforces_seed_ambiguous_cap_and_clears_per_socket_state() {
+        let mut phase = RoomPhase::connecting();
+        assert!(!phase.is_synced());
+        assert!(!phase.is_writable());
+        assert!(!phase.is_terminal());
+
+        // First two ambiguous-seed attempts enter AwaitingSeed and survive `begin_connect()`.
+        assert_eq!(phase.record_seed_ambiguous(), Ok(1));
+        assert!(!phase.is_synced());
+        assert!(!phase.is_terminal());
+        phase.begin_connect();
+        assert_eq!(phase.record_seed_ambiguous(), Ok(2));
+        phase.begin_connect();
+
+        // Third attempt transitions directly to Terminal with an error message.
+        let err = phase
+            .record_seed_ambiguous()
+            .expect_err("3rd attempt must become terminal");
+        assert!(err.contains("Инициализация тикета не завершилась"));
+        assert!(phase.is_terminal());
+        assert!(!phase.is_synced());
+        assert!(!phase.is_writable());
+        assert_eq!(phase.terminal_error(), Some(err.as_str()));
+        assert_eq!(MAX_SEED_AMBIGUOUS_RETRIES, 3);
+    }
+
+    #[test]
+    fn room_phase_synced_clears_flush_on_reconnect_and_terminal() {
+        let mut phase = RoomPhase::connecting();
+        phase.enter_synced(true, true);
+        assert!(phase.is_synced());
+        assert!(phase.is_writable());
+        assert!(phase.can_seed());
+        if let RoomPhase::Synced { flush, .. } = &mut phase {
+            *flush = Some(FlushPending {
+                id: "f1".into(),
+                deadline: tokio::time::Instant::now(),
+                ambiguous_error: false,
+            });
+        }
+        assert!(phase.flush().is_some());
+
+        // Reconnect clears flush, writable, and can_seed atomically.
+        phase.begin_connect();
+        assert!(!phase.is_synced());
+        assert!(!phase.is_writable());
+        assert!(!phase.can_seed());
+        assert!(phase.flush().is_none());
+
+        // Terminal clears everything and preserves optional error.
+        phase.enter_synced(true, false);
+        phase.enter_terminal(Some("fatal".into()));
+        assert!(phase.is_terminal());
+        assert!(!phase.is_synced());
+        assert!(!phase.is_writable());
+        assert_eq!(phase.terminal_error(), Some("fatal"));
+
+        // PendingCrdt keeps Seed and Recovery mutually exclusive.
+        let mut pending = PendingCrdt::Seed("base".into());
+        assert!(!pending.is_none());
+        assert!(!pending.is_recovery());
+        assert_eq!(pending.seed_text(), Some("base"));
+        pending = PendingCrdt::Recovery;
+        assert!(pending.is_recovery());
+        assert_eq!(pending.seed_text(), None);
     }
 }

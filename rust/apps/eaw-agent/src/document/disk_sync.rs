@@ -20,8 +20,8 @@ use crate::tracked_fs::MAX_TRACKED_TEXT_BYTES;
 use super::crdt_ops::hash_text;
 use super::state::{
     CheckoutMatch, DiskMerge, DiskMergeSnapshot, DiskResolution, DiskSyncState,
-    MAX_MATERIALISE_RETRIES, MaterialiseOutcome, PendingMaterialise, PendingProjection,
-    ProjectionPending, RoomKind,
+    MAX_MATERIALISE_RETRIES, MaterialiseOutcome, PendingCrdt, PendingMaterialise,
+    PendingProjection, ProjectionPending, RoomKind,
 };
 use super::{Room, RoomSocket, send, send_json};
 
@@ -171,7 +171,7 @@ impl Room {
                     ..
                 } = &mut reg.sync
                     && retry_at.is_none()
-                    && !self.shared_pending
+                    && !self.pending_crdt.is_recovery()
                 {
                     *retry_at = Some(tokio::time::Instant::now() + self.hub.disk_merge_timeout());
                 }
@@ -237,7 +237,7 @@ impl Room {
         &mut self,
         socket: &mut RoomSocket,
     ) -> Result<(), String> {
-        if !self.synced || !self.writable {
+        if !self.phase.is_writable() {
             return Ok(());
         }
         let Some(reg) = self.kind.regular_mut() else {
@@ -251,7 +251,7 @@ impl Room {
                 pending_set: None,
             };
         }
-        if self.shared_pending
+        if self.pending_crdt.is_recovery()
             || reg
                 .sync
                 .pending_set()
@@ -276,8 +276,7 @@ impl Room {
         socket: &mut RoomSocket,
         use_cached_bases: bool,
     ) -> Result<(), String> {
-        if !self.synced || !self.writable || self.shared_pending || self.pending_seed_text.is_some()
-        {
+        if !self.phase.is_writable() || !self.pending_crdt.is_none() {
             return Ok(());
         }
         let shared = self.text.get_string(&self.doc.transact());
@@ -365,9 +364,8 @@ impl Room {
         socket: &mut RoomSocket,
         external: String,
     ) -> Result<(), String> {
-        if !self.synced
-            || !self.writable
-            || self.shared_pending
+        if !self.phase.is_writable()
+            || self.pending_crdt.is_recovery()
             || !self.hub.can_edit(&self.relative)
         {
             return Ok(());
@@ -544,7 +542,7 @@ impl Room {
         let Some(permit) = self.hub.checkout_gate().document_write().await else {
             return Ok(());
         };
-        if !self.writable || !self.hub.can_edit(&self.relative) {
+        if !self.phase.is_writable() || !self.hub.can_edit(&self.relative) {
             return Ok(());
         }
         match self.checkout_matches_room().await {
@@ -679,7 +677,7 @@ impl Room {
                 }
             }
             self.hub.edit_started(&permit);
-            self.shared_pending = true;
+            self.pending_crdt = PendingCrdt::Recovery;
             self.server_state_bytes = self.server_state_bytes.saturating_add(bytes.len());
             self.update_blocker();
             Some(bytes)
@@ -738,7 +736,7 @@ impl Room {
         socket: &mut RoomSocket,
         pending: PendingMaterialise,
     ) -> Result<(), String> {
-        if !self.synced || !self.writable || self.shared_pending {
+        if !self.phase.is_writable() || self.pending_crdt.is_recovery() {
             return Ok(());
         }
         let disk_read = {
@@ -811,7 +809,7 @@ impl Room {
         attempts: u8,
         generation: u64,
     ) -> MaterialiseOutcome {
-        if !self.writable || self.shared_pending {
+        if !self.phase.is_writable() || self.pending_crdt.is_recovery() {
             return MaterialiseOutcome::Skipped;
         }
         if !self.hub.can_edit(&self.relative) {

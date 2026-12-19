@@ -41,8 +41,8 @@ use self::disk_sync::resolve_projection_text;
 pub(crate) use self::state::{BindingContext, DocumentRequest, RoomEndpoint};
 use self::state::{
     CheckoutMatch, Client, ClientViewState, DiskSyncState, FlushPending, MAX_DISK_MERGE_RETRIES,
-    MAX_PROJECTION_DEFERRALS, MAX_PROJECTION_RETRIES, MAX_SEED_AMBIGUOUS_RETRIES,
-    MaterialiseOutcome, PendingProjection, RegularDiskState, RoomKind, TicketRoomState,
+    MAX_PROJECTION_DEFERRALS, MAX_PROJECTION_RETRIES, MaterialiseOutcome, PendingCrdt,
+    PendingProjection, RegularDiskState, RoomKind, RoomPhase, TicketRoomState,
 };
 
 pub(super) type RoomSocket =
@@ -54,6 +54,8 @@ struct Room {
     relative: String,
     workspace: String,
     kind: RoomKind,
+    phase: RoomPhase,
+    pending_crdt: PendingCrdt,
     doc: Doc,
     text: TextRef,
     doc_corrupted: bool,
@@ -62,21 +64,10 @@ struct Room {
     clients: Vec<Client>,
     server_image: StateVector,
     server_state_bytes: usize,
-    confirmed_server_updates: Vec<Vec<u8>>,
     last_server_error: Option<(tokio::time::Instant, String)>,
-    shared_pending: bool,
-    can_seed: bool,
-    pending_seed_text: Option<String>,
-    seed_ambiguous: bool,
-    seed_ambiguous_attempts: u8,
-    flush: Option<FlushPending>,
     projection_refresh: tokio::sync::watch::Receiver<u64>,
     force_resync: tokio::sync::watch::Receiver<u64>,
     variant_requests: HashMap<String, (mpsc::Sender<Value>, PathBuf, String)>,
-    synced: bool,
-    writable: bool,
-    terminal: bool,
-    terminal_error: Option<String>,
     dirty: Arc<AtomicBool>,
     head: String,
     revision: u64,
@@ -154,6 +145,8 @@ pub(crate) fn start(
         id,
         relative,
         kind,
+        phase: RoomPhase::connecting(),
+        pending_crdt: PendingCrdt::None,
         doc,
         text,
         doc_corrupted: false,
@@ -162,47 +155,51 @@ pub(crate) fn start(
         clients: Vec::new(),
         server_image: StateVector::default(),
         server_state_bytes: 0,
-        confirmed_server_updates: Vec::new(),
         last_server_error: None,
-        shared_pending: false,
-        can_seed: false,
-        pending_seed_text: None,
-        seed_ambiguous: false,
-        seed_ambiguous_attempts: 0,
-        flush: None,
         projection_refresh: projection_refresh_rx,
         force_resync: force_resync_rx,
         variant_requests: HashMap::new(),
-        synced: false,
-        writable: false,
-        terminal: false,
-        terminal_error: None,
         dirty,
     };
     (endpoint, tokio::spawn(room.run(rx)))
 }
 
 impl Room {
+    pub(super) fn fail_terminal(&mut self, message: String) {
+        self.phase.enter_terminal(Some(message.clone()));
+        self.update_blocker();
+        self.send_all(json!({
+            "type": "documentStatus",
+            "status": "error",
+            "message": message,
+        }));
+        self.send_all(json!({
+            "type": "error",
+            "message": message,
+        }));
+    }
+
     fn update_blocker(&self) {
-        let git_status = self.last_git_status["status"].as_str();
-        // Match JS `repository-sync.mjs:175-180`: non-writable Git states other than
-        // `file-outdated` / `branch-outdated` (e.g. `conflict`, `checking`, `git-unavailable`)
-        // independently block Git Sync even after initial projection completes.
-        let git_blocked = !self.kind.is_ticket()
-            && !self.writable
-            && !matches!(git_status, Some("file-outdated" | "branch-outdated"));
-        let file_outdated_only =
-            !self.kind.is_ticket() && !self.writable && git_status == Some("file-outdated");
-        let disk_dirty = self.kind.regular().is_some_and(|reg| {
-            reg.sync.blocks_git_sync() || (reg.sync.is_awaiting_projection() && !file_outdated_only)
-        });
-        let dirty = !self.terminal
-            && (!self.synced
-                || git_blocked
-                || self.shared_pending
-                || self.pending_seed_text.is_some()
-                || self.seed_ambiguous
-                || disk_dirty);
+        let dirty = match &self.phase {
+            RoomPhase::Terminal { .. } => false,
+            RoomPhase::Connecting { .. } | RoomPhase::AwaitingSeed { .. } => true,
+            RoomPhase::Synced { writable, .. } => {
+                let git_status = self.last_git_status["status"].as_str();
+                // Match JS `repository-sync.mjs:175-180`: non-writable Git states other than
+                // `file-outdated` / `branch-outdated` (e.g. `conflict`, `checking`, `git-unavailable`)
+                // independently block Git Sync even after initial projection completes.
+                let git_blocked = !self.kind.is_ticket()
+                    && !*writable
+                    && !matches!(git_status, Some("file-outdated" | "branch-outdated"));
+                let file_outdated_only =
+                    !self.kind.is_ticket() && !*writable && git_status == Some("file-outdated");
+                let disk_dirty = self.kind.regular().is_some_and(|reg| {
+                    reg.sync.blocks_git_sync()
+                        || (reg.sync.is_awaiting_projection() && !file_outdated_only)
+                });
+                git_blocked || !self.pending_crdt.is_none() || disk_dirty
+            }
+        };
         self.dirty.store(dirty, Ordering::Release);
     }
 
@@ -274,13 +271,11 @@ impl Room {
     }
 
     fn can_emit_document_ready(&self) -> bool {
-        let ready_writable = self.writable || self.kind.is_readonly_ticket();
-        self.synced
-            && ready_writable
-            && !self.shared_pending
-            && self.pending_seed_text.is_none()
-            && !self.seed_ambiguous
-            && self.kind.is_disk_ready()
+        let synced_ready = match &self.phase {
+            RoomPhase::Synced { writable, .. } => *writable || self.kind.is_readonly_ticket(),
+            _ => false,
+        };
+        synced_ready && self.pending_crdt.is_none() && self.kind.is_disk_ready()
     }
 
     fn is_unseeded_ticket_reader(&self) -> bool {
@@ -372,7 +367,9 @@ impl Room {
             }
         }
         let _clear_dirty = ClearDirtyOnDrop(Arc::clone(&self.dirty));
-        self.pending_seed_text = self.hub.get_pending_seed(self.revision, &self.id);
+        if let Some(seed) = self.hub.get_pending_seed(self.revision, &self.id) {
+            self.pending_crdt = PendingCrdt::Seed(seed);
+        }
         let mut lifecycle = self.hub.lifecycle();
         let mut disk_watch = self.kind.regular().and_then(|reg| reg.disk.watch().ok());
         while let Ok(req) = rx.try_recv() {
@@ -390,7 +387,7 @@ impl Room {
             }
             if !loaded.sources.is_empty() {
                 self.recovery_sources = loaded.sources;
-                self.shared_pending = true;
+                self.pending_crdt = PendingCrdt::Recovery;
             }
             Ok(())
         }) {
@@ -462,8 +459,7 @@ impl Room {
                 self.clients.retain(|client| !client.reply.is_closed());
                 if self.clients.is_empty()
                     && rx.is_empty()
-                    && !self.shared_pending
-                    && self.pending_seed_text.is_none()
+                    && self.pending_crdt.is_none()
                     && self
                         .kind
                         .regular()
@@ -482,10 +478,7 @@ impl Room {
                 }));
                 break;
             }
-            self.synced = false;
-            self.writable = false;
-            self.can_seed = false;
-            self.seed_ambiguous = false;
+            self.phase.begin_connect();
             for client in &mut self.clients {
                 client.view.request_resync(false);
             }
@@ -497,10 +490,8 @@ impl Room {
                 reg.sync.reset_for_reconnect();
             }
             self.variant_requests.clear();
-            self.flush = None;
             self.server_image = StateVector::default();
             self.server_state_bytes = 0;
-            self.confirmed_server_updates.clear();
             self.last_server_error = None;
             self.update_blocker();
             let connection = tokio::select! {
@@ -521,7 +512,7 @@ impl Room {
                 }
                 Err(_) => self.status("offline"),
             }
-            if self.terminal
+            if self.phase.is_terminal()
                 || self.workspace != self.hub.workspace()
                 || self.hub.checkout_gate().is_closing()
                 || self.revision != self.hub.revision()
@@ -556,8 +547,7 @@ impl Room {
             self.clients.retain(|client| !client.reply.is_closed());
             if self.clients.is_empty()
                 && rx.is_empty()
-                && !self.shared_pending
-                && self.pending_seed_text.is_none()
+                && self.pending_crdt.is_none()
                 && self
                     .kind
                     .regular()
@@ -651,9 +641,13 @@ impl Room {
                                 let update = decode_text_update(&bytes).map_err(|error| error.to_string())?;
                                 let sv = update.state_vector();
                                 update_has_ops = !sv.is_empty();
-                                if !self.synced {
-                                    if self.kind.is_ticket() && self.shared_pending {
-                                        self.confirmed_server_updates.push(bytes.to_vec());
+                                if let RoomPhase::Connecting {
+                                    confirmed_server_updates,
+                                    ..
+                                } = &mut self.phase
+                                {
+                                    if self.kind.is_ticket() && self.pending_crdt.is_recovery() {
+                                        confirmed_server_updates.push(bytes.to_vec());
                                     }
                                     self.server_state_bytes =
                                         self.server_state_bytes.saturating_add(incoming_len);
@@ -664,8 +658,8 @@ impl Room {
                                     return Err(error.to_string());
                                 }
                             }
-                            if self.synced {
-                                if !self.shared_pending {
+                            if self.phase.is_synced() {
+                                if !self.pending_crdt.is_recovery() {
                                     let next_est =
                                         self.server_state_bytes.saturating_add(incoming_len);
                                     self.server_state_bytes = if next_est > MAX_ROOM_STATE_BYTES / 2
@@ -701,7 +695,7 @@ impl Room {
                             let message = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
                             validate_server_message(&message)?;
                             self.receive(socket, message).await?;
-                            if self.terminal {
+                            if self.phase.is_terminal() {
                                 return Ok(());
                             }
                         }
@@ -710,8 +704,8 @@ impl Room {
                                 let code = u16::from(frame.code);
                                 if crate::session::is_session_rejected(code, &frame.reason) {
                                     self.hub.reject_session_if_revision(self.revision);
-                                } else if self.shared_pending
-                                    && self.flush.is_some()
+                                } else if self.pending_crdt.is_recovery()
+                                    && self.phase.flush().is_some()
                                     && is_definite_size_limit_close(
                                         code,
                                         &frame.reason,
@@ -725,12 +719,12 @@ impl Room {
                                     .await;
                                     return Ok(());
                                 } else if code == 4002 && !self.kind.is_ticket() {
-                                    self.terminal = true;
+                                    self.phase.enter_terminal(None);
                                     self.status("git-branch-merged");
                                 } else if code == 1001 && self.kind.is_ticket()
                                     && matches!(frame.reason.as_str(), "Ticket deleted" | "Ticket file removed")
                                 {
-                                    self.terminal = true;
+                                    self.phase.enter_terminal(None);
                                     if self.hub.consume_ticket_removal(&self.id, &frame.reason) {
                                         let _ = self.recovery.clear_confirmed(&self.recovery_sources).await?;
                                         self.recovery_sources.clear();
@@ -781,7 +775,7 @@ impl Room {
                     }
                 }
                 _ = async {
-                    if let Some(flush) = &self.flush {
+                    if let Some(flush) = self.phase.flush() {
                         sleep_until(flush.deadline).await;
                     } else {
                         std::future::pending::<()>().await;
@@ -868,7 +862,7 @@ impl Room {
                                 ..
                             } = &mut reg.sync
                             && retry_at.is_none()
-                            && !self.shared_pending
+                            && !self.pending_crdt.is_recovery()
                         {
                             *retry_at = Some(Instant::now() + self.hub.disk_merge_timeout());
                         }
@@ -899,12 +893,12 @@ impl Room {
                 _ = heartbeat.tick() => {
                     self.clients.retain(|client| !client.reply.is_closed());
                     if self.clients.is_empty()
-                        && !self.shared_pending
+                        && !self.pending_crdt.is_recovery()
                         && self.kind.regular().is_none_or(|r| r.sync.pending_set().is_none())
                     {
                         return Ok(());
                     }
-                    if self.synced {
+                    if self.phase.is_synced() {
                         send(socket, Message::Ping(Vec::new().into())).await?;
                     }
                     let should_check_disk = disk_watch.is_none()
@@ -983,7 +977,7 @@ impl Room {
                 let path = request.path.clone();
                 let reply = request.reply.clone();
                 self.attach(request);
-                if let Some(msg) = &self.terminal_error {
+                if let Some(msg) = self.phase.terminal_error().map(str::to_owned) {
                     let _ = reply.try_send(json!({
                         "type": "documentStatus",
                         "path": path,
@@ -995,7 +989,7 @@ impl Room {
                         "path": path,
                         "message": msg,
                     }));
-                } else if self.synced {
+                } else if self.phase.is_synced() {
                     self.publish_client_view(&reply, &path).await;
                 }
             }
@@ -1107,10 +1101,8 @@ impl Room {
                         reg.sync.is_awaiting_projection() || reg.sync.is_disk_changed()
                     });
                     if attached.is_none()
-                        || !self.synced
-                        || !self.writable
-                        || self.seed_ambiguous
-                        || self.pending_seed_text.is_some()
+                        || !self.phase.is_writable()
+                        || self.pending_crdt.seed_text().is_some()
                         || disk_blocks_write
                         || self.hub.checkout_gate().is_closing()
                         || self.hub.revision() != self.revision
@@ -1327,7 +1319,7 @@ impl Room {
                 if let Some(permit) = &permit {
                     self.hub.edit_started(permit);
                 }
-                self.shared_pending = true;
+                self.pending_crdt = PendingCrdt::Recovery;
                 self.server_state_bytes = self.server_state_bytes.saturating_add(update.len());
                 self.update_blocker();
                 drop(permit);
@@ -1341,7 +1333,7 @@ impl Room {
                 self.republish_anchored_collaboration().await;
             }
             Some("documentVariantsRequest") => self.publish_variants(),
-            Some("documentVariantRequest") if self.synced && !self.kind.is_ticket() => {
+            Some("documentVariantRequest") if self.phase.is_synced() && !self.kind.is_ticket() => {
                 self.variant_requests
                     .retain(|_, (reply, _, _)| !reply.is_closed());
                 if self.variant_requests.len() >= 32 {
@@ -1367,7 +1359,7 @@ impl Room {
             Some("personalFileMaterialize")
                 if matches!(request.message["mode"].as_str(), Some("git" | "mine"))
                     && !self.is_client_desynced(&request.reply)
-                    && self.writable
+                    && self.phase.is_writable()
                     && !self.kind.is_disk_changed()
                     && self.hub.can_edit(&self.relative) =>
             {
@@ -1414,8 +1406,8 @@ impl Room {
             }
             Some("personalFileSelectionSet")
                 if !self.is_client_desynced(&request.reply)
-                    && self.writable
-                    && !self.shared_pending
+                    && self.phase.is_writable()
+                    && !self.pending_crdt.is_recovery()
                     && self.kind.regular().is_some_and(|reg| {
                         !reg.sync.is_disk_changed()
                             && !reg.sync.is_awaiting_projection()
@@ -1547,20 +1539,22 @@ impl Room {
 
     async fn request_flush(&mut self, socket: &mut RoomSocket) -> Result<(), String> {
         let id = Uuid::new_v4().to_string();
-        let ambiguous_error = self.flush.as_ref().is_some_and(|f| f.ambiguous_error);
-        self.flush = Some(FlushPending {
-            id: id.clone(),
-            deadline: tokio::time::Instant::now() + self.hub.flush_timeout(),
-            ambiguous_error,
-        });
+        let ambiguous_error = self.phase.flush().is_some_and(|f| f.ambiguous_error);
+        if let RoomPhase::Synced { flush, .. } = &mut self.phase {
+            *flush = Some(FlushPending {
+                id: id.clone(),
+                deadline: tokio::time::Instant::now() + self.hub.flush_timeout(),
+                ambiguous_error,
+            });
+        }
         send_json(socket, json!({"type": "sync-flush", "requestId": id})).await
     }
 
     async fn resume_pending_if_writable(&mut self, socket: &mut RoomSocket) -> Result<(), String> {
-        if !self.synced || !self.writable || self.flush.is_some() {
+        if !self.phase.is_writable() || self.phase.flush().is_some() {
             return Ok(());
         }
-        if self.shared_pending {
+        if self.pending_crdt.is_recovery() {
             if !self.hub.can_edit(&self.relative) {
                 return Err("Нет разрешения на отправку сохранённых изменений.".into());
             }
@@ -1637,40 +1631,41 @@ impl Room {
             }
             return Ok(());
         }
-        if self.pending_seed_text.is_some()
+        if self.pending_crdt.seed_text().is_some()
             && (!self.server_image.is_empty()
                 || !self.text.get_string(&self.doc.transact()).is_empty()
                 || (!self.kind.is_ticket()
                     && (self.kind.is_disk_changed()
-                        || self.kind.baseline() != self.pending_seed_text.as_deref())))
+                        || self.kind.baseline() != self.pending_crdt.seed_text())))
         {
             // Another peer already initialised the document (even if it was later emptied),
             // or a regular document's local baseline/disk changed before retry.
-            self.pending_seed_text = None;
+            self.pending_crdt = PendingCrdt::None;
             self.hub.clear_pending_seed(self.revision, &self.id);
         }
-        if (self.can_seed || self.pending_seed_text.is_some())
+        if (self.phase.can_seed() || self.pending_crdt.seed_text().is_some())
             && !self.kind.is_disk_changed()
             && self.hub.can_edit(&self.relative)
             && self.server_image.is_empty()
             && self.text.get_string(&self.doc.transact()).is_empty()
             && let Some(base) = self
-                .pending_seed_text
-                .clone()
-                .or_else(|| self.kind.baseline().map(str::to_owned))
+                .pending_crdt
+                .seed_text()
+                .or_else(|| self.kind.baseline())
+                .map(str::to_owned)
             && !base.is_empty()
         {
             // Pin unfinished seed intent BEFORE awaiting CheckoutGate for both tickets and
             // regular documents so a transient checkout flip cannot lose `canSeed` and let
             // an empty projection overwrite the working file.
-            self.pending_seed_text = Some(base.clone());
+            self.pending_crdt = PendingCrdt::Seed(base.clone());
             self.hub.record_pending_seed(self.revision, &self.id, &base);
             if let Some(permit) = self.hub.checkout_gate().document_write().await
                 && self.hub.can_edit(&self.relative)
             {
                 match self.checkout_matches_room().await {
                     CheckoutMatch::Current => {
-                        self.can_seed = false;
+                        self.phase.clear_can_seed();
                         // Ticket rooms are seeded from `ticket.baseCommit` / server snapshot,
                         // never from the local working tree.
                         let can_seed_base = if let Some(reg) = self.kind.regular_mut() {
@@ -1683,7 +1678,7 @@ impl Room {
                                     // do not seed a stale saved baseline.
                                     reg.sync.enter_external_conflict();
                                 }
-                                self.pending_seed_text = None;
+                                self.pending_crdt = PendingCrdt::None;
                                 self.hub.clear_pending_seed(self.revision, &self.id);
                                 false
                             }
@@ -1693,26 +1688,14 @@ impl Room {
                         if can_seed_base {
                             if let Err(msg) = self.ensure_text_mutation_within_limits(0, 0, &base) {
                                 drop(permit);
-                                self.pending_seed_text = None;
+                                self.pending_crdt = PendingCrdt::None;
                                 self.hub.clear_pending_seed(self.revision, &self.id);
-                                self.writable = false;
-                                self.terminal = true;
-                                self.terminal_error = Some(msg.clone());
-                                self.update_blocker();
-                                self.send_all(json!({
-                                    "type": "documentStatus",
-                                    "status": "error",
-                                    "message": msg,
-                                }));
-                                self.send_all(json!({
-                                    "type": "error",
-                                    "message": msg,
-                                }));
+                                self.fail_terminal(msg);
                                 return Ok(());
                             }
                             // Retain the seed snapshot across transient I/O errors and room
                             // recreations because the server sets `seedClaimed = true` once.
-                            self.pending_seed_text = Some(base.clone());
+                            self.pending_crdt = PendingCrdt::Seed(base.clone());
                             self.hub.record_pending_seed(self.revision, &self.id, &base);
                             let update = {
                                 let mut txn = self.doc.transact_mut();
@@ -1721,31 +1704,19 @@ impl Room {
                             };
                             match self.persist_pending().await {
                                 Ok(()) => {
-                                    self.pending_seed_text = None;
+                                    self.pending_crdt = PendingCrdt::Recovery;
                                     self.hub.clear_pending_seed(self.revision, &self.id);
                                 }
                                 Err(PersistError::Oversized(msg)) => {
                                     self.doc_corrupted = true;
-                                    self.pending_seed_text = None;
+                                    self.pending_crdt = PendingCrdt::None;
                                     self.hub.clear_pending_seed(self.revision, &self.id);
-                                    self.writable = false;
-                                    self.terminal = true;
-                                    self.terminal_error = Some(msg.clone());
                                     drop(permit);
-                                    self.update_blocker();
-                                    self.send_all(json!({
-                                        "type": "documentStatus",
-                                        "status": "error",
-                                        "message": msg,
-                                    }));
-                                    self.send_all(json!({
-                                        "type": "error",
-                                        "message": msg,
-                                    }));
+                                    self.fail_terminal(msg);
                                     return Ok(());
                                 }
                                 Err(PersistError::MergedNeedResync(msg)) => {
-                                    self.pending_seed_text = None;
+                                    self.pending_crdt = PendingCrdt::Recovery;
                                     self.hub.clear_pending_seed(self.revision, &self.id);
                                     self.hub.edit_started(&permit);
                                     drop(permit);
@@ -1759,7 +1730,6 @@ impl Room {
                                 }
                             }
                             self.hub.edit_started(&permit);
-                            self.shared_pending = true;
                             self.server_state_bytes =
                                 self.server_state_bytes.saturating_add(update.len());
                             self.update_blocker();
@@ -1770,7 +1740,7 @@ impl Room {
                         }
                     }
                     CheckoutMatch::Changed => {
-                        self.can_seed = false;
+                        self.phase.clear_can_seed();
                         drop(permit);
                         if !self.hub.checkout_gate().is_closing()
                             && self.hub.revision() == self.revision
@@ -1801,7 +1771,6 @@ impl Room {
                 {
                     return Err("Несовместимый протокол или идентификатор документа.".into());
                 }
-                self.synced = true;
                 self.discussion_updates = message["discussionUpdates"] == true;
                 self.reservation_updates = message["reservationUpdates"] == true;
                 self.history = json!({
@@ -1818,7 +1787,7 @@ impl Room {
                     })
                     .collect();
                 self.last_git_status = message["git"].clone();
-                self.writable = if let Some(t) = self.kind.ticket() {
+                let next_writable = if let Some(t) = self.kind.ticket() {
                     t.writable
                 } else {
                     matches!(
@@ -1826,15 +1795,21 @@ impl Room {
                         None | Some("current" | "branch-outdated"),
                     )
                 };
-                self.can_seed = if self.kind.is_readonly_ticket() {
+                let next_can_seed = if self.kind.is_readonly_ticket() {
                     false
                 } else {
                     message["canSeed"] == true
                 };
+                let confirmed_updates = match &mut self.phase {
+                    RoomPhase::Connecting {
+                        confirmed_server_updates,
+                        ..
+                    } => std::mem::take(confirmed_server_updates),
+                    _ => Vec::new(),
+                };
                 if self.kind.is_readonly_ticket() {
-                    self.pending_seed_text = None;
                     self.hub.clear_pending_seed(self.revision, &self.id);
-                    if self.shared_pending {
+                    if self.pending_crdt.is_recovery() {
                         // Ticket became permanently read-only (closed / applied / archived)
                         // while a local edit was unconfirmed: preserve the pending recovery
                         // aside, rebuild the live Doc strictly from confirmed server updates
@@ -1872,10 +1847,11 @@ impl Room {
                         // A permanently read-only ticket can never deliver pending edits; clear
                         // active delivery flags unconditionally so the room never stays dirty.
                         self.recovery_sources.clear();
-                        self.shared_pending = false;
-                        let confirmed = std::mem::take(&mut self.confirmed_server_updates);
-                        self.rebuild_doc_from_updates(&confirmed, true)?;
+                        self.pending_crdt = PendingCrdt::None;
+                        self.rebuild_doc_from_updates(&confirmed_updates, true)?;
                         self.send_all(json!({ "type": "notice", "message": notice }));
+                    } else {
+                        self.pending_crdt = PendingCrdt::None;
                     }
                     if self.text.get_string(&self.doc.transact()).is_empty()
                         && let Some(base) = self.kind.baseline().map(str::to_owned)
@@ -1888,66 +1864,48 @@ impl Room {
                         self.text.insert(&mut txn, 0, &base);
                     }
                 }
-                self.confirmed_server_updates.clear();
-                if self.pending_seed_text.is_some() && !self.server_image.is_empty() {
+                if self.pending_crdt.seed_text().is_some() && !self.server_image.is_empty() {
                     // Server already has CRDT history (including an intentionally emptied doc);
                     // never re-seed over it.
-                    self.pending_seed_text = None;
+                    self.pending_crdt = PendingCrdt::None;
                     self.hub.clear_pending_seed(self.revision, &self.id);
                 }
                 // Guard against opening an unseeded writable ticket whose earlier client claimed
                 // `seedClaimed = true` on the server and failed before delivering any CRDT ops:
                 // an intentionally emptied ticket still has a non-empty `server_image` StateVector.
                 // Readers (`!can_edit`) on an uninitialised draft ticket (`!ticket_initialised`)
-                // view the read-only baseline snapshot instead of triggering `seed_ambiguous`.
+                // view the read-only baseline snapshot instead of entering `AwaitingSeed`.
                 let expected_non_empty = self.kind.baseline().is_some_and(|b| !b.is_empty())
                     || self.kind.git_base().is_some_and(|b| !b.is_empty());
                 if let Some(t) = self.kind.ticket()
                     && t.writable
                     && (self.hub.can_edit(&self.relative) || t.initialised)
-                    && !self.shared_pending
-                    && !self.can_seed
-                    && self.pending_seed_text.is_none()
+                    && self.pending_crdt.is_none()
+                    && !next_can_seed
                     && self.server_image.is_empty()
                     && self.text.get_string(&self.doc.transact()).is_empty()
                     && expected_non_empty
                 {
-                    self.seed_ambiguous_attempts = self.seed_ambiguous_attempts.saturating_add(1);
-                    if self.seed_ambiguous_attempts >= MAX_SEED_AMBIGUOUS_RETRIES {
-                        // Stop rapid reconnects so the server's 60s room eviction can reset
-                        // stale `seedClaimed` and Git Sync is not blocked indefinitely.
-                        self.seed_ambiguous = false;
-                        self.writable = false;
-                        self.terminal = true;
-                        let msg = "Инициализация тикета не завершилась на сервере; закройте вкладку и откройте тикет повторно через минуту."
-                            .to_owned();
-                        self.terminal_error = Some(msg.clone());
-                        self.update_blocker();
-                        self.send_all(json!({
-                            "type": "documentStatus",
-                            "status": "error",
-                            "message": msg,
-                        }));
-                        self.send_all(json!({
-                            "type": "error",
-                            "message": msg,
-                        }));
-                        return Ok(());
+                    match self.phase.record_seed_ambiguous() {
+                        Ok(_) => {
+                            self.update_blocker();
+                            return Err(
+                                "Инициализация тикета ещё не завершена другим клиентом; ожидание базового снимка."
+                                    .into(),
+                            );
+                        }
+                        Err(msg) => {
+                            self.fail_terminal(msg);
+                            return Ok(());
+                        }
                     }
-                    self.seed_ambiguous = true;
-                    self.update_blocker();
-                    return Err(
-                        "Инициализация тикета ещё не завершена другим клиентом; ожидание базового снимка."
-                            .into(),
-                    );
                 }
-                self.seed_ambiguous = false;
-                self.seed_ambiguous_attempts = 0;
-                if !self.shared_pending {
+                self.phase.enter_synced(next_writable, next_can_seed);
+                if !self.pending_crdt.is_recovery() {
                     self.server_state_bytes = estimate_gc_state_bytes(&self.doc);
                 }
                 self.resume_pending_if_writable(socket).await?;
-                if self.terminal {
+                if self.phase.is_terminal() {
                     return Ok(());
                 }
                 self.update_blocker();
@@ -1960,20 +1918,20 @@ impl Room {
                 self.request_projection(socket).await?;
             }
             Some("git-status") => {
-                let prev_writable = self.writable;
                 self.last_git_status = message.clone();
-                self.writable = matches!(
+                let next_writable = matches!(
                     message["status"].as_str(),
                     Some("current" | "branch-outdated")
                 );
+                let prev_writable = self.phase.set_writable(next_writable);
                 self.resume_pending_if_writable(socket).await?;
-                if self.terminal {
+                if self.phase.is_terminal() {
                     return Ok(());
                 }
                 self.update_blocker();
                 self.publish_git_status(&message);
                 self.publish_document();
-                if self.writable != prev_writable {
+                if self.phase.is_writable() != prev_writable {
                     let (output, _) = self.build_collaboration_messages(true, false, false);
                     let txn = self.doc.transact();
                     let source = self.text.get_string(&txn);
@@ -1986,11 +1944,11 @@ impl Room {
                 self.request_projection(socket).await?;
             }
             Some("sync-flushed")
-                if self.flush.as_ref().is_some_and(|flush| {
+                if self.phase.flush().is_some_and(|flush| {
                     message["requestId"].as_str() == Some(flush.id.as_str())
                 }) =>
             {
-                let flush = self.flush.take().expect("matched flush");
+                let flush = self.phase.take_flush().expect("matched flush");
                 if flush.ambiguous_error {
                     self.update_blocker();
                     return Err(
@@ -1998,7 +1956,7 @@ impl Room {
                             .into(),
                     );
                 }
-                if self.shared_pending {
+                if self.pending_crdt.is_recovery() {
                     // Snapshot confirmed server state BEFORE checking/merging any newer on-disk
                     // recovery so `server_image` and `server_state_bytes` reflect only what the
                     // server just flushed (preventing double-counting in `resume_pending_if_writable`).
@@ -2011,7 +1969,7 @@ impl Room {
                     {
                         ClearOutcome::Cleared => {
                             self.recovery_sources.clear();
-                            self.shared_pending = false;
+                            self.pending_crdt = PendingCrdt::None;
                             self.server_image = confirmed_sv;
                             self.server_state_bytes = confirmed_server_bytes;
                         }
@@ -2032,15 +1990,19 @@ impl Room {
                                 .transact()
                                 .encode_state_as_update_v1(&self.server_image);
                             self.recovery_sources = loaded.sources;
-                            self.shared_pending = !self.recovery_sources.is_empty();
+                            self.pending_crdt = if self.recovery_sources.is_empty() {
+                                PendingCrdt::None
+                            } else {
+                                PendingCrdt::Recovery
+                            };
                             if delta != [0, 0] {
                                 self.publish_update(&delta, None);
                                 self.republish_anchored_collaboration().await;
                                 self.publish_presence();
                             }
-                            if self.shared_pending {
+                            if self.pending_crdt.is_recovery() {
                                 self.resume_pending_if_writable(socket).await?;
-                                if self.terminal {
+                                if self.phase.is_terminal() {
                                     return Ok(());
                                 }
                             }
@@ -2450,7 +2412,7 @@ impl Room {
                 if let Some(msg) = message["message"].as_str() {
                     self.last_server_error = Some((tokio::time::Instant::now(), msg.to_owned()));
                 }
-                if let Some(flush) = self.flush.as_mut() {
+                if let Some(flush) = self.phase.flush_mut() {
                     flush.ambiguous_error = true;
                 }
                 self.send_all(json!({"type":"error", "message":message["message"]}));
@@ -2584,6 +2546,8 @@ mod tests {
             id: "main:localisation/russian/test_l_russian.yml".into(),
             relative: "localisation/russian/test_l_russian.yml".into(),
             kind: RoomKind::Regular(Box::new(RegularDiskState::new(disk))),
+            phase: RoomPhase::connecting(),
+            pending_crdt: PendingCrdt::None,
             doc,
             text,
             doc_corrupted: false,
@@ -2592,21 +2556,10 @@ mod tests {
             clients: Vec::new(),
             server_image: StateVector::default(),
             server_state_bytes: 0,
-            confirmed_server_updates: Vec::new(),
             last_server_error: None,
-            shared_pending: false,
-            can_seed: false,
-            pending_seed_text: None,
-            seed_ambiguous: false,
-            seed_ambiguous_attempts: 0,
-            flush: None,
             projection_refresh,
             force_resync,
             variant_requests: HashMap::new(),
-            synced: false,
-            writable: false,
-            terminal: false,
-            terminal_error: None,
             dirty: Arc::new(AtomicBool::new(false)),
         };
 
@@ -2623,7 +2576,7 @@ mod tests {
             let mut txn = room.doc.transact_mut();
             room.text.insert(&mut txn, 0, "clean_saved");
         }
-        room.shared_pending = true;
+        room.pending_crdt = PendingCrdt::Recovery;
         room.persist_pending().await.unwrap();
         {
             let mut txn = room.doc.transact_mut();

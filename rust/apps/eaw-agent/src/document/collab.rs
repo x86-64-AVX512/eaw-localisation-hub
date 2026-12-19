@@ -21,7 +21,7 @@ impl Room {
             request.message["type"].as_str(),
             Some("historyRequest" | "cursor" | "activate" | "deactivate")
         );
-        if !self.synced
+        if !self.phase.is_synced()
             || !self.clients.iter().any(|client| {
                 client.reply.same_channel(&request.reply)
                     && (is_read_only_control || !client.view.is_desynced())
@@ -107,7 +107,9 @@ impl Room {
                         .ok_or("Под курсором нет брони.")?;
                     Ok(Some(json!({"type":"reservation-delete","id":id})))
                 }
-                Some("historyRestore") if !self.writable || !self.hub.can_edit(&self.relative) => {
+                Some("historyRestore")
+                    if !self.phase.is_writable() || !self.hub.can_edit(&self.relative) =>
+                {
                     Err("Нет разрешения на восстановление версии.".into())
                 }
                 _ => crate::document_actions::control(
@@ -422,8 +424,8 @@ impl Room {
         let _ = write!(
             fp,
             "w:{}:{};",
-            u8::from(self.writable),
-            u8::from(self.reservation_updates && self.synced && self.writable)
+            u8::from(self.phase.is_writable()),
+            u8::from(self.reservation_updates && self.phase.is_writable())
         );
         for item in &self.reservations {
             let range = self.resolve_anchor_range_indexed(txn, index, item);
@@ -498,7 +500,7 @@ impl Room {
                 })
                 .collect();
             output.push(json!({"type":"reservationSnapshot","reservations":records,
-                    "canUpdate":self.reservation_updates && self.synced && self.writable}));
+                    "canUpdate":self.reservation_updates && self.phase.is_writable()}));
         }
         let has_discussions = include_comments || include_suggestions;
         if has_discussions {

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use eaw_core::constants::{MAX_CRDT_UPDATE_BYTES, MAX_MESSAGE_BYTES, MAX_ROOM_STATE_BYTES};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use yrs::{Doc, ReadTxn, StateVector, Text, Transact, UndoManager};
 
@@ -10,6 +10,7 @@ use crate::crdt::{decode_text_update, text_document};
 use crate::document_recovery::{PersistError, SaveOutcome};
 
 use super::Room;
+use super::state::PendingCrdt;
 
 impl Room {
     pub(super) fn rebuild_doc_from_updates(
@@ -43,7 +44,7 @@ impl Room {
     pub(super) async fn reset_corrupted_doc(&mut self) -> Result<(), String> {
         // Do NOT pass `force_client_reset = true` here: on transient `PersistError::Io`
         // Review's local `Y.Doc` may still hold the user's unpersisted edit for `replay()`.
-        if self.shared_pending {
+        if self.pending_crdt.is_recovery() {
             let loaded = self.recovery.read_all().await?;
             self.rebuild_doc_from_updates(&loaded.updates, false)?;
             self.recovery_sources = loaded.sources;
@@ -124,7 +125,7 @@ impl Room {
                         } else {
                             self.recovery_sources.push(saved);
                         }
-                        self.shared_pending = true;
+                        self.pending_crdt = PendingCrdt::Recovery;
                         self.doc_corrupted = true;
                         self.update_blocker();
                         Err(PersistError::MergedNeedResync(
@@ -149,7 +150,7 @@ impl Room {
             Ok(outcome) => {
                 if !outcome.changed_on_disk {
                     self.recovery_sources.clear();
-                    self.shared_pending = false;
+                    self.pending_crdt = PendingCrdt::None;
                 }
                 if outcome.moved.is_empty() && outcome.changed_on_disk {
                     format!(
@@ -179,19 +180,7 @@ impl Room {
                 )
             }
         };
-        self.writable = false;
-        self.terminal = true;
-        self.terminal_error = Some(msg.clone());
-        self.update_blocker();
-        self.send_all(json!({
-            "type": "documentStatus",
-            "status": "error",
-            "message": msg,
-        }));
-        self.send_all(json!({
-            "type": "error",
-            "message": msg,
-        }));
+        self.fail_terminal(msg);
     }
 
     /// Validates an incoming `reviewUpdate` (up to `MAX_MESSAGE_BYTES` for full-state
