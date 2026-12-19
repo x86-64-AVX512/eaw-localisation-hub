@@ -164,6 +164,75 @@ pub(crate) async fn search(
     Ok(result)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocumentCommand {
+    Read,
+    History,
+    HistoryRead,
+    Preview,
+    Submit,
+    Reply,
+    Comment,
+    Reserve,
+    ReviewList,
+}
+
+impl DocumentCommand {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "read" => Self::Read,
+            "history" => Self::History,
+            "history-read" => Self::HistoryRead,
+            "preview" => Self::Preview,
+            "submit" => Self::Submit,
+            "reply" => Self::Reply,
+            "comment" => Self::Comment,
+            "reserve" => Self::Reserve,
+            _ => Self::ReviewList,
+        }
+    }
+
+    fn is_writing(self) -> bool {
+        matches!(
+            self,
+            Self::Submit | Self::Reply | Self::Comment | Self::Reserve
+        )
+    }
+
+    fn requires_propose_scope(self) -> bool {
+        self.is_writing() || self == Self::Preview
+    }
+}
+
+type CliWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct DocumentCommandContext<'a> {
+    hub: &'a AgentHub,
+    input: &'a Value,
+    guard: &'a CliAuthorizationGuard,
+    grant: &'a CliGrantRecord,
+    plans: &'a CliPlans,
+    command: DocumentCommand,
+    workspace: String,
+    pinned_head: String,
+    relative: String,
+    ticket: String,
+    document_id: String,
+    key: Option<&'a str>,
+    history_id: Option<&'a str>,
+    plan_id: Option<&'a str>,
+    plan: Option<CliPlan>,
+}
+
+struct SyncedDocumentSession {
+    socket: CliWsStream,
+    doc: yrs::Doc,
+    text: yrs::TextRef,
+    snapshot: Value,
+    verified_head: Option<String>,
+}
+
 pub(crate) async fn read_document(
     hub: &AgentHub,
     input: &Value,
@@ -171,7 +240,78 @@ pub(crate) async fn read_document(
     grant: &CliGrantRecord,
     plans: &CliPlans,
 ) -> Result<Value, CliError> {
-    let command = input["command"].as_str().unwrap_or("");
+    let ctx = prepare_document_context(hub, input, guard, grant, plans).await?;
+    let mut session = open_synced_document_session(&ctx).await?;
+    ctx.guard.ensure_authorized()?;
+
+    let mut result = json!({
+        "file": ctx.relative,
+        "workspace": ctx.workspace,
+        "ticket": (!ctx.ticket.is_empty()).then_some(ctx.ticket.as_str()),
+    });
+    if let Some(id) = ctx.history_id {
+        result["id"] = json!(id);
+        let decoded = STANDARD
+            .decode(session.snapshot["textBase64"].as_str().unwrap_or(""))
+            .map_err(|_| unavailable())?;
+        result["text"] = json!(String::from_utf8(decoded).map_err(|_| unavailable())?);
+        return Ok(result);
+    }
+
+    let initialised = session.snapshot["initialised"] != false;
+    let shared = session.text.get_string(&session.doc.transact());
+    result["source"] = json!(if initialised {
+        "shared"
+    } else if ctx.ticket.is_empty() {
+        "git-head"
+    } else {
+        "ticket-baseline"
+    });
+    result["revision"] =
+        json!(initialised.then(|| cli_digest(&format!("{}\0{shared}", ctx.document_id))));
+
+    if ctx.command.requires_propose_scope() {
+        if !initialised {
+            return Err(CliError::new(
+                "DOCUMENT_NOT_INITIALISED",
+                "Open the document in Review to initialise its shared text first.",
+                409,
+            ));
+        }
+        let revision = result["revision"].as_str().unwrap_or("").to_owned();
+        let roles = extract_actor_roles(&session.snapshot)?;
+        if ctx.command == DocumentCommand::Preview {
+            return execute_document_preview(&ctx, &session, &shared, &revision, &roles, result);
+        }
+        return execute_document_write(&ctx, &mut session, &shared, &revision, &roles, result)
+            .await;
+    }
+
+    if ctx.command == DocumentCommand::Read {
+        execute_document_read(&ctx, shared, initialised, &mut result).await?;
+    } else {
+        execute_document_listing(&ctx, &session, &shared, initialised, &mut result)?;
+    }
+
+    if ctx.ticket.is_empty()
+        && (!ctx.hub.workspace_ready()
+            || ctx.hub.workspace() != ctx.workspace
+            || ctx.hub.head() != ctx.pinned_head)
+    {
+        return Err(workspace_busy());
+    }
+    ctx.guard.ensure_authorized()?;
+    Ok(result)
+}
+
+async fn prepare_document_context<'a>(
+    hub: &'a AgentHub,
+    input: &'a Value,
+    guard: &'a CliAuthorizationGuard,
+    grant: &'a CliGrantRecord,
+    plans: &'a CliPlans,
+) -> Result<DocumentCommandContext<'a>, CliError> {
+    let command = DocumentCommand::parse(input["command"].as_str().unwrap_or(""));
     if !hub.workspace_ready() {
         return Err(workspace_busy());
     }
@@ -190,15 +330,14 @@ pub(crate) async fn read_document(
             409,
         ));
     }
-    let writing = matches!(command, "submit" | "reply" | "comment" | "reserve");
-    if (writing || command == "preview") && grant.scope != CliScope::Propose {
+    if command.requires_propose_scope() && grant.scope != CliScope::Propose {
         return Err(CliError::new(
             "READ_ONLY",
             "This CLI grant is read-only.",
             403,
         ));
     }
-    let plan_id = (command == "submit")
+    let plan_id = (command == DocumentCommand::Submit)
         .then(|| request_uuid(&input["plan"], "plan ID"))
         .transpose()?;
     let plan = plan_id.map(|id| plans.get(id, &grant.id)).transpose()?;
@@ -218,8 +357,8 @@ pub(crate) async fn read_document(
         .unwrap_or_else(|| input["file"].as_str().unwrap_or("").replace('\\', "/"));
     let ticket = plan
         .as_ref()
-        .map(|plan| plan.ticket.as_str())
-        .unwrap_or_else(|| input["ticket"].as_str().unwrap_or(""));
+        .map(|plan| plan.ticket.clone())
+        .unwrap_or_else(|| input["ticket"].as_str().unwrap_or("").to_owned());
     if !is_tracked_relative_path(&relative) || relative.contains(':') {
         return Err(CliError::new(
             "INVALID_PATH",
@@ -227,7 +366,7 @@ pub(crate) async fn read_document(
             400,
         ));
     }
-    if !ticket.is_empty() && !is_cli_uuid(ticket) {
+    if !ticket.is_empty() && !is_cli_uuid(&ticket) {
         return Err(CliError::new("INVALID_ARGUMENT", "Invalid ticket ID.", 400));
     }
     if ticket.is_empty() {
@@ -240,7 +379,7 @@ pub(crate) async fn read_document(
         .await
         .ok()
         .and_then(Result::ok);
-        if canonical.as_deref() != Some(&relative) {
+        if canonical.as_deref() != Some(relative.as_str()) {
             return Err(CliError::new(
                 "INVALID_PATH",
                 "The localisation file is outside the repository or does not exist.",
@@ -256,7 +395,7 @@ pub(crate) async fn read_document(
                 .ok_or_else(|| CliError::new("INVALID_ARGUMENT", "Invalid localisation key.", 400))
         })
         .transpose()?;
-    let history_id = if command == "history-read" {
+    let history_id = if command == DocumentCommand::HistoryRead {
         Some(
             input["id"]
                 .as_str()
@@ -271,16 +410,39 @@ pub(crate) async fn read_document(
     } else {
         format!("ticket-{ticket}:{relative}")
     };
-    let mut url = url::Url::parse(&hub.options().server).map_err(|_| unavailable())?;
+    Ok(DocumentCommandContext {
+        hub,
+        input,
+        guard,
+        grant,
+        plans,
+        command,
+        workspace,
+        pinned_head,
+        relative,
+        ticket,
+        document_id,
+        key,
+        history_id,
+        plan_id,
+        plan,
+    })
+}
+
+async fn open_synced_document_session(
+    ctx: &DocumentCommandContext<'_>,
+) -> Result<SyncedDocumentSession, CliError> {
+    let writing = ctx.command.is_writing();
+    let mut url = url::Url::parse(&ctx.hub.options().server).map_err(|_| unavailable())?;
     url.query_pairs_mut()
-        .append_pair("document", &document_id)
+        .append_pair("document", &ctx.document_id)
         .append_pair("automation", if writing { "write" } else { "1" });
     let mut verified_head = None;
-    if writing && ticket.is_empty() {
-        let repo = &hub.options().repo;
+    if writing && ctx.ticket.is_empty() {
+        let repo = &ctx.hub.options().repo;
         let (head, blob) = tokio::join!(
             crate::git::context::current_git_commit_async(repo),
-            crate::git::context::current_git_file_blob_async(repo, &relative),
+            crate::git::context::current_git_file_blob_async(repo, &ctx.relative),
         );
         let head = head.map_err(|_| {
             CliError::new(
@@ -289,8 +451,8 @@ pub(crate) async fn read_document(
                 503,
             )
         })?;
-        if head != pinned_head {
-            return Err(if plan.is_some() {
+        if head != ctx.pinned_head {
+            return Err(if ctx.plan.is_some() {
                 CliError::new(
                     "STALE_REVISION",
                     "The Git workspace or HEAD changed since preview. Preview again.",
@@ -318,11 +480,11 @@ pub(crate) async fn read_document(
         .map_err(|_| unavailable())?;
     request.headers_mut().insert(
         axum::http::header::AUTHORIZATION,
-        format!("Bearer {}", hub.token().as_str())
+        format!("Bearer {}", ctx.hub.token().as_str())
             .parse()
             .map_err(|_| unavailable())?,
     );
-    guard.ensure_authorized()?;
+    ctx.guard.ensure_authorized()?;
     let mut config = WebSocketConfig::default();
     config.max_message_size = Some(MAX_MESSAGE_BYTES);
     config.max_frame_size = Some(MAX_MESSAGE_BYTES);
@@ -372,7 +534,7 @@ pub(crate) async fn read_document(
                                 } else {
                                     "automationReadOnly"
                                 }] != true
-                                || message["documentId"] != document_id
+                                || message["documentId"] != ctx.document_id
                             {
                                 return Err(CliError::new(
                                     "UNSUPPORTED_SERVER",
@@ -380,8 +542,8 @@ pub(crate) async fn read_document(
                                     409,
                                 ));
                             }
-                            if let Some(id) = history_id {
-                                guard.ensure_authorized()?;
+                            if let Some(id) = ctx.history_id {
+                                ctx.guard.ensure_authorized()?;
                                 socket
                                     .send(Message::Text(
                                         json!({"type":"history-get","id":id}).to_string().into(),
@@ -394,7 +556,7 @@ pub(crate) async fn read_document(
                             }
                         }
                         Some("history-version")
-                            if synced && message["id"].as_str() == history_id =>
+                            if synced && message["id"].as_str() == ctx.history_id =>
                         {
                             return Ok(message);
                         }
@@ -423,397 +585,499 @@ pub(crate) async fn read_document(
             }
         }
     };
-    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), exchange)
+    let snapshot = tokio::time::timeout(Duration::from_secs(30), exchange)
         .await
         .map_err(|_| unavailable())??;
-    guard.ensure_authorized()?;
-    let mut result = json!({"file":relative,"workspace":workspace,"ticket":(!ticket.is_empty()).then_some(ticket)});
-    if let Some(id) = history_id {
-        result["id"] = json!(id);
-        let decoded = STANDARD
-            .decode(snapshot["textBase64"].as_str().unwrap_or(""))
-            .map_err(|_| unavailable())?;
-        result["text"] = json!(String::from_utf8(decoded).map_err(|_| unavailable())?);
-        return Ok(result);
-    }
-    let initialised = snapshot["initialised"] != false;
-    let shared = text.get_string(&doc.transact());
-    result["source"] = json!(if initialised {
-        "shared"
-    } else if ticket.is_empty() {
-        "git-head"
+    Ok(SyncedDocumentSession {
+        socket,
+        doc,
+        text,
+        snapshot,
+        verified_head,
+    })
+}
+
+fn extract_actor_roles(snapshot: &Value) -> Result<Vec<String>, CliError> {
+    Ok(snapshot["identity"]["roles"]
+        .as_array()
+        .ok_or_else(|| {
+            CliError::new(
+                "FORBIDDEN",
+                "The server did not confirm the document identity.",
+                403,
+            )
+        })?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect())
+}
+
+fn require_document_permission(
+    roles: &[String],
+    relative: &str,
+    operation: &str,
+) -> Result<(), CliError> {
+    if eaw_core::permissions::document_control_allowed(Some(roles), relative, operation) {
+        Ok(())
     } else {
-        "ticket-baseline"
-    });
-    result["revision"] =
-        json!(initialised.then(|| cli_digest(&format!("{document_id}\0{shared}"))));
-    if writing || command == "preview" {
-        if !initialised {
-            return Err(CliError::new(
-                "DOCUMENT_NOT_INITIALISED",
-                "Open the document in Review to initialise its shared text first.",
+        Err(CliError::new(
+            "FORBIDDEN",
+            "This account cannot perform that operation on this file.",
+            403,
+        ))
+    }
+}
+
+fn encode_document_anchors(
+    doc: &yrs::Doc,
+    text: &yrs::TextRef,
+    shared: &str,
+    start: usize,
+    end: usize,
+) -> Result<(String, String), CliError> {
+    use yrs::Assoc;
+    let txn = doc.transact();
+    let resolve = |index, assoc| {
+        crate::document_actions::anchor_at(text, &txn, shared, index, assoc).map_err(|_| {
+            CliError::new(
+                "STALE_REVISION",
+                "The document changed. Read it again.",
                 409,
-            ));
-        }
-        let revision = result["revision"].as_str().unwrap_or("");
-        let entry = key.map(|key| locate(&shared, key)).transpose()?;
-        let roles = snapshot["identity"]["roles"]
-            .as_array()
+            )
+        })
+    };
+    Ok((
+        resolve(
+            start,
+            if start == end {
+                Assoc::Before
+            } else {
+                Assoc::After
+            },
+        )?,
+        resolve(end, Assoc::Before)?,
+    ))
+}
+
+fn execute_document_preview(
+    ctx: &DocumentCommandContext<'_>,
+    session: &SyncedDocumentSession,
+    shared: &str,
+    revision: &str,
+    roles: &[String],
+    mut result: Value,
+) -> Result<Value, CliError> {
+    require_document_permission(roles, &ctx.relative, "suggestion-create")?;
+    let entry = ctx
+        .key
+        .map(|key| locate(shared, key))
+        .transpose()?
+        .ok_or_else(|| CliError::new("INVALID_ARGUMENT", "Pass --key to preview a value.", 400))?;
+    let replacement = preview_value(&ctx.input["text"], &entry)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let expires = (SystemTime::now() + Duration::from_secs(900)).min(ctx.grant.expires_at);
+    ctx.plans.insert(
+        id.clone(),
+        CliPlan {
+            grant: ctx.grant.id.clone(),
+            file: ctx.relative.clone(),
+            ticket: ctx.ticket.clone(),
+            workspace: ctx.workspace.clone(),
+            head: ctx.pinned_head.clone(),
+            expires,
+            revision: revision.into(),
+            anchors: encode_document_anchors(
+                &session.doc,
+                &session.text,
+                shared,
+                entry.start_byte,
+                entry.end_byte,
+            )?,
+            entry: entry.clone(),
+            replacement: replacement.clone(),
+            submitted: false,
+        },
+    )?;
+    if ctx.ticket.is_empty()
+        && (!ctx.hub.workspace_ready()
+            || ctx.hub.workspace() != ctx.workspace
+            || ctx.hub.head() != ctx.pinned_head)
+    {
+        return Err(workspace_busy());
+    }
+    ctx.guard.ensure_authorized()?;
+    result["key"] = json!(entry.key);
+    result["line"] = json!(entry.line);
+    result["planId"] = json!(id);
+    result["expiresAt"] = json!(crate::format_utc_iso(expires));
+    result["diff"] = json!({"before": entry.text, "after": replacement});
+    Ok(result)
+}
+
+fn build_write_payload(
+    ctx: &DocumentCommandContext<'_>,
+    session: &SyncedDocumentSession,
+    shared: &str,
+    revision: &str,
+    request_id: &str,
+) -> Result<Value, CliError> {
+    let anchors =
+        |start, end| encode_document_anchors(&session.doc, &session.text, shared, start, end);
+    let mut payload = if let Some(plan) = &ctx.plan {
+        let (start, end) = if plan.revision == revision {
+            anchors(plan.entry.start_byte, plan.entry.end_byte)?
+        } else {
+            plan.anchors.clone()
+        };
+        json!({
+            "type": "suggestion-create",
+            "id": request_id,
+            "expectedRevision": plan.revision,
+            "originalText": plan.entry.text,
+            "replacementText": plan.replacement,
+            "startRelative": start,
+            "endRelative": end,
+        })
+    } else if ctx.command == DocumentCommand::Reply {
+        let kind = match ctx.input["kind"].as_str() {
+            Some("comment") => "comment-reply",
+            Some("suggestion") => "suggestion-reply",
+            _ => {
+                return Err(CliError::new(
+                    "INVALID_ARGUMENT",
+                    "Use --kind comment or suggestion.",
+                    400,
+                ));
+            }
+        };
+        json!({
+            "type": kind,
+            "id": required(&ctx.input["id"], "discussion ID", 128)?,
+            "messageId": request_id,
+            "body": required(&ctx.input["text"], "discussion text", 2048)?,
+        })
+    } else {
+        let entry = ctx
+            .key
+            .map(|key| locate(shared, key))
+            .transpose()?
             .ok_or_else(|| {
-                CliError::new(
-                    "FORBIDDEN",
-                    "The server did not confirm the document identity.",
-                    403,
-                )
-            })?
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let allow = |op| {
-            if eaw_core::permissions::document_control_allowed(Some(&roles), &relative, op) {
-                Ok(())
-            } else {
-                Err(CliError::new(
-                    "FORBIDDEN",
-                    "This account cannot perform that operation on this file.",
-                    403,
-                ))
-            }
-        };
-        let anchors = |start, end| {
-            use yrs::Assoc;
-            let txn = doc.transact();
-            let resolve = |index, assoc| {
-                crate::document_actions::anchor_at(&text, &txn, &shared, index, assoc).map_err(
-                    |_| {
-                        CliError::new(
-                            "STALE_REVISION",
-                            "The document changed. Read it again.",
-                            409,
-                        )
-                    },
-                )
-            };
-            Ok::<_, CliError>((
-                resolve(
-                    start,
-                    if start == end {
-                        Assoc::Before
-                    } else {
-                        Assoc::After
-                    },
-                )?,
-                resolve(end, Assoc::Before)?,
-            ))
-        };
-        if command == "preview" {
-            allow("suggestion-create")?;
-            let entry = entry.ok_or_else(|| {
-                CliError::new("INVALID_ARGUMENT", "Pass --key to preview a value.", 400)
-            })?;
-            let replacement = preview_value(&input["text"], &entry)?;
-            let id = uuid::Uuid::new_v4().to_string();
-            let expires = (SystemTime::now() + Duration::from_secs(900)).min(grant.expires_at);
-            plans.insert(
-                id.clone(),
-                CliPlan {
-                    grant: grant.id.clone(),
-                    file: relative.clone(),
-                    ticket: ticket.into(),
-                    workspace: workspace.clone(),
-                    head: pinned_head.clone(),
-                    expires,
-                    revision: revision.into(),
-                    anchors: anchors(entry.start_byte, entry.end_byte)?,
-                    entry: entry.clone(),
-                    replacement: replacement.clone(),
-                    submitted: false,
-                },
-            )?;
-            if ticket.is_empty()
-                && (!hub.workspace_ready()
-                    || hub.workspace() != workspace
-                    || hub.head() != pinned_head)
-            {
-                return Err(workspace_busy());
-            }
-            guard.ensure_authorized()?;
-            result["key"] = json!(entry.key);
-            result["line"] = json!(entry.line);
-            result["planId"] = json!(id);
-            result["expiresAt"] = json!(crate::format_utc_iso(expires));
-            result["diff"] = json!({"before":entry.text,"after":replacement});
-            return Ok(result);
-        }
-        let request_id = if let Some(id) = plan_id {
-            id
-        } else {
-            request_uuid(&input["requestId"], "request ID")?
-        };
-        let mut payload = if let Some(plan) = &plan {
-            let (start, end) = if plan.revision == revision {
-                anchors(plan.entry.start_byte, plan.entry.end_byte)?
-            } else {
-                plan.anchors.clone()
-            };
-            json!({"type":"suggestion-create","id":request_id,"expectedRevision":plan.revision,
-                "originalText":plan.entry.text,"replacementText":plan.replacement,
-                "startRelative":start,"endRelative":end})
-        } else if command == "reply" {
-            let kind = match input["kind"].as_str() {
-                Some("comment") => "comment-reply",
-                Some("suggestion") => "suggestion-reply",
-                _ => {
-                    return Err(CliError::new(
-                        "INVALID_ARGUMENT",
-                        "Use --kind comment or suggestion.",
-                        400,
-                    ));
-                }
-            };
-            json!({"type":kind,"id":required(&input["id"], "discussion ID",128)?,
-                "messageId":request_id,"body":required(&input["text"],"discussion text",2048)?})
-        } else {
-            let entry = entry.ok_or_else(|| {
                 CliError::new(
                     "INVALID_ARGUMENT",
                     "Pass --key to anchor this operation.",
                     400,
                 )
             })?;
-            let expected = required(&input["revision"], "shared revision from read", 64)?;
-            if command == "reserve" {
-                if entry.key.len() > 256 {
-                    return Err(CliError::new(
-                        "INVALID_ARGUMENT",
-                        "Pass a key within 256 bytes.",
-                        400,
-                    ));
-                }
-                let note = input.get("text").map(|value| {
-                    value.as_str().filter(|note| note.len() <= 1024 && !note.bytes().any(|byte| byte < 32 || byte == 127))
-                        .ok_or_else(|| CliError::new("INVALID_ARGUMENT", "Use a single-line reservation note without control characters, within 1024 bytes.",400))
-                }).transpose()?.unwrap_or("");
-                let start = shared[..entry.start_byte]
-                    .rfind('\n')
-                    .map_or(0, |index| index + 1);
-                let end = shared[entry.end_byte..]
-                    .find('\n')
-                    .map_or(shared.len(), |index| entry.end_byte + index);
-                let (start, end) = anchors(start, end)?;
-                json!({"type":"reservation-create","id":request_id,"comment":note,"initialKeys":[entry.key],
-                    "expectedRevision":expected,"startRelative":start,"endRelative":end})
-            } else {
-                let (start, end) = anchors(entry.start_byte, entry.end_byte)?;
-                json!({"type":"comment-create","id":request_id,"messageId":request_id,"expectedRevision":expected,
-                    "body":required(&input["text"],"discussion text",2048)?,"startRelative":start,"endRelative":end})
+        let expected = required(&ctx.input["revision"], "shared revision from read", 64)?;
+        if ctx.command == DocumentCommand::Reserve {
+            if entry.key.len() > 256 {
+                return Err(CliError::new(
+                    "INVALID_ARGUMENT",
+                    "Pass a key within 256 bytes.",
+                    400,
+                ));
             }
-        };
-        allow(payload["type"].as_str().unwrap_or(""))?;
-        payload["requestId"] = json!(request_id);
-        let _permit = hub
-            .checkout_gate()
-            .document_write()
-            .await
-            .ok_or_else(workspace_busy)?;
-        if !hub.workspace_ready()
-            || workspace != hub.workspace()
-            || (ticket.is_empty()
-                && (hub.head() != pinned_head
-                    || verified_head.as_deref() != Some(pinned_head.as_str())))
-        {
-            return Err(workspace_busy());
-        }
-        if ticket.is_empty() {
-            let repo = hub.options().repo.clone();
-            let expected_workspace = workspace.clone();
-            let expected_head = pinned_head.clone();
-            let checkout_matches = tokio::task::spawn_blocking(move || {
-                crate::repo_sync::repository_snapshot(&repo).is_ok_and(|snap| {
-                    snap.branch == expected_workspace && snap.head == expected_head
+            let note = ctx
+                .input
+                .get("text")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|note| {
+                            note.len() <= 1024
+                                && !note.bytes().any(|byte| byte < 32 || byte == 127)
+                        })
+                        .ok_or_else(|| {
+                            CliError::new(
+                                "INVALID_ARGUMENT",
+                                "Use a single-line reservation note without control characters, within 1024 bytes.",
+                                400,
+                            )
+                        })
                 })
+                .transpose()?
+                .unwrap_or("");
+            let start = shared[..entry.start_byte]
+                .rfind('\n')
+                .map_or(0, |index| index + 1);
+            let end = shared[entry.end_byte..]
+                .find('\n')
+                .map_or(shared.len(), |index| entry.end_byte + index);
+            let (start, end) = anchors(start, end)?;
+            json!({
+                "type": "reservation-create",
+                "id": request_id,
+                "comment": note,
+                "initialKeys": [entry.key],
+                "expectedRevision": expected,
+                "startRelative": start,
+                "endRelative": end,
             })
-            .await
-            .unwrap_or(false);
-            if !checkout_matches {
-                return Err(workspace_busy());
-            }
-        }
-        guard.ensure_authorized()?;
-        let confirmation = async {
-            socket
-                .send(Message::Text(payload.to_string().into()))
-                .await
-                .map_err(|_| outcome_unknown())?;
-            while let Some(Ok(frame)) = socket.next().await {
-                match frame {
-                    Message::Text(frame) => {
-                        let reply: Value =
-                            serde_json::from_str(&frame).map_err(|_| outcome_unknown())?;
-                        validate_server_message(&reply).map_err(|_| outcome_unknown())?;
-                        if reply["type"] == "discussion-result" && reply["requestId"] == request_id
-                        {
-                            return Ok(reply);
-                        }
-                    }
-                    Message::Close(_) => break,
-                    _ => {}
-                }
-            }
-            Err(outcome_unknown())
-        };
-        let reply = tokio::time::timeout(Duration::from_secs(30), confirmation)
-            .await
-            .map_err(|_| outcome_unknown())??;
-        let message = reply["message"]
-            .as_str()
-            .filter(|message| !message.is_empty());
-        match reply["status"].as_str() {
-            Some("saved") => {}
-            Some("stale") => {
-                return Err(CliError::new(
-                    "STALE_REVISION",
-                    "The document or requested operation changed. Read it again.",
-                    409,
-                ));
-            }
-            Some("deleted") => {
-                return Err(match command {
-                    "reserve" => {
-                        CliError::new("RESERVATION_DELETED", "The reservation was deleted.", 404)
-                    }
-                    "submit" => {
-                        CliError::new("SUGGESTION_DELETED", "The suggestion was deleted.", 404)
-                    }
-                    _ => CliError::new(
-                        "DISCUSSION_DELETED",
-                        "The discussion or message was deleted.",
-                        404,
-                    ),
-                });
-            }
-            _ if reply["code"] == "WRITE_REJECTED" => {
-                return Err(CliError::new(
-                    "WRITE_REJECTED",
-                    message.unwrap_or("The server rejected the change."),
-                    409,
-                ));
-            }
-            _ => {
-                return Err(CliError::new(
-                    "WRITE_UNCONFIRMED",
-                    message.unwrap_or("The server did not confirm the write."),
-                    503,
-                ));
-            }
-        }
-        if let Some(id) = plan_id
-            && let Some(plan) = plans.0.lock().expect("CLI plans").get_mut(id)
-        {
-            plan.submitted = true;
-        }
-        result["id"] = payload["id"].clone();
-        result["requestId"] = json!(request_id);
-        if let Some(message_id) = payload.get("messageId") {
-            result["messageId"] = message_id.clone();
-        }
-        result["status"] = json!("saved");
-        return Ok(result);
-    }
-    if command == "read" {
-        let source = if initialised {
-            shared
-        } else if ticket.is_empty() {
-            if !hub.workspace_ready() || hub.workspace() != workspace || hub.head() != pinned_head {
-                return Err(workspace_busy());
-            }
-            hub.git_text(&pinned_head, &relative)
-                .await
-                .map_err(|error| CliError::new("GIT_UNAVAILABLE", error, 503))?
         } else {
-            let ticket = hub
-                .request(
-                    &format!("/api/tickets/{ticket}"),
-                    axum::http::Method::GET,
-                    None,
-                )
-                .await
-                .map_err(|_| unavailable())?;
-            let commit = ticket["ticket"]["baseCommit"]
-                .as_str()
-                .ok_or_else(unavailable)?;
-            if !ticket["ticket"]["files"]
-                .as_array()
-                .is_some_and(|files| files.iter().any(|file| file == &relative))
-            {
-                return Err(CliError::new(
-                    "TICKET_FILE_UNAVAILABLE",
-                    "The file or base commit is unavailable.",
-                    404,
-                ));
-            }
-            hub.git_text(commit, &relative)
-                .await
-                .map_err(|error| CliError::new("GIT_UNAVAILABLE", error, 503))?
-        };
-        if let Some(key) = key {
-            let entry = locate(&source, key)?;
-            result["key"] = json!(key);
-            result["line"] = json!(entry.line);
-            result["text"] = json!(entry.text);
-            if localisation_language(&relative, "") != "english" {
-                let english_res = if ticket.is_empty() {
-                    crate::git::context::english_original_at_commit(
-                        &hub.options().repo,
-                        key,
-                        &pinned_head,
-                    )
-                    .await
-                } else {
-                    use crate::review_server::ReviewHubBackend;
-                    hub.english_original(
-                        hub.options().repo.clone(),
-                        key.to_owned(),
-                        ticket.to_owned(),
-                    )
-                    .await
-                };
-                result["english"] = english_res.ok().map_or(Value::Null, |original| {
-                    json!({"commit":original.commit,"matches":original.matches.into_iter().take(20).collect::<Vec<_>>()})
-                });
-            }
-        } else {
-            result["text"] = json!(source);
+            let (start, end) = anchors(entry.start_byte, entry.end_byte)?;
+            json!({
+                "type": "comment-create",
+                "id": request_id,
+                "messageId": request_id,
+                "expectedRevision": expected,
+                "body": required(&ctx.input["text"], "discussion text", 2048)?,
+                "startRelative": start,
+                "endRelative": end,
+            })
         }
+    };
+    payload["requestId"] = json!(request_id);
+    Ok(payload)
+}
+
+async fn execute_document_write(
+    ctx: &DocumentCommandContext<'_>,
+    session: &mut SyncedDocumentSession,
+    shared: &str,
+    revision: &str,
+    roles: &[String],
+    mut result: Value,
+) -> Result<Value, CliError> {
+    let request_id = if let Some(id) = ctx.plan_id {
+        id
     } else {
-        let mut items = Vec::new();
-        if command == "history" {
-            result["headId"] = json!(
-                snapshot["historyHeadId"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-            );
-            if initialised {
-                items = snapshot["history"].as_array().cloned().unwrap_or_default();
-            }
-        } else if initialised {
-            items = review_items(input, &snapshot, &text, &doc.transact(), &shared, key)?;
-        }
-        if let Some(fields) = page(&items, input)?.as_object() {
-            result
-                .as_object_mut()
-                .expect("CLI response is an object")
-                .extend(fields.clone());
-        }
-    }
-    if ticket.is_empty()
-        && (!hub.workspace_ready() || hub.workspace() != workspace || hub.head() != pinned_head)
+        request_uuid(&ctx.input["requestId"], "request ID")?
+    };
+    let payload = build_write_payload(ctx, session, shared, revision, request_id)?;
+    require_document_permission(roles, &ctx.relative, payload["type"].as_str().unwrap_or(""))?;
+
+    let _permit = ctx
+        .hub
+        .checkout_gate()
+        .document_write()
+        .await
+        .ok_or_else(workspace_busy)?;
+    if !ctx.hub.workspace_ready()
+        || ctx.workspace != ctx.hub.workspace()
+        || (ctx.ticket.is_empty()
+            && (ctx.hub.head() != ctx.pinned_head
+                || session.verified_head.as_deref() != Some(ctx.pinned_head.as_str())))
     {
         return Err(workspace_busy());
     }
-    guard.ensure_authorized()?;
+    if ctx.ticket.is_empty() {
+        let repo = ctx.hub.options().repo.clone();
+        let expected_workspace = ctx.workspace.clone();
+        let expected_head = ctx.pinned_head.clone();
+        let checkout_matches = tokio::task::spawn_blocking(move || {
+            crate::repo_sync::repository_snapshot(&repo)
+                .is_ok_and(|snap| snap.branch == expected_workspace && snap.head == expected_head)
+        })
+        .await
+        .unwrap_or(false);
+        if !checkout_matches {
+            return Err(workspace_busy());
+        }
+    }
+    ctx.guard.ensure_authorized()?;
+
+    let confirmation = async {
+        session
+            .socket
+            .send(Message::Text(payload.to_string().into()))
+            .await
+            .map_err(|_| outcome_unknown())?;
+        while let Some(Ok(frame)) = session.socket.next().await {
+            match frame {
+                Message::Text(frame) => {
+                    let reply: Value =
+                        serde_json::from_str(&frame).map_err(|_| outcome_unknown())?;
+                    validate_server_message(&reply).map_err(|_| outcome_unknown())?;
+                    if reply["type"] == "discussion-result" && reply["requestId"] == request_id {
+                        return Ok(reply);
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        Err(outcome_unknown())
+    };
+    let reply = tokio::time::timeout(Duration::from_secs(30), confirmation)
+        .await
+        .map_err(|_| outcome_unknown())??;
+    let message = reply["message"]
+        .as_str()
+        .filter(|message| !message.is_empty());
+    match reply["status"].as_str() {
+        Some("saved") => {}
+        Some("stale") => {
+            return Err(CliError::new(
+                "STALE_REVISION",
+                "The document or requested operation changed. Read it again.",
+                409,
+            ));
+        }
+        Some("deleted") => {
+            return Err(match ctx.command {
+                DocumentCommand::Reserve => {
+                    CliError::new("RESERVATION_DELETED", "The reservation was deleted.", 404)
+                }
+                DocumentCommand::Submit => {
+                    CliError::new("SUGGESTION_DELETED", "The suggestion was deleted.", 404)
+                }
+                _ => CliError::new(
+                    "DISCUSSION_DELETED",
+                    "The discussion or message was deleted.",
+                    404,
+                ),
+            });
+        }
+        _ if reply["code"] == "WRITE_REJECTED" => {
+            return Err(CliError::new(
+                "WRITE_REJECTED",
+                message.unwrap_or("The server rejected the change."),
+                409,
+            ));
+        }
+        _ => {
+            return Err(CliError::new(
+                "WRITE_UNCONFIRMED",
+                message.unwrap_or("The server did not confirm the write."),
+                503,
+            ));
+        }
+    }
+    if let Some(id) = ctx.plan_id
+        && let Some(plan) = ctx.plans.0.lock().expect("CLI plans").get_mut(id)
+    {
+        plan.submitted = true;
+    }
+    result["id"] = payload["id"].clone();
+    result["requestId"] = json!(request_id);
+    if let Some(message_id) = payload.get("messageId") {
+        result["messageId"] = message_id.clone();
+    }
+    result["status"] = json!("saved");
     Ok(result)
+}
+
+async fn execute_document_read(
+    ctx: &DocumentCommandContext<'_>,
+    shared: String,
+    initialised: bool,
+    result: &mut Value,
+) -> Result<(), CliError> {
+    let source = if initialised {
+        shared
+    } else if ctx.ticket.is_empty() {
+        if !ctx.hub.workspace_ready()
+            || ctx.hub.workspace() != ctx.workspace
+            || ctx.hub.head() != ctx.pinned_head
+        {
+            return Err(workspace_busy());
+        }
+        ctx.hub
+            .git_text(&ctx.pinned_head, &ctx.relative)
+            .await
+            .map_err(|error| CliError::new("GIT_UNAVAILABLE", error, 503))?
+    } else {
+        let ticket_meta = ctx
+            .hub
+            .request(
+                &format!("/api/tickets/{}", ctx.ticket),
+                axum::http::Method::GET,
+                None,
+            )
+            .await
+            .map_err(|_| unavailable())?;
+        let commit = ticket_meta["ticket"]["baseCommit"]
+            .as_str()
+            .ok_or_else(unavailable)?;
+        if !ticket_meta["ticket"]["files"]
+            .as_array()
+            .is_some_and(|files| files.iter().any(|file| file == &ctx.relative))
+        {
+            return Err(CliError::new(
+                "TICKET_FILE_UNAVAILABLE",
+                "The file or base commit is unavailable.",
+                404,
+            ));
+        }
+        ctx.hub
+            .git_text(commit, &ctx.relative)
+            .await
+            .map_err(|error| CliError::new("GIT_UNAVAILABLE", error, 503))?
+    };
+    if let Some(key) = ctx.key {
+        let entry = locate(&source, key)?;
+        result["key"] = json!(key);
+        result["line"] = json!(entry.line);
+        result["text"] = json!(entry.text);
+        if localisation_language(&ctx.relative, "") != "english" {
+            let english_res = if ctx.ticket.is_empty() {
+                crate::git::context::english_original_at_commit(
+                    &ctx.hub.options().repo,
+                    key,
+                    &ctx.pinned_head,
+                )
+                .await
+            } else {
+                use crate::review_server::ReviewHubBackend;
+                ctx.hub
+                    .english_original(
+                        ctx.hub.options().repo.clone(),
+                        key.to_owned(),
+                        ctx.ticket.clone(),
+                    )
+                    .await
+            };
+            result["english"] = english_res.ok().map_or(Value::Null, |original| {
+                json!({
+                    "commit": original.commit,
+                    "matches": original.matches.into_iter().take(20).collect::<Vec<_>>(),
+                })
+            });
+        }
+    } else {
+        result["text"] = json!(source);
+    }
+    Ok(())
+}
+
+fn execute_document_listing(
+    ctx: &DocumentCommandContext<'_>,
+    session: &SyncedDocumentSession,
+    shared: &str,
+    initialised: bool,
+    result: &mut Value,
+) -> Result<(), CliError> {
+    let mut items = Vec::new();
+    if ctx.command == DocumentCommand::History {
+        result["headId"] = json!(
+            session.snapshot["historyHeadId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+        );
+        if initialised {
+            items = session.snapshot["history"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+        }
+    } else if initialised {
+        items = review_items(
+            ctx.input,
+            &session.snapshot,
+            &session.text,
+            &session.doc.transact(),
+            shared,
+            ctx.key,
+        )?;
+    }
+    if let Some(fields) = page(&items, ctx.input)?.as_object() {
+        result
+            .as_object_mut()
+            .expect("CLI response is an object")
+            .extend(fields.clone());
+    }
+    Ok(())
 }
 
 fn unavailable() -> CliError {

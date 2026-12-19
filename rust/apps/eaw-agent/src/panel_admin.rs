@@ -732,66 +732,32 @@ async fn admin_backup_run(
         return resp;
     }
 
-    let run_once = |exe: std::path::PathBuf,
-                    server: String,
-                    dest: String,
-                    keep: Option<u16>,
-                    target: String| async move {
-        tokio::task::spawn_blocking(move || {
-            let mut cmd = Command::new(&exe);
-            cmd.creation_flags(CREATE_NO_WINDOW).args([
-                "backup-run",
-                "--server",
-                &server,
-                "--credential-target",
-                &target,
-            ]);
-            if !dest.trim().is_empty() {
-                cmd.args(["--destination", dest.trim()]);
-            }
-            if let Some(k) = keep {
-                cmd.args(["--keep", &k.to_string()]);
-            }
-            cmd.output()
-        })
-        .await
-    };
+    let destination =
+        (!payload.destination.trim().is_empty()).then(|| payload.destination.trim().to_owned());
+    let keep = payload.keep.unwrap_or(14);
 
     for attempt in 0..2 {
-        match run_once(
-            state.exe.clone(),
-            server.clone(),
-            payload.destination.clone(),
-            payload.keep,
-            target.clone(),
-        )
-        .await
-        {
-            Ok(Ok(out)) if out.status.success() => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let parsed = serde_json::from_str::<Value>(stdout.trim())
-                    .unwrap_or_else(|_| json!({ "output": stdout.trim() }));
-                return ok_json(parsed);
-            }
-            Ok(Ok(out)) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                if attempt == 0 && crate::backup_client::is_unauthorized_error_text(&stderr) {
-                    if let Err(resp) = refresh_backup_credential(&state, &server).await {
-                        return resp;
-                    }
-                    continue;
+        let request = crate::backup_client::ManagedBackupRequest {
+            server: server.clone(),
+            destination: destination.clone(),
+            keep,
+            credential_target: Some(target.clone()),
+            passphrase_target: None,
+        };
+        match crate::backup_client::run_managed_backup(request).await {
+            Ok(summary) => return ok_json(summary),
+            Err(crate::backup_client::BackupError::Unauthorized(_)) if attempt == 0 => {
+                if let Err(resp) = refresh_backup_credential(&state, &server).await {
+                    return resp;
                 }
-                return err_json(
-                    StatusCode::BAD_GATEWAY,
-                    if stderr.is_empty() {
-                        "Backup failed".to_owned()
-                    } else {
-                        stderr
-                    },
-                );
             }
-            Ok(Err(err)) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-            Err(err) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+            Err(crate::backup_client::BackupError::InvalidArgument(msg)) => {
+                return err_json(StatusCode::BAD_REQUEST, msg);
+            }
+            Err(crate::backup_client::BackupError::AlreadyRunning) => {
+                return err_json(StatusCode::CONFLICT, "Backup is already running");
+            }
+            Err(err) => return err_json(StatusCode::BAD_GATEWAY, err.to_string()),
         }
     }
     err_json(StatusCode::BAD_GATEWAY, "Backup failed")

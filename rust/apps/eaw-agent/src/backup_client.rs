@@ -148,15 +148,57 @@ fn format_http_error(status: reqwest::StatusCode, body: &[u8]) -> String {
     }
 }
 
-/// Returns true when stderr from `eaw-agent backup-run` indicates an HTTP 401
-/// rejection formatted by `format_http_error`.
-pub(crate) fn is_unauthorized_error_text(stderr: &str) -> bool {
-    stderr.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed.starts_with("401 Unauthorized:")
-            || trimmed.starts_with("401:")
-            || trimmed.contains("401 Unauthorized:")
-    })
+/// Typed error returned by backup client operations so callers (e.g. Control Panel
+/// automatic token refresh) can match HTTP 401 and validation errors without parsing text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupError {
+    InvalidArgument(String),
+    Unauthorized(String),
+    Http { status: u16, message: String },
+    AlreadyRunning,
+    Other(String),
+}
+
+impl BackupError {
+    fn from_http(status: reqwest::StatusCode, body: &[u8]) -> Self {
+        let message = format_http_error(status, body);
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            Self::Unauthorized(message)
+        } else {
+            Self::Http {
+                status: status.as_u16(),
+                message,
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for BackupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidArgument(msg)
+            | Self::Unauthorized(msg)
+            | Self::Http { message: msg, .. }
+            | Self::Other(msg) => f.write_str(msg),
+            Self::AlreadyRunning => f.write_str("Backup is already running"),
+        }
+    }
+}
+
+impl std::error::Error for BackupError {}
+
+impl From<BackupError> for String {
+    fn from(err: BackupError) -> Self {
+        err.to_string()
+    }
+}
+
+pub(crate) struct ManagedBackupRequest {
+    pub server: String,
+    pub destination: Option<String>,
+    pub keep: u16,
+    pub credential_target: Option<String>,
+    pub passphrase_target: Option<String>,
 }
 
 async fn read_bounded(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
@@ -328,21 +370,26 @@ pub async fn run_backup_command(argv: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-async fn execute(options: BackupOptions) -> Result<(serde_json::Value, usize), String> {
+async fn execute(options: BackupOptions) -> Result<(serde_json::Value, usize), BackupError> {
     if options.token.is_empty() {
-        return Err("Set EAW_HUB_ADMIN_TOKEN or pass --token-file PATH".into());
+        return Err(BackupError::InvalidArgument(
+            "Set EAW_HUB_ADMIN_TOKEN or pass --token-file PATH".into(),
+        ));
     }
     if !options.unencrypted && options.passphrase.is_empty() {
-        return Err(
+        return Err(BackupError::InvalidArgument(
             "Set EAW_HUB_BACKUP_PASSPHRASE, use --passphrase-file, or explicitly pass --unencrypted"
                 .into(),
-        );
+        ));
     }
     if !options.unencrypted && options.passphrase.encode_utf16().count() < 12 {
-        return Err("Backup passphrase must contain at least 12 characters".into());
+        return Err(BackupError::InvalidArgument(
+            "Backup passphrase must contain at least 12 characters".into(),
+        ));
     }
 
-    let (base, loopback) = normalize_backup_http_base(&options.server)?;
+    let (base, loopback) =
+        normalize_backup_http_base(&options.server).map_err(BackupError::InvalidArgument)?;
     let url = format!("{base}/api/admin/backup");
     let mut builder = reqwest::Client::builder()
         .redirect(Policy::none())
@@ -352,21 +399,21 @@ async fn execute(options: BackupOptions) -> Result<(serde_json::Value, usize), S
     }
     let client = builder
         .build()
-        .map_err(|err| format!("Could not initialize HTTP client: {err}"))?;
+        .map_err(|err| BackupError::Other(format!("Could not initialize HTTP client: {err}")))?;
 
     let response = client
         .get(&url)
         .bearer_auth(options.token.as_str())
         .send()
         .await
-        .map_err(|err| format!("Backup download failed: {err}"))?;
+        .map_err(|err| BackupError::Other(format!("Backup download failed: {err}")))?;
 
     let status = response.status();
     if status != StatusCode::OK {
         let err_body = read_bounded(response, MAX_ERROR_BODY_BYTES)
             .await
             .unwrap_or_default();
-        return Err(format_http_error(status, &err_body));
+        return Err(BackupError::from_http(status, &err_body));
     }
 
     let content_type = response
@@ -374,9 +421,11 @@ async fn execute(options: BackupOptions) -> Result<(serde_json::Value, usize), S
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    validate_backup_content_type(content_type.as_deref())?;
+    validate_backup_content_type(content_type.as_deref()).map_err(BackupError::Other)?;
 
-    let downloaded = read_bounded(response, MAX_BACKUP_BYTES).await?;
+    let downloaded = read_bounded(response, MAX_BACKUP_BYTES)
+        .await
+        .map_err(BackupError::Other)?;
     let passphrase = options.passphrase.clone();
     let unencrypted = options.unencrypted;
     let (bundle, file_count) =
@@ -390,7 +439,8 @@ async fn execute(options: BackupOptions) -> Result<(serde_json::Value, usize), S
             Ok((bytes, file_count))
         })
         .await
-        .map_err(|err| format!("Backup processing task failed: {err}"))??;
+        .map_err(|err| BackupError::Other(format!("Backup processing task failed: {err}")))?
+        .map_err(BackupError::Other)?;
 
     let output = if file_count == 0
         && let Some(empty_path) = options.empty_output
@@ -414,9 +464,9 @@ async fn execute(options: BackupOptions) -> Result<(serde_json::Value, usize), S
     if !options.unencrypted
         && (bundle.len() <= 55 || !eaw_core::backup_crypto::is_encrypted_backup(&bundle))
     {
-        return Err("Missing encrypted backup header".into());
+        return Err(BackupError::Other("Missing encrypted backup header".into()));
     }
-    write_backup_file(&output, &bundle)?;
+    write_backup_file(&output, &bundle).map_err(BackupError::Other)?;
     let summary = json!({
         "backup": output.to_string_lossy(),
         "bytes": bundle.len(),
@@ -460,15 +510,17 @@ mod tests {
             ),
             "503 Service Unavailable: Backup upstream unavailable"
         );
-        let unauth = format_http_error(
+        let unauth = BackupError::from_http(
             reqwest::StatusCode::UNAUTHORIZED,
             br#"{"error":"invalid token"}"#,
         );
-        assert_eq!(unauth, "401 Unauthorized: invalid token");
-        assert!(is_unauthorized_error_text(&unauth));
-        assert!(!is_unauthorized_error_text(
-            "Could not connect to 127.0.0.1:4010"
-        ));
+        assert_eq!(
+            unauth,
+            BackupError::Unauthorized("401 Unauthorized: invalid token".into())
+        );
+        assert_eq!(unauth.to_string(), "401 Unauthorized: invalid token");
+        let srv_err = BackupError::from_http(reqwest::StatusCode::INTERNAL_SERVER_ERROR, b"boom");
+        assert!(matches!(srv_err, BackupError::Http { status: 500, .. }));
     }
 
     #[test]
@@ -601,6 +653,152 @@ fn rotate(dir: &Path, new: &Path, prefix: &str, keep: usize) -> std::io::Result<
     Ok((files.len() + 1).min(keep))
 }
 
+/// Owns a Win32 named mutex on a dedicated blocking thread so it can be held safely
+/// across `.await` points (`Send`) while guaranteeing `ReleaseMutex` runs on the exact
+/// OS thread that acquired it.
+struct AsyncNamedMutexGuard {
+    release_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    holder: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl AsyncNamedMutexGuard {
+    async fn acquire(name: &'static str) -> Result<Option<Self>, BackupError> {
+        let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let holder =
+            tokio::task::spawn_blocking(move || {
+                match eaw_win::desktop::MutexGuard::acquire(name) {
+                    Ok(Some(_guard)) => {
+                        let _ = acquired_tx.send(Ok(true));
+                        let _ = release_rx.blocking_recv();
+                    }
+                    Ok(None) => {
+                        let _ = acquired_tx.send(Ok(false));
+                    }
+                    Err(err) => {
+                        let _ = acquired_tx.send(Err(err.to_string()));
+                    }
+                }
+            });
+        match acquired_rx.await {
+            Ok(Ok(true)) => Ok(Some(Self {
+                release_tx: Some(release_tx),
+                holder: Some(holder),
+            })),
+            Ok(Ok(false)) => {
+                let _ = holder.await;
+                Ok(None)
+            }
+            Ok(Err(err)) => {
+                let _ = holder.await;
+                Err(BackupError::Other(err))
+            }
+            Err(_) => Err(BackupError::Other("Backup lock task aborted".into())),
+        }
+    }
+
+    async fn release(mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(holder) = self.holder.take() {
+            let _ = holder.await;
+        }
+    }
+}
+
+impl Drop for AsyncNamedMutexGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+pub(crate) async fn run_managed_backup(
+    request: ManagedBackupRequest,
+) -> Result<serde_json::Value, BackupError> {
+    use eaw_win::credentials;
+    let (normalized_base, _) =
+        normalize_backup_http_base(&request.server).map_err(BackupError::InvalidArgument)?;
+    let default_target = credentials::target(&request.server, "BackupToken")
+        .map_err(|err| BackupError::InvalidArgument(err.to_string()))?;
+    let dest = match request
+        .destination
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(path) => std::path::absolute(path)
+            .map_err(|err| BackupError::InvalidArgument(err.to_string()))?,
+        None => eaw_win::documents_dir()
+            .map_err(|err| BackupError::Other(err.to_string()))?
+            .join("EaW Hub Backups"),
+    };
+    if !(1..=365).contains(&request.keep) {
+        return Err(BackupError::InvalidArgument(
+            "Expected --keep 1..365".into(),
+        ));
+    }
+    let read_secret = |target: &str| -> Result<Zeroizing<String>, BackupError> {
+        let entry = credentials::read(target)
+            .map_err(|err| BackupError::Other(err.to_string()))?
+            .filter(|c| !c.secret.is_empty())
+            .ok_or_else(|| BackupError::InvalidArgument(format!("No credential for {target}")))?;
+        Ok(entry.secret)
+    };
+    let token = read_secret(
+        request
+            .credential_target
+            .as_deref()
+            .unwrap_or(default_target.as_str()),
+    )?;
+    let passphrase = read_secret(
+        request
+            .passphrase_target
+            .as_deref()
+            .unwrap_or("EaWLocalisationHub.BackupPassphrase"),
+    )?;
+    if passphrase.encode_utf16().count() < 12 {
+        return Err(BackupError::InvalidArgument(
+            "Backup passphrase must contain at least 12 characters".into(),
+        ));
+    }
+    let prefix = server_backup_prefix(&normalized_base);
+    let empty_prefix = empty_server_backup_prefix(&normalized_base);
+    let stamp = format_utc_iso(SystemTime::now()).replace(':', "-");
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let output = dest.join(format!("{prefix}{stamp}-{unique}.eawhub.enc"));
+    let empty_output = dest.join(format!("{empty_prefix}{stamp}-{unique}.eawhub.enc"));
+    let options = BackupOptions {
+        server: request.server,
+        token,
+        passphrase,
+        output: Some(output.clone()),
+        empty_output: Some(empty_output),
+        unencrypted: false,
+        token_file: None,
+        passphrase_file: None,
+    };
+    let guard = AsyncNamedMutexGuard::acquire(r"Local\EaWHubBackupRun")
+        .await?
+        .ok_or(BackupError::AlreadyRunning)?;
+    let outcome = async {
+        let (mut result, file_count) = execute(options).await?;
+        if file_count == 0 {
+            result["rotationSkippedEmpty"] = true.into();
+        } else {
+            let retained = rotate(&dest, &output, &prefix, request.keep as usize)
+                .map_err(|err| BackupError::Other(err.to_string()))?;
+            result["retained"] = retained.into();
+        }
+        Ok(result)
+    }
+    .await;
+    guard.release().await;
+    outcome
+}
+
 pub async fn managed(args: &[String], schedule: bool) -> crate::desktop_commands::Result<()> {
     use eaw_win::credentials;
     let mut allowed = vec!["--server", "--destination", "--keep"];
@@ -611,36 +809,28 @@ pub async fn managed(args: &[String], schedule: bool) -> crate::desktop_commands
     });
     let flags = crate::desktop_commands::options(args, &allowed)?;
     let server = *flags.get("--server").ok_or("Missing --server")?;
-    let (normalized_base, _) = normalize_backup_http_base(server)?;
-    let default = credentials::target(server, "BackupToken")?;
-    let dest = match flags.get("--destination") {
-        Some(s) => std::path::absolute(s)?,
-        None => eaw_win::documents_dir()?.join("EaW Hub Backups"),
-    };
     let keep = flags.get("--keep").unwrap_or(&"14").parse::<u16>()?;
     if !(1..=365).contains(&keep) {
         return Err("Expected --keep 1..365".into());
     }
-    let secret = |target: &str| -> crate::desktop_commands::Result<_> {
-        Ok(credentials::read(target)?
-            .filter(|c| !c.secret.is_empty())
-            .ok_or(format!("No credential for {target}"))?
-            .secret)
-    };
-    let token = secret(
-        flags
-            .get("--credential-target")
-            .unwrap_or(&default.as_str()),
-    )?;
-    let passphrase = secret(
-        flags
-            .get("--passphrase-target")
-            .unwrap_or(&"EaWLocalisationHub.BackupPassphrase"),
-    )?;
-    if passphrase.encode_utf16().count() < 12 {
-        return Err("Backup passphrase must contain at least 12 characters".into());
-    }
     if schedule {
+        let _ = normalize_backup_http_base(server)?;
+        let default = credentials::target(server, "BackupToken")?;
+        let dest = match flags.get("--destination") {
+            Some(s) => std::path::absolute(s)?,
+            None => eaw_win::documents_dir()?.join("EaW Hub Backups"),
+        };
+        let secret = |target: &str| -> crate::desktop_commands::Result<_> {
+            Ok(credentials::read(target)?
+                .filter(|c| !c.secret.is_empty())
+                .ok_or(format!("No credential for {target}"))?
+                .secret)
+        };
+        let _token = secret(&default)?;
+        let passphrase = secret("EaWLocalisationHub.BackupPassphrase")?;
+        if passphrase.encode_utf16().count() < 12 {
+            return Err("Backup passphrase must contain at least 12 characters".into());
+        }
         let name = *flags
             .get("--task-name")
             .unwrap_or(&"EaW Localisation Hub Backup");
@@ -660,30 +850,14 @@ pub async fn managed(args: &[String], schedule: bool) -> crate::desktop_commands
         return Ok(());
     }
     eaw_win::desktop::detach_private_console();
-    let prefix = server_backup_prefix(&normalized_base);
-    let empty_prefix = empty_server_backup_prefix(&normalized_base);
-    let stamp = format_utc_iso(SystemTime::now()).replace(':', "-");
-    let unique = uuid::Uuid::new_v4().simple().to_string();
-    let output = dest.join(format!("{prefix}{stamp}-{unique}.eawhub.enc"));
-    let empty_output = dest.join(format!("{empty_prefix}{stamp}-{unique}.eawhub.enc"));
-    let options = BackupOptions {
-        server: server.into(),
-        token,
-        passphrase,
-        output: Some(output.clone()),
-        empty_output: Some(empty_output),
-        unencrypted: false,
-        token_file: None,
-        passphrase_file: None,
-    };
-    let _guard = eaw_win::desktop::MutexGuard::acquire(r"Local\EaWHubBackupRun")?
-        .ok_or("Backup is already running")?;
-    let (mut result, file_count) = execute(options).await?;
-    if file_count == 0 {
-        result["rotationSkippedEmpty"] = true.into();
-    } else {
-        result["retained"] = rotate(&dest, &output, &prefix, keep as usize)?.into();
-    }
+    let result = run_managed_backup(ManagedBackupRequest {
+        server: server.to_owned(),
+        destination: flags.get("--destination").map(|s| (*s).to_owned()),
+        keep,
+        credential_target: flags.get("--credential-target").map(|s| (*s).to_owned()),
+        passphrase_target: flags.get("--passphrase-target").map(|s| (*s).to_owned()),
+    })
+    .await?;
     println!("{result}");
     Ok(())
 }

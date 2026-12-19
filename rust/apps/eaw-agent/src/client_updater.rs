@@ -40,15 +40,17 @@ struct Selection<'a> {
     checksum: &'a Asset,
 }
 
-fn version(s: &str) -> Option<[u32; 4]> {
-    let s = s.strip_suffix("-rs").unwrap_or(s);
-    let (base, rev) = s.split_once("-beta.").or_else(|| s.split_once('F'))?;
+fn parse_release_version(raw: &str) -> Option<[u32; 4]> {
+    let trimmed = raw.strip_suffix("-rs").unwrap_or(raw);
+    let (base, rev) = trimmed
+        .split_once("-beta.")
+        .or_else(|| trimmed.split_once('F'))?;
     let parts = base
         .split('.')
         .chain([rev])
-        .map(|s| {
-            if s.bytes().all(|b| b.is_ascii_digit()) {
-                s.parse().ok()
+        .map(|segment| {
+            if segment.bytes().all(|byte| byte.is_ascii_digit()) {
+                segment.parse().ok()
             } else {
                 None
             }
@@ -56,16 +58,22 @@ fn version(s: &str) -> Option<[u32; 4]> {
         .collect::<Option<Vec<_>>>()?;
     parts.try_into().ok()
 }
-fn select<'a>(installed: &str, releases: &'a [Release]) -> Result<Option<Selection<'a>>> {
-    let mut highest = version(installed).ok_or("Invalid installed version")?;
+
+fn select_newer_release<'a>(
+    installed: &str,
+    releases: &'a [Release],
+) -> Result<Option<Selection<'a>>> {
+    let mut highest = parse_release_version(installed).ok_or("Invalid installed version")?;
     let mut best = None;
-    for r in releases.iter().filter(|r| !r.draft) {
-        let tag = r
+    for release in releases.iter().filter(|release| !release.draft) {
+        let tag = release
             .tag_name
             .strip_prefix("v.")
-            .or_else(|| r.tag_name.strip_prefix('v'))
-            .unwrap_or(&r.tag_name);
-        let Some(parts) = version(tag) else { continue };
+            .or_else(|| release.tag_name.strip_prefix('v'))
+            .unwrap_or(&release.tag_name);
+        let Some(parts) = parse_release_version(tag) else {
+            continue;
+        };
         if parts <= highest {
             continue;
         }
@@ -74,18 +82,22 @@ fn select<'a>(installed: &str, releases: &'a [Release]) -> Result<Option<Selecti
             .strip_suffix("-rs")
             .unwrap_or(tag)
             .replace("-beta.", "F");
-        for v in [canonical, legacy] {
-            let name = format!("EaW-Localisation-Hub-Setup-{v}.exe");
-            let find = |n: &str| {
-                r.assets
+        for candidate_version in [canonical, legacy] {
+            let installer_name = format!("EaW-Localisation-Hub-Setup-{candidate_version}.exe");
+            let find_uploaded = |asset_name: &str| {
+                release
+                    .assets
                     .iter()
-                    .find(|a| a.name == n && a.state == "uploaded")
+                    .find(|asset| asset.name == asset_name && asset.state == "uploaded")
             };
-            if let (Some(installer), Some(checksum)) =
-                (find(&name), find(&format!("{name}.sha256")))
-            {
-                for a in [installer, checksum] {
-                    if a.browser_download_url != format!("{PREFIX}{}/{}", r.tag_name, a.name) {
+            if let (Some(installer), Some(checksum)) = (
+                find_uploaded(&installer_name),
+                find_uploaded(&format!("{installer_name}.sha256")),
+            ) {
+                for asset in [installer, checksum] {
+                    if asset.browser_download_url
+                        != format!("{PREFIX}{}/{}", release.tag_name, asset.name)
+                    {
                         return Err("Unexpected GitHub release URL".into());
                     }
                 }
@@ -94,7 +106,7 @@ fn select<'a>(installed: &str, releases: &'a [Release]) -> Result<Option<Selecti
                 }
                 highest = parts;
                 best = Some(Selection {
-                    version: v,
+                    version: candidate_version,
                     installer,
                     checksum,
                 });
@@ -105,12 +117,12 @@ fn select<'a>(installed: &str, releases: &'a [Release]) -> Result<Option<Selecti
     Ok(best)
 }
 
-fn client(api: bool) -> Result<Client> {
+fn build_http_client(api_only: bool) -> Result<Client> {
     Ok(Client::builder()
         .user_agent("EaWLocalisationHub-Updater")
         .https_only(true)
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
-        .redirect(if api {
+        .redirect(if api_only {
             Policy::none()
         } else {
             Policy::limited(8)
@@ -118,79 +130,91 @@ fn client(api: bool) -> Result<Client> {
         .connect_timeout(Duration::from_secs(15))
         .build()?)
 }
-async fn releases() -> Result<Vec<Release>> {
-    let mut r = client(true)?
+
+async fn fetch_github_releases() -> Result<Vec<Release>> {
+    let mut response = build_http_client(true)?
         .get(API)
         .timeout(Duration::from_secs(20))
         .send()
         .await?;
-    if r.status() != StatusCode::OK {
-        return Err(format!("GitHub API: {}", r.status()).into());
+    if response.status() != StatusCode::OK {
+        return Err(format!("GitHub API: {}", response.status()).into());
     }
-    let mut buf = Vec::new();
-    while let Some(chunk) = r.chunk().await? {
-        if buf.len() + chunk.len() > 16 * 1024 * 1024 {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > 16 * 1024 * 1024 {
             return Err("Release list too large".into());
         }
-        buf.extend_from_slice(&chunk);
+        body.extend_from_slice(&chunk);
     }
-    Ok(serde_json::from_slice(&buf)?)
+    Ok(serde_json::from_slice(&body)?)
 }
 
-async fn save(
+async fn download_asset(
     http: &Client,
-    a: &Asset,
-    path: &Path,
-    idle: Duration,
-    mut progress: impl FnMut(u64) -> Result<()>,
+    asset: &Asset,
+    target_path: &Path,
+    idle_timeout: Duration,
+    mut on_progress: impl FnMut(u64) -> Result<()>,
 ) -> Result<String> {
-    let mut r = tokio::time::timeout(
-        idle,
-        http.get(&a.browser_download_url)
+    let mut response = tokio::time::timeout(
+        idle_timeout,
+        http.get(&asset.browser_download_url)
             .timeout(Duration::from_secs(600))
             .send(),
     )
     .await??;
-    if r.status() != StatusCode::OK || r.content_length().is_some_and(|n| n != a.size) {
+    if response.status() != StatusCode::OK
+        || response
+            .content_length()
+            .is_some_and(|expected_len| expected_len != asset.size)
+    {
         return Err("Unexpected response status or size".into());
     }
-    let mut file = fs::File::create_new(path)?;
-    let mut hash = Sha256::new();
+    let mut file = fs::File::create_new(target_path)?;
+    let mut hasher = Sha256::new();
     let mut received = 0;
-    let mut last = None::<Instant>;
-    while let Some(chunk) = tokio::time::timeout(idle, r.chunk()).await?? {
+    let mut last_report = None::<Instant>;
+    while let Some(chunk) = tokio::time::timeout(idle_timeout, response.chunk()).await?? {
         received += chunk.len() as u64;
-        if received > a.size {
+        if received > asset.size {
             return Err("Oversized asset".into());
         }
         file.write_all(&chunk)?;
-        hash.update(&chunk);
-        if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) || received == a.size {
-            progress(received)?;
-            last = Some(Instant::now());
+        hasher.update(&chunk);
+        if last_report.is_none_or(|ts| ts.elapsed() >= Duration::from_millis(250))
+            || received == asset.size
+        {
+            on_progress(received)?;
+            last_report = Some(Instant::now());
         }
     }
-    if received != a.size {
+    if received != asset.size {
         return Err("Incomplete asset".into());
     }
     file.sync_all()?;
-    let actual = hex::encode(hash.finalize());
-    if a.digest
+    let actual_digest = hex::encode(hasher.finalize());
+    if asset
+        .digest
         .as_ref()
-        .is_some_and(|s| !s.eq_ignore_ascii_case(&format!("sha256:{actual}")))
+        .is_some_and(|expected| !expected.eq_ignore_ascii_case(&format!("sha256:{actual_digest}")))
     {
         return Err("GitHub digest mismatch".into());
     }
-    Ok(actual)
+    Ok(actual_digest)
 }
 
-fn verify(selection: &Selection, hash: &str, text: &str) -> Result<()> {
-    let (expected, filename) = text
+fn verify_installer_checksum(
+    selection: &Selection,
+    actual_hash: &str,
+    checksum_text: &str,
+) -> Result<()> {
+    let (expected_hash, filename) = checksum_text
         .trim()
         .split_once([' ', '\t'])
         .ok_or("Invalid checksum")?;
     if filename.trim_start_matches([' ', '\t']) != selection.installer.name
-        || !expected.eq_ignore_ascii_case(hash)
+        || !expected_hash.eq_ignore_ascii_case(actual_hash)
     {
         return Err("Installer checksum or name mismatch".into());
     }
@@ -208,12 +232,12 @@ impl Status<'_> {
         &self,
         stage: &str,
         message: &str,
-        v: &str,
-        n: u64,
-        total: u64,
+        version: &str,
+        bytes_received: u64,
+        bytes_total: u64,
     ) -> serde_json::Value {
-        let percent = if total > 0 {
-            Some((100 * u128::from(n)) / u128::from(total))
+        let percent = if bytes_total > 0 {
+            Some((100 * u128::from(bytes_received)) / u128::from(bytes_total))
         } else if matches!(stage, "complete" | "restart-required") {
             Some(100)
         } else {
@@ -223,39 +247,47 @@ impl Status<'_> {
             "OperationId": self.operation_id.map(|id| id.to_string()),
             "Stage": stage,
             "Message": message,
-            "Version": v,
+            "Version": version,
             "InstallRequested": self.install,
             "ProgressPercent": percent,
-            "BytesReceived": n,
-            "BytesTotal": total,
+            "BytesReceived": bytes_received,
+            "BytesTotal": bytes_total,
             "UpdatedAt": crate::format_utc_iso(SystemTime::now()),
         })
     }
     fn write_atomic(target: &Path, record: &serde_json::Value) -> Result<()> {
         let parent = target.parent().ok_or("Missing status directory")?;
         let tmp = parent.join(format!("update-status.{}.tmp", Uuid::new_v4()));
-        if let Err(e) = fs::write(&tmp, record.to_string()).and_then(|_| fs::rename(&tmp, target)) {
+        if let Err(err) = fs::write(&tmp, record.to_string()).and_then(|_| fs::rename(&tmp, target))
+        {
             let _ = fs::remove_file(tmp);
-            return Err(e.into());
+            return Err(err.into());
         }
         Ok(())
     }
-    fn report(&self, stage: &str, message: &str, v: &str, n: u64, total: u64) -> Result<()> {
-        let record = self.build_record(stage, message, v, n, total);
+    fn report(
+        &self,
+        stage: &str,
+        message: &str,
+        version: &str,
+        bytes_received: u64,
+        bytes_total: u64,
+    ) -> Result<()> {
+        let record = self.build_record(stage, message, version, bytes_received, bytes_total);
         if self.install {
             Self::write_atomic(&self.state.join("update-status.json"), &record)?;
         }
         if self.json {
             let _ = writeln!(std::io::stdout(), "{record}");
         } else if stage != "downloading" {
-            let _ = writeln!(std::io::stdout(), "{stage} {v} {message}");
+            let _ = writeln!(std::io::stdout(), "{stage} {version} {message}");
         }
         Ok(())
     }
     /// Publish an initialization failure for this operation without overwriting
     /// `update-status.json` owned by another active update.
-    fn report_isolated_error(&self, message: &str, v: &str) {
-        let record = self.build_record("error", message, v, 0, 0);
+    fn report_isolated_error(&self, message: &str, version: &str) {
+        let record = self.build_record("error", message, version, 0, 0);
         if self.install
             && let Some(id) = self.operation_id
             && fs::create_dir_all(self.state).is_ok()
@@ -268,30 +300,33 @@ impl Status<'_> {
     }
 }
 
-fn installed(root: &Path) -> Result<String> {
-    if !root.join("eaw-agent.exe").is_file() || !root.join("review/EaWReview.exe").is_file() {
+fn read_installed_version(install_root: &Path) -> Result<String> {
+    if !install_root.join("eaw-agent.exe").is_file()
+        || !install_root.join("review/EaWReview.exe").is_file()
+    {
         return Err("Expected an installed client, not a source checkout".into());
     }
-    let v = fs::read_to_string(root.join("VERSION"))?
+    let installed_version = fs::read_to_string(install_root.join("VERSION"))?
         .trim_start_matches('\u{feff}')
         .trim()
         .to_owned();
-    version(&v).ok_or("Invalid VERSION")?;
-    let meta = root.join("client-metadata.json");
-    if meta.exists()
-        && serde_json::from_slice::<serde_json::Value>(&fs::read(meta)?)?["version"] != v
+    parse_release_version(&installed_version).ok_or("Invalid VERSION")?;
+    let metadata_path = install_root.join("client-metadata.json");
+    if metadata_path.exists()
+        && serde_json::from_slice::<serde_json::Value>(&fs::read(metadata_path)?)?["version"]
+            != installed_version
     {
         return Err("Inconsistent client metadata".into());
     }
-    Ok(v)
+    Ok(installed_version)
 }
 
-fn finish(process: &Process, timeout: u32) -> Result<()> {
+fn close_or_terminate_process(process: &Process, grace_timeout_ms: u32) -> Result<()> {
     if process.wait(0)? {
         return Ok(());
     }
     process.close_windows()?;
-    if !process.wait(timeout)? {
+    if !process.wait(grace_timeout_ms)? {
         process.terminate()?;
         if !process.wait(5000)? {
             return Err("Process still running".into());
@@ -300,46 +335,46 @@ fn finish(process: &Process, timeout: u32) -> Result<()> {
     Ok(())
 }
 
-async fn stop(
-    root: &Path,
-    state: &Path,
+async fn stop_installation_processes(
+    install_root: &Path,
+    state_dir: &Path,
     owner: Option<&Process>,
-    stopped: &mut bool,
+    stopped_any: &mut bool,
 ) -> Result<()> {
-    let installed_agent = root.join("eaw-agent.exe");
+    let installed_agent = install_root.join("eaw-agent.exe");
     // Close the tray FIRST (while UPDATE_STOPPING_EVENT is already signaled so the
     // tray cannot launch a new Agent and must account for any starting_child).
     eaw_win::tray::close_for_update(&installed_agent)?;
-    for review in desktop::processes_at(&root.join("review").join("EaWReview.exe"))? {
+    for review in desktop::processes_at(&install_root.join("review").join("EaWReview.exe"))? {
         if owner.is_none() {
-            *stopped = true;
+            *stopped_any = true;
         }
-        finish(&review, 3000)?;
+        close_or_terminate_process(&review, 3000)?;
     }
     match desktop_commands::inspect_registered_agent(
-        state,
+        state_dir,
         &installed_agent,
-        Some(&root.join("node.exe")),
+        Some(&install_root.join("node.exe")),
     )
     .await?
     {
         RegisteredAgent::None => {}
         RegisteredAgent::LegacyNode { pid, process } => {
             if owner.is_none() {
-                *stopped = true;
+                *stopped_any = true;
             }
             desktop_commands::terminate_verified_legacy_node(pid, &process)?;
         }
         RegisteredAgent::Native { pid, process } => {
             if owner.is_none() {
-                *stopped = true;
+                *stopped_any = true;
             }
             // The connection can close while the Agent is already draining.
             // Keep the original process handle and re-confirm the listener
             // before retrying. Never interrupt a pending checkout write.
-            if desktop_commands::shutdown(state, pid).await.is_err()
+            if desktop_commands::shutdown(state_dir, pid).await.is_err()
                 && !process.wait(1000)?
-                && let Err(error) = desktop_commands::shutdown(state, pid).await
+                && let Err(error) = desktop_commands::shutdown(state_dir, pid).await
                 && !process.wait(9000)?
             {
                 return Err(format!("Agent did not stop after retry: {error}").into());
@@ -354,9 +389,9 @@ async fn stop(
     }
     // Close the confirmed owner (which in Stage 3C may itself be an `eaw-agent.exe`
     // control-panel process) BEFORE the final check for remaining installation binaries.
-    *stopped = true;
-    if let Some(owner) = owner {
-        finish(owner, 5000)?;
+    *stopped_any = true;
+    if let Some(owner_process) = owner {
+        close_or_terminate_process(owner_process, 5000)?;
     }
     // Confirm no unregistered `eaw-agent.exe` from this installation remains running
     // before launching Setup.
@@ -366,90 +401,106 @@ async fn stop(
     Ok(())
 }
 
-struct Work(PathBuf);
-impl Drop for Work {
+struct TempWorkDir(PathBuf);
+impl Drop for TempWorkDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-async fn download(
+async fn download_and_verify_installer(
     status: &Status<'_>,
     selected: &Selection<'_>,
-    work: &Path,
+    work_dir: &Path,
 ) -> Result<(PathBuf, fs::File)> {
-    let a = selected.installer;
-    let path = work.join(&a.name);
-    let http = client(false)?;
+    let installer_asset = selected.installer;
+    let installer_path = work_dir.join(&installer_asset.name);
+    let http = build_http_client(false)?;
     status.report(
         "downloading",
         "Downloading installer",
         &selected.version,
         0,
-        a.size,
+        installer_asset.size,
     )?;
-    let hash = save(&http, a, &path, IDLE, |n| {
-        status.report(
-            "downloading",
-            "Downloading installer",
-            &selected.version,
-            n,
-            a.size,
-        )
-    })
+    let downloaded_hash = download_asset(
+        &http,
+        installer_asset,
+        &installer_path,
+        IDLE,
+        |bytes_received| {
+            status.report(
+                "downloading",
+                "Downloading installer",
+                &selected.version,
+                bytes_received,
+                installer_asset.size,
+            )
+        },
+    )
     .await?;
     status.report("verifying", "Verifying SHA-256", &selected.version, 0, 0)?;
-    let checksum = work.join(&selected.checksum.name);
+    let checksum_path = work_dir.join(&selected.checksum.name);
     tokio::time::timeout(
         IDLE,
-        save(&http, selected.checksum, &checksum, IDLE, |_| Ok(())),
+        download_asset(&http, selected.checksum, &checksum_path, IDLE, |_| Ok(())),
     )
     .await??;
-    verify(selected, &hash, &fs::read_to_string(checksum)?)?;
+    verify_installer_checksum(
+        selected,
+        &downloaded_hash,
+        &fs::read_to_string(checksum_path)?,
+    )?;
     // Hold a read-only sharing handle until Setup exits. Verify the bytes
     // actually on disk, including the final size, before stopping anything.
     use std::os::windows::fs::OpenOptionsExt;
-    let mut image = fs::OpenOptions::new()
+    let mut image_handle = fs::OpenOptions::new()
         .read(true)
         .share_mode(1)
-        .open(&path)?;
-    let mut stored = Sha256::new();
-    if std::io::copy(&mut image, &mut stored)? != a.size || hex::encode(stored.finalize()) != hash {
+        .open(&installer_path)?;
+    let mut stored_hasher = Sha256::new();
+    if std::io::copy(&mut image_handle, &mut stored_hasher)? != installer_asset.size
+        || hex::encode(stored_hasher.finalize()) != downloaded_hash
+    {
         return Err("Downloaded installer changed".into());
     }
-    Ok((path, image))
+    Ok((installer_path, image_handle))
 }
 
-async fn cancellable<T>(
+async fn run_cancellable<T>(
     operation: impl Future<Output = Result<T>>,
     cancel: impl Future<Output = ()>,
 ) -> Result<Option<T>> {
-    tokio::select! {biased; _=cancel=>Ok(None),result=operation=>result.map(Some)}
+    tokio::select! {
+        biased;
+        () = cancel => Ok(None),
+        result = operation => result.map(Some),
+    }
 }
 
 async fn update(
-    root: &Path,
+    install_root: &Path,
     installed_version: &str,
     status: &Status<'_>,
     owner: Option<&Process>,
     cancel_event: Option<NamedEvent>,
-    fetch: impl Future<Output = Result<Vec<Release>>>,
+    fetch_releases: impl Future<Output = Result<Vec<Release>>>,
 ) -> Result<()> {
-    let mut stopped = false;
+    let mut stopped_any = false;
     let result = perform_update(
-        root,
+        install_root,
         installed_version,
         status,
         owner,
         cancel_event,
-        fetch,
-        &mut stopped,
+        fetch_releases,
+        &mut stopped_any,
     )
     .await;
-    let owner_exited = owner.is_some_and(|p| p.wait(0).unwrap_or(false));
+    let owner_exited = owner.is_some_and(|proc| proc.wait(0).unwrap_or(false));
     finish_update(status, installed_version, result, || {
-        if stopped || owner_exited {
-            reopen_panel_after_update(root)?;
+        if stopped_any || owner_exited {
+            reopen_panel_after_update(install_root)?;
         }
         Ok(())
     })
@@ -493,42 +544,42 @@ fn finish_update(
 }
 
 async fn perform_update(
-    root: &Path,
+    install_root: &Path,
     installed_version: &str,
     status: &Status<'_>,
     owner: Option<&Process>,
     cancel_event: Option<NamedEvent>,
-    fetch: impl Future<Output = Result<Vec<Release>>>,
-    stopped: &mut bool,
+    fetch_releases: impl Future<Output = Result<Vec<Release>>>,
+    stopped_any: &mut bool,
 ) -> Result<()> {
-    let cancelled = || status.report("cancelled", "Update cancelled", "", 0, 0);
+    let report_cancelled = || status.report("cancelled", "Update cancelled", "", 0, 0);
     let cancel_ref = cancel_event.as_ref();
-    // Bind `_work` BEFORE `_image`: Rust drops local bindings in reverse order, so
-    // `_image` closes its FILE_SHARE_READ handle before `Work::drop` removes the directory.
-    let (s, path, _work, _image) = {
-        let signal = async {
+    // Bind `_work_dir` BEFORE `_image_handle`: Rust drops local bindings in reverse order, so
+    // `_image_handle` closes its FILE_SHARE_READ handle before `TempWorkDir::drop` removes the directory.
+    let (target_version, installer_path, _work_dir, _image_handle) = {
+        let cancel_signal = async {
             let ctrl_c = async {
                 if tokio::signal::ctrl_c().await.is_err() {
                     std::future::pending::<()>().await
                 }
             };
-            let named = async {
-                let Some(ev) = cancel_ref else {
+            let named_cancel = async {
+                let Some(event) = cancel_ref else {
                     std::future::pending::<()>().await;
                     return;
                 };
-                while !ev.is_signaled() {
+                while !event.is_signaled() {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             };
             tokio::select! {
                 () = ctrl_c => {}
-                () = named => {}
+                () = named_cancel => {}
             }
         };
-        tokio::pin!(signal);
+        tokio::pin!(cancel_signal);
         if cancel_ref.is_some_and(NamedEvent::is_signaled) {
-            return cancelled();
+            return report_cancelled();
         }
         if status.install {
             status.report(
@@ -539,32 +590,36 @@ async fn perform_update(
                 0,
             )?;
         }
-        let Some(list) = cancellable(fetch, &mut signal).await? else {
-            return cancelled();
+        let Some(release_list) = run_cancellable(fetch_releases, &mut cancel_signal).await? else {
+            return report_cancelled();
         };
-        let Some(s) = select(installed_version, &list)? else {
+        let Some(selected) = select_newer_release(installed_version, &release_list)? else {
             return status.report("current", "No newer release", installed_version, 0, 0);
         };
         if !status.install {
-            return status.report("available", "Update available", &s.version, 0, 0);
+            return status.report("available", "Update available", &selected.version, 0, 0);
         }
-        let updates = status.state.join("updates");
-        fs::create_dir_all(&updates)?;
-        let dir = updates.join(Uuid::new_v4().simple().to_string());
-        fs::create_dir(&dir)?;
-        let work = Work(dir);
-        let Some((path, image)) = cancellable(download(status, &s, &work.0), &mut signal).await?
+        let updates_dir = status.state.join("updates");
+        fs::create_dir_all(&updates_dir)?;
+        let temp_dir_path = updates_dir.join(Uuid::new_v4().simple().to_string());
+        fs::create_dir(&temp_dir_path)?;
+        let work_dir = TempWorkDir(temp_dir_path);
+        let Some((installer_path, image_handle)) = run_cancellable(
+            download_and_verify_installer(status, &selected, &work_dir.0),
+            &mut cancel_signal,
+        )
+        .await?
         else {
-            return cancelled();
+            return report_cancelled();
         };
-        (s.version, path, work, image)
+        (selected.version, installer_path, work_dir, image_handle)
     };
-    if let Some(p) = owner
-        && p.wait(0)?
+    if let Some(owner_process) = owner
+        && owner_process.wait(0)?
     {
-        return cancelled();
+        return report_cancelled();
     }
-    if installed(root)? != installed_version {
+    if read_installed_version(install_root)? != installed_version {
         return Err("Installation changed while downloading".into());
     }
     // Atomically check final cancellation and close the cancel event under the
@@ -583,26 +638,28 @@ async fn perform_update(
         was_signaled
     };
     if cancelled_late {
-        return cancelled();
+        return report_cancelled();
     }
-    status.report("installing", "Starting Setup", &s, 0, 0)?;
+    status.report("installing", "Starting Setup", &target_version, 0, 0)?;
     let _stopping_gate = {
         let _start_gate = MutexGuard::acquire_timeout(AGENT_START_GATE_MUTEX, 5000)?
             .ok_or("Timed out waiting for Agent startup gate")?;
         NamedEvent::create(UPDATE_STOPPING_EVENT, true, true)?
     };
-    stop(root, status.state, owner, stopped).await?;
-    let args = format!(
+    stop_installation_processes(install_root, status.state, owner, stopped_any).await?;
+    let setup_args = format!(
         "/SILENT /SP- /NORESTART /RESTARTEXITCODE=3010 /CLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /DIR=\"{}\"",
-        root.display()
+        install_root.display()
     );
-    match desktop::run_setup(&path, &args)? {
-        None | Some(2 | 5) => cancelled(),
-        Some(0) if installed(root)? == s => status.report("complete", "Client updated", &s, 0, 0),
-        Some(3010) if installed(root)? == s => status.report(
+    match desktop::run_setup(&installer_path, &setup_args)? {
+        None | Some(2 | 5) => report_cancelled(),
+        Some(0) if read_installed_version(install_root)? == target_version => {
+            status.report("complete", "Client updated", &target_version, 0, 0)
+        }
+        Some(3010) if read_installed_version(install_root)? == target_version => status.report(
             "restart-required",
             "Client updated; restart Windows to finish",
-            &s,
+            &target_version,
             0,
             0,
         ),
@@ -644,30 +701,30 @@ impl Drop for WorkerCleanupGuard {
 
 // Windows locks the executable image until exit. Hand off only explicit installs,
 // never checks. Cleanup is restricted to a generated worker name in local state.
-fn worker(state: &Path, id: Uuid) -> PathBuf {
-    state.join(format!("update-{id}.exe"))
+fn worker_exe_path(state_dir: &Path, worker_id: Uuid) -> PathBuf {
+    state_dir.join(format!("update-{worker_id}.exe"))
 }
 
-fn worker_id_for_exe(exe: &Path, state: &Path) -> Option<Uuid> {
+fn worker_id_for_exe(exe: &Path, state_dir: &Path) -> Option<Uuid> {
     let stem = exe.file_stem()?.to_str()?;
     let (prefix, rest) = stem.split_at_checked("update-".len())?;
     if !prefix.eq_ignore_ascii_case("update-") {
         return None;
     }
     let id = rest.parse::<Uuid>().ok()?;
-    desktop::same_image_path(exe, &worker(state, id)).then_some(id)
+    desktop::same_image_path(exe, &worker_exe_path(state_dir, id)).then_some(id)
 }
 
-fn cleanup_worker_file(state: &Path, id: Uuid) -> Result<()> {
-    let path = worker(state, id);
+fn cleanup_worker_file(state_dir: &Path, worker_id: Uuid) -> Result<()> {
+    let path = worker_exe_path(state_dir, worker_id);
     for _ in 0..100 {
         match fs::remove_file(&path) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                 std::thread::sleep(Duration::from_millis(100))
             }
-            Err(e) => return Err(e.into()),
+            Err(err) => return Err(err.into()),
         }
     }
     Err("Update worker still running".into())
@@ -767,10 +824,11 @@ pub async fn run(args: &[String]) -> Result<()> {
         return Err("Invalid installation path".into());
     }
     if install
-        && let (Ok(cur), Ok(inst)) = (fs::canonicalize(&exe), fs::canonicalize(&installed_exe))
-        && cur == inst
+        && let (Ok(current_canonical), Ok(installed_canonical)) =
+            (fs::canonicalize(&exe), fs::canonicalize(&installed_exe))
+        && current_canonical == installed_canonical
     {
-        let _ = installed(&root)?;
+        let _ = read_installed_version(&root)?;
         let op_id = operation_id.ok_or("Missing operation ID")?;
         // Two-way handshake: parent holds the cancel event continuously and creates
         // `go_ev` unsignaled. Only if the worker signals `ready_ev` within the
@@ -780,12 +838,12 @@ pub async fn run(args: &[String]) -> Result<()> {
         let ready_ev = NamedEvent::create(&ready_event_name(op_id), false, false)?;
         let go_ev = NamedEvent::create(&go_event_name(op_id), false, false)?;
         fs::create_dir_all(&state)?;
-        let copy = worker(&state, Uuid::new_v4());
-        if let Err(e) = fs::copy(&exe, &copy) {
-            let _ = fs::remove_file(&copy);
-            return Err(e.into());
+        let worker_copy = worker_exe_path(&state, Uuid::new_v4());
+        if let Err(err) = fs::copy(&exe, &worker_copy) {
+            let _ = fs::remove_file(&worker_copy);
+            return Err(err.into());
         }
-        let mut cmd = std::process::Command::new(&copy);
+        let mut cmd = std::process::Command::new(&worker_copy);
         cmd.creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -797,15 +855,15 @@ pub async fn run(args: &[String]) -> Result<()> {
         }
         let mut child = match cmd.spawn() {
             Ok(child) => child,
-            Err(e) => {
-                let _ = fs::remove_file(&copy);
-                return Err(e.into());
+            Err(err) => {
+                let _ = fs::remove_file(&worker_copy);
+                return Err(err.into());
             }
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while !ready_ev.wait_ms(50)? {
             if child.try_wait()?.is_some() {
-                let _ = fs::remove_file(&copy);
+                let _ = fs::remove_file(&worker_copy);
                 return Err("Update worker exited before initializing".into());
             }
             if Instant::now() >= deadline {
@@ -813,7 +871,7 @@ pub async fn run(args: &[String]) -> Result<()> {
             }
         }
         if child.try_wait()?.is_some() {
-            let _ = fs::remove_file(&copy);
+            let _ = fs::remove_file(&worker_copy);
             return Err("Update worker exited before starting".into());
         }
         go_ev.set()?;
@@ -837,7 +895,7 @@ pub async fn run(args: &[String]) -> Result<()> {
     // Open the worker's own handle to the cancel event BEFORE completing the two-way
     // handshake with the parent so ownership is continuous and timed-out workers abort.
     let cancel_event = if let Some(op_id) = operation_id {
-        let ev = NamedEvent::create(&cancel_event_name(op_id), false, false)?;
+        let cancel_ev = NamedEvent::create(&cancel_event_name(op_id), false, false)?;
         if worker_id.is_some() {
             let Some(go_ev) = NamedEvent::open_wait(&go_event_name(op_id))? else {
                 return Err("Update parent timed out before handshake".into());
@@ -851,7 +909,7 @@ pub async fn run(args: &[String]) -> Result<()> {
                 return Err(msg.into());
             }
         }
-        Some(ev)
+        Some(cancel_ev)
     } else {
         None
     };
@@ -865,7 +923,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         sweep_stale_workers(&state, &exe);
     }
     let init = (|| -> Result<(String, Option<Process>)> {
-        let v = installed(&root)?;
+        let installed_version = read_installed_version(&root)?;
         let owner = if !install {
             None
         } else {
@@ -875,18 +933,20 @@ pub async fn run(args: &[String]) -> Result<()> {
             ) {
                 (None, None) => None,
                 (Some(pid), Some(ticks)) => {
-                    let p = Process::open(pid.parse()?)?;
-                    if p.started_ticks()? != ticks.parse::<u64>()? || p.wait(0)? {
+                    let owner_process = Process::open(pid.parse()?)?;
+                    if owner_process.started_ticks()? != ticks.parse::<u64>()?
+                        || owner_process.wait(0)?
+                    {
                         return Err("Update owner changed".into());
                     }
-                    Some(p)
+                    Some(owner_process)
                 }
                 _ => return Err("Specify both owner PID and start ticks".into()),
             }
         };
-        Ok((v, owner))
+        Ok((installed_version, owner))
     })();
-    let (v, owner) = match init {
+    let (installed_version, owner) = match init {
         Ok(ready) => ready,
         Err(err) => {
             if install {
@@ -895,7 +955,15 @@ pub async fn run(args: &[String]) -> Result<()> {
             return Err(err);
         }
     };
-    update(&root, &v, &status, owner.as_ref(), cancel_event, releases()).await
+    update(
+        &root,
+        &installed_version,
+        &status,
+        owner.as_ref(),
+        cancel_event,
+        fetch_github_releases(),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -917,10 +985,10 @@ mod tests {
                 .into(),
         }
     }
-    fn temp() -> Work {
+    fn temp() -> TempWorkDir {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
         fs::create_dir(&dir).unwrap();
-        Work(dir)
+        TempWorkDir(dir)
     }
     #[tokio::test]
     async fn check_does_not_create_state_or_download() {
@@ -932,7 +1000,7 @@ mod tests {
             json: true,
             operation_id: None,
         };
-        assert!(installed(&dir.0).is_err());
+        assert!(read_installed_version(&dir.0).is_err());
         let mut list = [
             release("v0.8.9-beta.4", "0.8.9F4"),
             release("v.0.8.9F5", "0.8.9-beta.5"),
@@ -940,20 +1008,33 @@ mod tests {
         ];
         list[1].assets.pop();
         list[2].draft = true;
-        assert!(select("0.8.9-beta.4", &list).unwrap().is_none());
-        let s = select("0.8.9F3", &list).unwrap().unwrap();
-        assert_eq!(s.version, "0.8.9F4");
-        let hash = "a".repeat(64);
-        assert!(verify(&s, &hash, &format!("{hash}  {}\r\n", s.installer.name)).is_ok());
         assert!(
-            verify(
-                &s,
+            select_newer_release("0.8.9-beta.4", &list)
+                .unwrap()
+                .is_none()
+        );
+        let selected = select_newer_release("0.8.9F3", &list).unwrap().unwrap();
+        assert_eq!(selected.version, "0.8.9F4");
+        let hash = "a".repeat(64);
+        assert!(
+            verify_installer_checksum(
+                &selected,
                 &hash,
-                &format!("{}  {}", "b".repeat(64), s.installer.name)
+                &format!("{hash}  {}\r\n", selected.installer.name)
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_installer_checksum(
+                &selected,
+                &hash,
+                &format!("{}  {}", "b".repeat(64), selected.installer.name)
             )
             .is_err()
         );
-        assert!(verify(&s, &hash, &format!("{hash}  wrong.exe")).is_err());
+        assert!(
+            verify_installer_checksum(&selected, &hash, &format!("{hash}  wrong.exe")).is_err()
+        );
         update(&dir.0, "0.8.9F3", &status, None, None, async {
             Ok(list.into())
         })
@@ -962,7 +1043,7 @@ mod tests {
         assert!(!state.exists());
         let mut bad = release("v0.8.9F4", "0.8.9F4");
         bad.assets[0].browser_download_url = "https://example.org/setup.exe".into();
-        assert!(select("0.8.9F3", &[bad]).is_err());
+        assert!(select_newer_release("0.8.9F3", &[bad]).is_err());
     }
 
     #[test]
@@ -996,7 +1077,9 @@ mod tests {
         // Corrupt JSON must not block updates.
         fs::write(state.join("agent-instance.json"), "{truncated").unwrap();
         let mut stopped = false;
-        stop(&root, &state, None, &mut stopped).await.unwrap();
+        stop_installation_processes(&root, &state, None, &mut stopped)
+            .await
+            .unwrap();
         assert!(stopped);
 
         // Recycled PID (current test process with old timestamp) must not block updates.
@@ -1007,7 +1090,9 @@ mod tests {
         });
         fs::write(state.join("agent-instance.json"), recycled.to_string()).unwrap();
         stopped = false;
-        stop(&root, &state, None, &mut stopped).await.unwrap();
+        stop_installation_processes(&root, &state, None, &mut stopped)
+            .await
+            .unwrap();
         assert!(stopped);
 
         // Elevated/SYSTEM PID (PID 4 = Windows System process -> ERROR_ACCESS_DENIED)
@@ -1019,7 +1104,9 @@ mod tests {
         });
         fs::write(state.join("agent-instance.json"), system.to_string()).unwrap();
         stopped = false;
-        stop(&root, &state, None, &mut stopped).await.unwrap();
+        stop_installation_processes(&root, &state, None, &mut stopped)
+            .await
+            .unwrap();
         assert!(stopped);
     }
 
@@ -1042,8 +1129,8 @@ mod tests {
         cleanup_worker_file(&dir.0, id).unwrap();
 
         // Sweep deletes stale update-<uuid>.exe files while keeping current exe and unrelated files.
-        let stale = worker(&dir.0, Uuid::new_v4());
-        let active = worker(&dir.0, Uuid::new_v4());
+        let stale = worker_exe_path(&dir.0, Uuid::new_v4());
+        let active = worker_exe_path(&dir.0, Uuid::new_v4());
         let unrelated = dir.0.join("update-status.json");
         fs::write(&stale, b"old").unwrap();
         fs::write(&active, b"active").unwrap();
@@ -1190,7 +1277,7 @@ mod tests {
         fs::write(&file, b"installer").unwrap();
         {
             let (_work, _image) = {
-                let work = Work(dir.clone());
+                let work = TempWorkDir(dir.clone());
                 let image = fs::OpenOptions::new()
                     .read(true)
                     .share_mode(1)
@@ -1219,13 +1306,13 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = Client::builder().no_proxy().build().unwrap();
         let dir = temp();
-        let mut a = release("v1.0.0F1", "1.0.0F1").assets.remove(0);
-        a.browser_download_url = base.clone();
+        let mut asset = release("v1.0.0F1", "1.0.0F1").assets.remove(0);
+        asset.browser_download_url = base.clone();
         let mut bytes = 0;
         let out = dir.0.join("test");
         assert_eq!(
-            save(&http, &a, &out, IDLE, |n| {
-                bytes = n;
+            download_asset(&http, &asset, &out, IDLE, |received| {
+                bytes = received;
                 Ok(())
             })
             .await
@@ -1234,21 +1321,25 @@ mod tests {
         );
         assert_eq!(bytes, 3);
         fs::remove_file(&out).unwrap();
-        a.size = 4;
-        assert!(save(&http, &a, &out, IDLE, |_| Ok(())).await.is_err());
-        a.size = 3;
-        a.digest = Some("sha256:wrong".into());
+        asset.size = 4;
         assert!(
-            save(&http, &a, &out, IDLE, |_| Ok(()))
+            download_asset(&http, &asset, &out, IDLE, |_| Ok(()))
+                .await
+                .is_err()
+        );
+        asset.size = 3;
+        asset.digest = Some("sha256:wrong".into());
+        assert!(
+            download_asset(&http, &asset, &out, IDLE, |_| Ok(()))
                 .await
                 .unwrap_err()
                 .to_string()
                 .contains("digest")
         );
         fs::remove_file(&out).unwrap();
-        a.browser_download_url = format!("{base}/stall");
+        asset.browser_download_url = format!("{base}/stall");
         assert!(
-            save(&http, &a, &out, Duration::from_millis(100), |_| Ok(()))
+            download_asset(&http, &asset, &out, Duration::from_millis(100), |_| Ok(()))
                 .await
                 .unwrap_err()
                 .is::<tokio::time::error::Elapsed>()
@@ -1256,12 +1347,12 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut tx = Some(tx);
         let cancel_path = dir.0.join("cancel");
-        let op = save(&http, &a, &cancel_path, IDLE, |_| {
+        let op = download_asset(&http, &asset, &cancel_path, IDLE, |_| {
             tx.take().unwrap().send(()).unwrap();
             Ok(())
         });
         assert!(
-            cancellable(op, async { rx.await.unwrap() })
+            run_cancellable(op, async { rx.await.unwrap() })
                 .await
                 .unwrap()
                 .is_none()
