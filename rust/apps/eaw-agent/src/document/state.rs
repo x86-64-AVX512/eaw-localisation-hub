@@ -8,6 +8,8 @@ use yrs::UndoManager;
 
 use crate::document_disk::DocumentDisk;
 
+use super::protocol::{DiskConflict, ProjectionMeta};
+
 pub(super) const MAX_PROJECTION_RETRIES: u8 = 2;
 pub(super) const MAX_PROJECTION_DEFERRALS: u8 = 5;
 pub(super) const MAX_DISK_MERGE_RETRIES: u8 = 3;
@@ -352,7 +354,7 @@ pub(super) struct RegularDiskState {
     pub(super) projection_generation: u64,
     pub(super) personal: Option<String>,
     pub(super) personal_raw: Option<(String, String)>,
-    pub(super) projection_meta: Value,
+    pub(super) projection_meta: ProjectionMeta,
 }
 
 impl RegularDiskState {
@@ -374,15 +376,12 @@ impl RegularDiskState {
             projection_generation: 0,
             personal: None,
             personal_raw: None,
-            projection_meta: Value::Null,
+            projection_meta: ProjectionMeta::default(),
         }
     }
 
     pub(super) fn has_git_conflicts(&self) -> bool {
-        !self.git_mode
-            && self.projection_meta["gitConflicts"]
-                .as_array()
-                .is_some_and(|conflicts| !conflicts.is_empty())
+        !self.git_mode && !self.projection_meta.git_conflicts.is_empty()
     }
 }
 
@@ -722,7 +721,7 @@ pub(super) struct DiskMerge {
 pub(super) struct DiskResolution {
     pub(super) revision: String,
     pub(super) snapshot: DiskMergeSnapshot,
-    pub(super) conflicts: Vec<Value>,
+    pub(super) conflicts: Vec<DiskConflict>,
     pub(super) choices: serde_json::Map<String, Value>,
 }
 

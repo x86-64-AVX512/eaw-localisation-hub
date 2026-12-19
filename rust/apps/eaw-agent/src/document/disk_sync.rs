@@ -7,7 +7,6 @@ use eaw_core::text::{
     compute_single_replace, normalise_line_endings, utf8_byte_offset_to_utf16_index,
     without_utf8_bom,
 };
-use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 use yrs::{GetString, Text, Transact};
@@ -18,12 +17,17 @@ use crate::git::run_git_sync_bounded;
 use crate::tracked_fs::MAX_TRACKED_TEXT_BYTES;
 
 use super::crdt_ops::hash_text;
+use super::protocol::{
+    AgentToHub, AgentToReview, ConflictSource, DiskMergeCheckPatches, DiskMergeResultPayload,
+    PersonalProjectionPayload, ProjectionBaseSource, ProjectionPatch, TicketFileSnapshot,
+    parse_typed_value,
+};
 use super::state::{
     CheckoutMatch, DiskMerge, DiskMergeSnapshot, DiskResolution, DiskSyncState,
     MAX_MATERIALISE_RETRIES, MaterialiseOutcome, PendingCrdt, PendingMaterialise,
     PendingProjection, ProjectionPending, RoomKind,
 };
-use super::{Room, RoomSocket, send, send_json};
+use super::{Room, RoomSocket, send, send_hub};
 
 impl Room {
     pub(super) async fn reset_disk_baseline(&mut self) -> Result<(), String> {
@@ -33,25 +37,13 @@ impl Room {
                 .split_once(':')
                 .and_then(|(namespace, _)| namespace.strip_prefix("ticket-"))
                 .ok_or("Некорректный идентификатор тикетного документа.")?;
-            let snapshot = self.hub.ticket_file(ticket, &self.relative).await?;
-            let ticket_meta = &snapshot["ticket"];
-            // Match `apps/server/src/ticket-store.mjs:353`: `archivedAt` is `""` for
-            // active draft tickets, so absent / null / empty-string / false all mean NOT archived.
-            let is_archived = ticket_meta.get("archivedAt").is_some_and(|v| match v {
-                Value::Null | Value::Bool(false) => false,
-                Value::String(s) => !s.trim().is_empty(),
-                _ => true,
-            });
+            let raw_snapshot = self.hub.ticket_file(ticket, &self.relative).await?;
+            let snapshot: TicketFileSnapshot = parse_typed_value(raw_snapshot)?;
             if let Some(t) = self.kind.ticket_mut() {
-                t.writable = if ticket_meta.is_object() {
-                    !is_archived
-                        && !matches!(ticket_meta["status"].as_str(), Some("applied" | "closed"))
-                } else {
-                    true
-                };
-                t.initialised = snapshot["ticketInitialised"] == true;
-                t.baseline = snapshot["text"].as_str().map(normalise_line_endings);
-                t.git_base = snapshot["gitBase"].as_str().map(normalise_line_endings);
+                t.writable = snapshot.is_writable();
+                t.initialised = snapshot.ticket_initialised;
+                t.baseline = snapshot.text.as_deref().map(normalise_line_endings);
+                t.git_base = snapshot.git_base.as_deref().map(normalise_line_endings);
             }
             return Ok(());
         }
@@ -142,7 +134,9 @@ impl Room {
             }
             DiskSyncState::Ready | DiskSyncState::PendingMaterialise(_) => false,
         };
-        self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
+        self.send_all(&AgentToReview::ExternalConflictReset {
+            source: ConflictSource::Disk,
+        });
         self.update_blocker();
         if needs_projection {
             self.request_projection(socket).await?;
@@ -193,7 +187,9 @@ impl Room {
                 }
             );
             reg.sync = DiskSyncState::external_conflict(awaiting);
-            self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
+            self.send_all(&AgentToReview::ExternalConflictReset {
+                source: ConflictSource::Disk,
+            });
         }
         if !changed && was_disk_changed {
             self.handle_disk_reverted_to_baseline(socket).await?;
@@ -203,9 +199,9 @@ impl Room {
             if let Some(reg) = self.kind.regular_mut() {
                 reg.sync.mark_external_disk_change();
             }
-            self.send_all(json!({
-                "type": "notice", "message": "Файл изменён вне Review. Автоматическая запись приостановлена.",
-            }));
+            self.send_all(&AgentToReview::Notice {
+                message: "Файл изменён вне Review. Автоматическая запись приостановлена.".into(),
+            });
         } else if changed && let Some(reg) = self.kind.regular_mut() {
             reg.sync.mark_external_disk_change();
         }
@@ -301,19 +297,20 @@ impl Room {
         } else {
             (None, None)
         };
-        let mut req = json!({
-            "type": "personal-projection-get",
-            "requestId": id,
-            "baseRevision": personal_base.as_ref().map(|(_, rev)| rev.as_str()).unwrap_or(""),
-            "author": self.hub.options().user,
-            "color": self.hub.options().color,
-        });
-        if let Some((_, ref rev)) = shared_base {
-            req["sharedRevision"] = json!(rev);
-        }
-        if let Some((_, ref rev)) = git_base {
-            req["gitBaseRevision"] = json!(rev);
-        }
+        let req = AgentToHub::PersonalProjectionGet {
+            request_id: id.clone(),
+            base_revision: Some(
+                personal_base
+                    .as_ref()
+                    .map(|(_, rev)| rev.clone())
+                    .unwrap_or_default(),
+            ),
+            shared_revision: shared_base.as_ref().map(|(_, rev)| rev.clone()),
+            git_base_revision: git_base.as_ref().map(|(_, rev)| rev.clone()),
+            subject_author_id: None,
+            author: self.hub.options().user.clone(),
+            color: self.hub.options().color.clone(),
+        };
         reg.projection = Some(ProjectionPending {
             id,
             deadline: tokio::time::Instant::now() + self.hub.projection_timeout(),
@@ -321,7 +318,7 @@ impl Room {
             git_base,
             personal_base,
         });
-        send_json(socket, req).await
+        send_hub(socket, &req).await
     }
 
     pub(super) async fn checkout_matches_room(&self) -> CheckoutMatch {
@@ -367,9 +364,7 @@ impl Room {
             };
             if reg.sync.pending_set().is_some()
                 || reg.sync.disk_merge().is_some()
-                || reg.projection_meta["gitConflicts"]
-                    .as_array()
-                    .is_some_and(|conflicts| !conflicts.is_empty())
+                || !reg.projection_meta.git_conflicts.is_empty()
             {
                 return Ok(());
             }
@@ -413,17 +408,24 @@ impl Room {
             let encode =
                 |text| encode_merge_text(&snapshot.shared, text).map_err(|error| error.to_string());
             let id = Uuid::new_v4().to_string();
-            let request = json!({
-                "type": "disk-merge-check", "requestId": id, "sharedHash": hash_text(&snapshot.shared),
-                "textPatches": {
-                    "baseText": encode(&snapshot.base)?,
-                    "externalText": encode(&snapshot.external)?,
-                    "personalText": encode(&snapshot.personal)?,
+            let request = AgentToHub::DiskMergeCheck {
+                request_id: id.clone(),
+                shared_hash: hash_text(&snapshot.shared),
+                text_patches: DiskMergeCheckPatches {
+                    base_text: encode(&snapshot.base)?,
+                    external_text: encode(&snapshot.external)?,
+                    personal_text: encode(&snapshot.personal)?,
                 },
-                "initialUnknown": snapshot.initial_unknown,
-                "resolutionRevision": resolution.as_ref().map(|state| state.revision.as_str()).unwrap_or(""),
-                "resolutions": resolution.as_ref().map(|state| state.choices.clone()).unwrap_or_default(),
-            });
+                initial_unknown: snapshot.initial_unknown,
+                resolution_revision: resolution
+                    .as_ref()
+                    .map(|state| state.revision.clone())
+                    .unwrap_or_default(),
+                resolutions: resolution
+                    .as_ref()
+                    .map(|state| state.choices.clone())
+                    .unwrap_or_default(),
+            };
             *retry_at = None;
             *in_flight = Some(Box::new(DiskMerge {
                 id,
@@ -434,15 +436,17 @@ impl Room {
             (request, reset_conflicts)
         };
         if reset_conflicts {
-            self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
+            self.send_all(&AgentToReview::ExternalConflictReset {
+                source: ConflictSource::Disk,
+            });
         }
-        send_json(socket, request).await
+        send_hub(socket, &request).await
     }
 
     pub(super) async fn receive_disk_merge(
         &mut self,
         socket: &mut RoomSocket,
-        message: Value,
+        message: DiskMergeResultPayload,
     ) -> Result<(), String> {
         let merge = {
             let Some(reg) = self.kind.regular_mut() else {
@@ -475,8 +479,8 @@ impl Room {
                 reg.disk.read().await?,
             )
         };
-        if message["stale"] == true
-            || message["sharedHash"] != hash_text(&current)
+        if message.stale
+            || message.shared_hash != hash_text(&current)
             || merge.snapshot.shared != current
             || !personal_matches
             || actual_disk != merge.snapshot.external
@@ -486,23 +490,29 @@ impl Room {
             {
                 *resolution = None;
             }
-            self.send_all(json!({"type": "externalConflictReset", "source":"disk"}));
+            self.send_all(&AgentToReview::ExternalConflictReset {
+                source: ConflictSource::Disk,
+            });
             return Ok(());
         }
-        if let Some(error) = message["error"].as_str().filter(|error| !error.is_empty()) {
-            self.send_all(json!({"type": "notice", "message": error}));
+        if !message.error.is_empty() {
+            self.send_all(&AgentToReview::Notice {
+                message: message.error,
+            });
             return Ok(());
         }
-        let conflicts = message["conflicts"].as_array().cloned().unwrap_or_default();
-        self.send_all(json!({"type": "externalConflictReset", "source":"disk"}));
+        let conflicts = message.conflicts;
+        self.send_all(&AgentToReview::ExternalConflictReset {
+            source: ConflictSource::Disk,
+        });
         if !conflicts.is_empty() {
             for conflict in &conflicts {
-                let mut output = conflict.clone();
-                output["type"] = json!("externalConflict");
-                output["source"] = json!("disk");
-                self.send_all(output);
+                self.send_all(&AgentToReview::ExternalConflict {
+                    source: ConflictSource::Disk,
+                    fields: conflict.to_external_conflict_map(),
+                });
             }
-            let next_revision = message["mergeRevision"].as_str().unwrap_or("").to_owned();
+            let next_revision = message.merge_revision;
             if let Some(reg) = self.kind.regular_mut()
                 && let DiskSyncState::ExternalConflict { resolution, .. } = &mut reg.sync
             {
@@ -522,13 +532,19 @@ impl Room {
             }
             return Ok(());
         }
-        let decode = |key| {
-            let patch = serde_json::from_value(message["textPatches"][key].clone())
-                .map_err(|error| error.to_string())?;
-            decode_merge_text(&merge.snapshot.shared, &patch).map_err(|error| error.to_string())
-        };
-        let shared = decode("sharedText")?;
-        let personal = decode("personalText")?;
+        let patches = message
+            .text_patches
+            .ok_or("Сервер не передал патчи сверки файла.")?;
+        let shared_patch = patches
+            .shared_text
+            .ok_or("Сервер не передал патч общего текста сверки.")?;
+        let personal_patch = patches
+            .personal_text
+            .ok_or("Сервер не передал патч персональной проекции сверки.")?;
+        let shared = decode_merge_text(&merge.snapshot.shared, &shared_patch)
+            .map_err(|error| error.to_string())?;
+        let personal = decode_merge_text(&merge.snapshot.shared, &personal_patch)
+            .map_err(|error| error.to_string())?;
         let Some(permit) = self.hub.checkout_gate().document_write().await else {
             return Ok(());
         };
@@ -596,7 +612,9 @@ impl Room {
                         awaiting_projection: awaiting,
                     };
                 }
-                self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
+                self.send_all(&AgentToReview::ExternalConflictReset {
+                    source: ConflictSource::Disk,
+                });
                 self.update_blocker();
             } else {
                 self.handle_disk_reverted_to_baseline(socket).await?;
@@ -622,10 +640,7 @@ impl Room {
             {
                 drop(permit);
                 clear_resolution(&mut self.kind);
-                self.send_all(json!({
-                    "type": "error",
-                    "message": msg,
-                }));
+                self.send_all(&AgentToReview::Error { message: msg });
                 return Ok(());
             }
             let bytes = {
@@ -701,12 +716,13 @@ impl Room {
             send(socket, Message::Binary(update.into())).await?;
             self.republish_anchored_collaboration().await;
         }
-        send_json(
+        send_hub(
             socket,
-            json!({
-                "type": "personal-projection-set", "text": personal,
-                "author": self.hub.options().user, "color": self.hub.options().color,
-            }),
+            &AgentToHub::PersonalProjectionSet {
+                text: personal,
+                author: self.hub.options().user.clone(),
+                color: self.hub.options().color.clone(),
+            },
         )
         .await?;
         self.request_flush(socket).await
@@ -846,7 +862,7 @@ impl Room {
                     // if the external edit is later reverted back to baseline.
                     reg.sync = DiskSyncState::external_conflict(true);
                 }
-                self.send_all(json!({"type":"error", "message":error}));
+                self.send_all(&AgentToReview::Error { message: error });
                 MaterialiseOutcome::ExternalChange
             }
             Err(MaterialiseError::Other(error)) => {
@@ -854,7 +870,7 @@ impl Room {
                 // transient I/O/lock failure can retry materialisation (fast retries
                 // followed by bounded slower backoff) until the lock clears.
                 if attempts == 0 || attempts + 1 == MAX_MATERIALISE_RETRIES {
-                    self.send_all(json!({"type":"error", "message":error}));
+                    self.send_all(&AgentToReview::Error { message: error });
                 }
                 let next_attempts = attempts.saturating_add(1).min(MAX_MATERIALISE_RETRIES);
                 let delay = self.materialise_retry_delay_for(next_attempts);
@@ -885,15 +901,9 @@ impl Room {
     }
 }
 
-fn apply_projection_patch(base: &str, patch: &Value) -> Result<String, String> {
-    let pos = patch["positionByte"]
-        .as_u64()
-        .and_then(|v| usize::try_from(v).ok())
-        .ok_or("Некорректное смещение патча проекции.")?;
-    let del = patch["deleteBytes"]
-        .as_u64()
-        .and_then(|v| usize::try_from(v).ok())
-        .ok_or("Некорректная длина удаления патча проекции.")?;
+fn apply_projection_patch(base: &str, patch: &ProjectionPatch) -> Result<String, String> {
+    let pos = patch.position_byte;
+    let del = patch.delete_bytes;
     let end = pos
         .checked_add(del)
         .ok_or("Смещение патча проекции выходит за пределы строки.")?;
@@ -903,9 +913,8 @@ fn apply_projection_patch(base: &str, patch: &Value) -> Result<String, String> {
     let suffix = base
         .get(end..)
         .ok_or("Конец патча проекции не попадает на границу UTF-8.")?;
-    let insert_b64 = patch["insertBase64"].as_str().unwrap_or("");
     let insert_bytes = STANDARD
-        .decode(insert_b64)
+        .decode(&patch.insert_base64)
         .map_err(|error| error.to_string())?;
     let insert = String::from_utf8(insert_bytes).map_err(|error| error.to_string())?;
     let mut out = String::with_capacity(prefix.len() + insert.len() + suffix.len());
@@ -920,21 +929,17 @@ fn apply_projection_patch(base: &str, patch: &Value) -> Result<String, String> {
 /// Returns `Ok(None)` when the local base did not match `baseRevision` or `revision` so
 /// the caller re-requests a full snapshot with `use_cached_bases = false`.
 pub(super) fn resolve_projection_text(
-    message: &Value,
+    message: &PersonalProjectionPayload,
     proj: &ProjectionPending,
 ) -> Result<Option<String>, String> {
-    let expected_rev = message["revision"].as_str().filter(|s| !s.is_empty());
-    let base_rev = message["baseRevision"].as_str().unwrap_or("");
-    let source = message["sameAs"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| message["baseSource"].as_str().filter(|s| !s.is_empty()));
-    let patch = message.get("patch").filter(|v| v.is_object());
+    let expected_rev = (!message.revision.is_empty()).then_some(message.revision.as_str());
+    let base_rev = message.base_revision.as_str();
+    let source = message.same_as.or(message.base_source);
+    let patch = message.patch.as_ref();
     if let Some(source) = source {
         let base_pair = match source {
-            "shared" => proj.shared_base.as_ref(),
-            "git" => proj.git_base.as_ref(),
-            _ => None,
+            ProjectionBaseSource::Shared => proj.shared_base.as_ref(),
+            ProjectionBaseSource::Git => proj.git_base.as_ref(),
         };
         let Some((base_text, local_rev)) = base_pair else {
             return Ok(None);
@@ -973,8 +978,9 @@ pub(super) fn resolve_projection_text(
         }
         return Ok(Some(projected));
     }
-    let encoded = message["textBase64"]
-        .as_str()
+    let encoded = message
+        .text_base64
+        .as_deref()
         .ok_or("Сервер не передал текст персональной проекции.")?;
     let bytes = STANDARD
         .decode(encoded)

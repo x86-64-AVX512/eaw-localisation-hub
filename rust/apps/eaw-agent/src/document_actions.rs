@@ -52,19 +52,28 @@ impl Utf16ByteIndex {
     }
 }
 
-pub(crate) fn resolve_anchor_indexed<T: ReadTxn>(
+pub(crate) fn resolve_anchor_str_indexed<T: ReadTxn>(
     text: &TextRef,
     txn: &T,
     index: &Utf16ByteIndex,
-    value: &Value,
+    encoded: &str,
 ) -> Option<usize> {
-    let anchor = decode_anchor(value.as_str()?)?;
+    let anchor = decode_anchor(encoded)?;
     let offset = anchor.get_offset(txn)?;
     let branch: &Branch = text.as_ref();
     if offset.branch != BranchPtr::from(branch) {
         return None;
     }
     index.utf8_offset(offset.index as usize)
+}
+
+pub(crate) fn resolve_anchor_indexed<T: ReadTxn>(
+    text: &TextRef,
+    txn: &T,
+    index: &Utf16ByteIndex,
+    value: &Value,
+) -> Option<usize> {
+    resolve_anchor_str_indexed(text, txn, index, value.as_str()?)
 }
 
 pub(crate) fn resolve_anchor<T: ReadTxn>(

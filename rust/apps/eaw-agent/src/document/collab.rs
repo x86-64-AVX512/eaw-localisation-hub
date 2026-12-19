@@ -1,15 +1,34 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use eaw_core::merge::localisation_selection_changes;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use yrs::{Assoc, GetString, ReadTxn, Transact};
 
 use super::crdt_ops::hash_text;
+use super::protocol::{
+    AgentToHub, AgentToReview, ConflictSource, DirectoryUser, DocumentStatusMessage,
+    DocumentVariantsMessage, GitStatusPayload, ReviewPresenceEntry, ReviewReservationTarget,
+    sanitise_flattened_fields,
+};
 use super::state::{ClientViewState, DiskSyncState, DocumentRequest};
-use super::{Room, RoomSocket, send_json};
+use super::{Room, RoomSocket, send_hub, send_hub_value};
+
+enum OutboundControl {
+    Typed(Box<AgentToHub>),
+    Raw(Value),
+}
+
+impl OutboundControl {
+    fn operation_type(&self) -> &str {
+        match self {
+            Self::Typed(msg) => msg.operation_type(),
+            Self::Raw(val) => val["type"].as_str().unwrap_or(""),
+        }
+    }
+}
 
 impl Room {
     pub(super) async fn handle_control(
@@ -34,26 +53,22 @@ impl Room {
                     .filter(|id| !id.is_empty());
                 let response = if let Some(id) = request_id {
                     let is_reservation = request.message["type"] == "reservationUpdate";
-                    json!({
-                        "type": if is_reservation { "reservationUpdateResult" } else { "discussionResult" },
-                        "path": request.path,
-                        "requestId": id,
-                        "id": request.message["id"].as_str().unwrap_or(""),
-                        "status": "error",
-                        "message": message,
-                    })
+                    AgentToReview::action_error(
+                        is_reservation,
+                        id.to_owned(),
+                        request.message["id"].as_str().unwrap_or("").to_owned(),
+                        message.to_owned(),
+                    )
                 } else {
-                    json!({
-                        "type": "error",
-                        "path": request.path,
-                        "message": message,
-                    })
+                    AgentToReview::Error {
+                        message: message.to_owned(),
+                    }
                 };
-                let _ = request.reply.try_send(response);
+                Self::send_to_reply(&request.reply, &request.path, &response);
             }
             return Ok(());
         }
-        let control = (|| {
+        let control: Result<Option<OutboundControl>, String> = (|| {
             let txn = self.doc.transact();
             let source = self.text.get_string(&txn);
             crate::document_actions::resolve_review_anchors(
@@ -69,15 +84,39 @@ impl Room {
                     let anchor = request.message["anchorByte"]
                         .as_u64()
                         .map_or(position, |byte| byte as usize);
-                    Ok(Some(json!({"type":"presence", "clientId":self.presence_id,
-                        "user":self.hub.options().user, "color":self.hub.options().color,
-                        "caretRelative":crate::document_actions::anchor_at(&self.text, &txn, &source, position, Assoc::After)?,
-                        "anchorRelative":crate::document_actions::anchor_at(&self.text, &txn, &source, anchor, Assoc::After)?,
-                    })))
+                    Ok(Some(OutboundControl::Typed(Box::new(
+                        AgentToHub::Presence {
+                            client_id: self.presence_id.clone(),
+                            user: Some(self.hub.options().user.clone()),
+                            color: Some(self.hub.options().color.clone()),
+                            caret_relative: Some(crate::document_actions::anchor_at(
+                                &self.text,
+                                &txn,
+                                &source,
+                                position,
+                                Assoc::After,
+                            )?),
+                            anchor_relative: Some(crate::document_actions::anchor_at(
+                                &self.text,
+                                &txn,
+                                &source,
+                                anchor,
+                                Assoc::After,
+                            )?),
+                            offline: None,
+                        },
+                    ))))
                 }
-                Some("deactivate") => Ok(Some(
-                    json!({"type":"presence","clientId":self.presence_id,"offline":true}),
-                )),
+                Some("deactivate") => Ok(Some(OutboundControl::Typed(Box::new(
+                    AgentToHub::Presence {
+                        client_id: self.presence_id.clone(),
+                        user: None,
+                        color: None,
+                        caret_relative: None,
+                        anchor_relative: None,
+                        offline: Some(true),
+                    },
+                )))),
                 Some("reservationDeleteAt") => {
                     let caret = request.message["positionByte"].as_u64().unwrap_or(0) as usize;
                     let index = crate::document_actions::Utf16ByteIndex::new(&source);
@@ -102,10 +141,13 @@ impl Room {
                             )?;
                             (start.min(end)..=start.max(end))
                                 .contains(&caret)
-                                .then(|| reservation["id"].clone())
+                                .then(|| reservation["id"].as_str().map(str::to_owned))
+                                .flatten()
                         })
                         .ok_or("Под курсором нет брони.")?;
-                    Ok(Some(json!({"type":"reservation-delete","id":id})))
+                    Ok(Some(OutboundControl::Typed(Box::new(
+                        AgentToHub::ReservationDelete { id },
+                    ))))
                 }
                 Some("historyRestore")
                     if !self.phase.is_writable() || !self.hub.can_edit(&self.relative) =>
@@ -119,7 +161,8 @@ impl Room {
                     &request.message,
                     &self.hub.options().user,
                     &self.hub.options().color,
-                ),
+                )
+                .map(|opt| opt.map(OutboundControl::Raw)),
             }
         })();
         let request_id = request.message["requestId"]
@@ -128,12 +171,18 @@ impl Room {
         let is_reservation = request.message["type"] == "reservationUpdate";
         let reject = |message: &str| {
             let response = if let Some(id) = request_id {
-                json!({"type":if is_reservation {"reservationUpdateResult"} else {"discussionResult"},
-                    "path":request.path,"requestId":id,"id":request.message["id"].as_str().unwrap_or(""),"status":"error","message":message})
+                AgentToReview::action_error(
+                    is_reservation,
+                    id.to_owned(),
+                    request.message["id"].as_str().unwrap_or("").to_owned(),
+                    message.to_owned(),
+                )
             } else {
-                json!({"type":"notice", "path":request.path, "message":message})
+                AgentToReview::Notice {
+                    message: message.to_owned(),
+                }
             };
-            let _ = request.reply.try_send(response);
+            Self::send_to_reply(&request.reply, &request.path, &response);
         };
         let output = match control {
             Ok(Some(output)) => output,
@@ -146,7 +195,7 @@ impl Room {
                 return Ok(());
             }
         };
-        let operation = output["type"].as_str().unwrap_or("");
+        let operation = output.operation_type();
         let authorised = crate::review_server::ReviewHubBackend::actor_roles(&self.hub)
             .is_some_and(|roles| {
                 eaw_core::permissions::document_control_allowed(
@@ -190,7 +239,11 @@ impl Room {
                 ),
             );
         }
-        if let Err(error) = send_json(socket, output).await {
+        let sent = match output {
+            OutboundControl::Typed(msg) => send_hub(socket, &msg).await,
+            OutboundControl::Raw(val) => send_hub_value(socket, val).await,
+        };
+        if let Err(error) = sent {
             if let Some(id) = request_id {
                 self.discussion_requests.remove(id);
             }
@@ -213,8 +266,11 @@ impl Room {
         Ok(())
     }
 
-    fn build_git_status_messages(&self, git: &Value) -> (String, Vec<Value>) {
-        let status = match git["status"].as_str() {
+    fn build_git_status_messages(
+        &self,
+        git: Option<&GitStatusPayload>,
+    ) -> (String, Vec<AgentToReview>) {
+        let status = match git.map(|g| g.status.as_str()).filter(|s| !s.is_empty()) {
             None | Some("current") => "online",
             Some("checking") => "git-checking",
             Some("branch-outdated") => "git-branch-outdated",
@@ -223,127 +279,156 @@ impl Room {
             Some("conflict") => "git-conflict",
             _ => "git-file-outdated",
         };
-        let mut output = json!({"type":"documentStatus","status":status});
-        for field in [
-            "branch",
-            "localHead",
-            "remoteHead",
-            "localBlob",
-            "remoteBlob",
-            "reason",
-            "message",
-            "changedFiles",
-        ] {
-            if let Some(value) = git.get(field) {
-                output[field] = value.clone();
+        let status_msg = if let Some(git) = git {
+            DocumentStatusMessage {
+                status: status.to_owned(),
+                branch: git.branch.clone(),
+                local_head: git.local_head.clone(),
+                remote_head: git.remote_head.clone(),
+                local_blob: git.local_blob.clone(),
+                remote_blob: git.remote_blob.clone(),
+                reason: git.reason.clone(),
+                message: git.message.clone(),
+                changed_files: git.changed_files.clone(),
             }
-        }
+        } else {
+            DocumentStatusMessage {
+                status: status.to_owned(),
+                ..Default::default()
+            }
+        };
         let mut messages = vec![
-            output,
-            json!({"type":"externalConflictReset", "source":"canonical"}),
+            AgentToReview::DocumentStatus(Box::new(status_msg)),
+            AgentToReview::ExternalConflictReset {
+                source: ConflictSource::Canonical,
+            },
         ];
-        if status == "git-conflict" {
-            for item in git["conflicts"].as_array().into_iter().flatten() {
-                let mut message = item.clone();
-                message["type"] = json!("externalConflict");
-                message["source"] = json!("canonical");
-                messages.push(message);
+        if status == "git-conflict"
+            && let Some(git) = git
+        {
+            for item in &git.conflicts {
+                messages.push(AgentToReview::ExternalConflict {
+                    source: ConflictSource::Canonical,
+                    fields: sanitise_flattened_fields(item.clone(), true),
+                });
             }
         }
         (status.to_owned(), messages)
     }
 
-    pub(super) fn publish_git_status(&mut self, git: &Value) {
+    pub(super) fn publish_git_status(&mut self, git: Option<&GitStatusPayload>) {
         let (status, messages) = self.build_git_status_messages(git);
         if !matches!(status.as_str(), "online" | "git-branch-outdated") {
             for client in &mut self.clients {
                 client.view.invalidate_ready();
             }
         }
-        for msg in messages {
+        for msg in &messages {
             self.send_all(msg);
         }
     }
 
-    fn build_presence_snapshot(&self) -> Value {
+    fn build_presence_snapshot(&self) -> AgentToReview {
         let presences = {
             let txn = self.doc.transact();
             let source = self.text.get_string(&txn);
             let index = crate::document_actions::Utf16ByteIndex::new(&source);
-            self.presences.iter().filter_map(|(id, item)| {
-                if id == &self.presence_id { return None; }
-                let caret = crate::document_actions::resolve_anchor_indexed(&self.text, &txn, &index, &item["caretRelative"])?;
-                let anchor = crate::document_actions::resolve_anchor_indexed(&self.text, &txn, &index, &item["anchorRelative"])?;
-                Some(json!({
-                    "clientId":id,"user":item["user"],"userId":item["userId"].as_str().unwrap_or(""),
-                    "color":item["color"],"positionByte":caret,"anchorByte":anchor,
-                    "avatarBase64":item["avatarBase64"].as_str().unwrap_or(""),
-                }))
-            }).collect::<Vec<_>>()
+            self.presences
+                .iter()
+                .filter_map(|(id, item)| {
+                    if id == &self.presence_id {
+                        return None;
+                    }
+                    let caret = crate::document_actions::resolve_anchor_str_indexed(
+                        &self.text,
+                        &txn,
+                        &index,
+                        &item.caret_relative,
+                    )?;
+                    let anchor = crate::document_actions::resolve_anchor_str_indexed(
+                        &self.text,
+                        &txn,
+                        &index,
+                        &item.anchor_relative,
+                    )?;
+                    Some(ReviewPresenceEntry {
+                        client_id: id.clone(),
+                        user: item.user.clone(),
+                        user_id: item.user_id.clone(),
+                        color: item.color.clone(),
+                        position_byte: caret,
+                        anchor_byte: anchor,
+                        avatar_base64: item.avatar_base64.clone(),
+                    })
+                })
+                .collect()
         };
-        json!({"type":"presenceSnapshot","presences":presences})
+        AgentToReview::PresenceSnapshot { presences }
     }
 
     pub(super) fn publish_presence(&mut self) {
         let snapshot = self.build_presence_snapshot();
-        self.send_all(snapshot);
+        self.send_all(&snapshot);
     }
 
-    fn build_reservation_targets(&self, client_path: &PathBuf) -> Value {
+    fn build_reservation_targets(&self, client_path: &Path) -> AgentToReview {
         let self_id = self.hub.identity_id().unwrap_or_default();
         let self_name = self.hub.options().user.as_str();
-        let configured: Vec<Value> = if !self.directory.is_empty() {
+        let path_str = client_path.to_string_lossy().into_owned();
+        let configured: Vec<DirectoryUser> = if !self.directory.is_empty() {
             self.directory.clone()
         } else {
-            let mut list = vec![json!({
-                "id": self_id,
-                "displayName": self_name,
-                "color": self.hub.options().color,
-                "avatarBase64": "",
-            })];
+            let mut list = vec![DirectoryUser {
+                id: self_id.clone(),
+                display_name: self_name.to_owned(),
+                color: self.hub.options().color.clone(),
+                avatar_base64: String::new(),
+            }];
             for presence in self.presences.values() {
-                list.push(json!({
-                    "id": presence["userId"].as_str().unwrap_or(""),
-                    "displayName": presence["user"].as_str().unwrap_or(""),
-                    "color": presence["color"].as_str().unwrap_or("#6aa9ff"),
-                    "avatarBase64": presence["avatarBase64"].as_str().unwrap_or(""),
-                }));
+                list.push(DirectoryUser {
+                    id: presence.user_id.clone(),
+                    display_name: presence.user.clone(),
+                    color: if presence.color.is_empty() {
+                        "#6aa9ff".into()
+                    } else {
+                        presence.color.clone()
+                    },
+                    avatar_base64: presence.avatar_base64.clone(),
+                });
             }
             list
         };
         let mut seen = std::collections::HashSet::new();
         let mut targets = Vec::new();
         for user in configured {
-            let id = user["id"].as_str().unwrap_or("").to_owned();
-            let display_name = user["displayName"].as_str().unwrap_or("").to_owned();
-            let dedup_key = if !id.is_empty() {
-                id.clone()
+            let dedup_key = if !user.id.is_empty() {
+                user.id.clone()
             } else {
-                display_name.trim().to_lowercase()
+                user.display_name.trim().to_lowercase()
             };
             if dedup_key.is_empty() || !seen.insert(dedup_key) {
                 continue;
             }
-            let is_self = if !id.is_empty() {
-                id == self_id
+            let is_self = if !user.id.is_empty() {
+                user.id == self_id
             } else {
-                display_name == self_name
+                user.display_name == self_name
             };
-            targets.push(json!({
-                "type": "reservationTarget",
-                "path": client_path,
-                "id": id,
-                "displayName": display_name,
-                "color": user["color"].as_str().unwrap_or("#6aa9ff"),
-                "avatarBase64": user["avatarBase64"].as_str().unwrap_or(""),
-                "isSelf": is_self,
-            }));
+            targets.push(ReviewReservationTarget {
+                kind: "reservationTarget",
+                path: path_str.clone(),
+                id: user.id,
+                display_name: user.display_name,
+                color: if user.color.is_empty() {
+                    "#6aa9ff".into()
+                } else {
+                    user.color
+                },
+                avatar_base64: user.avatar_base64,
+                is_self,
+            });
         }
-        json!({
-            "type": "reservationTargetSnapshot",
-            "path": client_path,
-            "targets": targets,
-        })
+        AgentToReview::ReservationTargetSnapshot { targets }
     }
 
     pub(super) fn publish_reservation_targets(&mut self) {
@@ -358,11 +443,11 @@ impl Room {
             .collect();
         for (reply, path) in recipients {
             let snapshot = self.build_reservation_targets(&path);
-            let _ = reply.try_send(snapshot);
+            Self::send_to_reply(&reply, &path, &snapshot);
         }
     }
 
-    fn build_variants_message(&self) -> Option<Value> {
+    fn build_variants_message(&self) -> Option<AgentToReview> {
         let reg = self.kind.regular()?;
         let (Some(git), Some(mine)) = (&reg.git_base, &reg.personal) else {
             return None;
@@ -370,22 +455,29 @@ impl Room {
         let shared = self.text.get_string(&self.doc.transact());
         let local = reg.baseline.as_deref().unwrap_or(mine);
         let selection = localisation_selection_changes(git, &shared, local);
-        Some(json!({
-            "type":"documentVariants","sharedBase64":STANDARD.encode(&shared),
-            "gitBase64":STANDARD.encode(git),"mineBase64":STANDARD.encode(mine),
-            "mineRevision":hash_text(mine),
-            "localSelectionRevision":hash_text(&json!([git,shared,local]).to_string()),
-            "localSelections":selection.entries,
-            "localSelectionBlocked":if reg.sync.is_disk_changed() { "Сначала согласуйте рабочий файл." } else { &selection.blocked_reason },
-            "contributors":reg.projection_meta["contributors"].as_array().cloned().unwrap_or_default(),
-            "conflicts":reg.projection_meta["conflicts"].as_array().cloned().unwrap_or_default(),
-            "gitConflicts":reg.projection_meta["gitConflicts"].as_array().cloned().unwrap_or_default(),
-        }))
+        Some(AgentToReview::DocumentVariants(Box::new(
+            DocumentVariantsMessage {
+                shared_base64: STANDARD.encode(&shared),
+                git_base64: STANDARD.encode(git),
+                mine_base64: STANDARD.encode(mine),
+                mine_revision: hash_text(mine),
+                local_selection_revision: hash_text(&json!([git, shared, local]).to_string()),
+                local_selections: selection.entries,
+                local_selection_blocked: if reg.sync.is_disk_changed() {
+                    "Сначала согласуйте рабочий файл.".into()
+                } else {
+                    selection.blocked_reason
+                },
+                contributors: reg.projection_meta.contributors.clone(),
+                conflicts: reg.projection_meta.conflicts.clone(),
+                git_conflicts: reg.projection_meta.git_conflicts.clone(),
+            },
+        )))
     }
 
     pub(super) fn publish_variants(&mut self) {
         if let Some(msg) = self.build_variants_message() {
-            self.send_all(msg);
+            self.send_all(&msg);
         }
     }
 
@@ -473,7 +565,7 @@ impl Room {
         include_reservations: bool,
         include_comments: bool,
         include_suggestions: bool,
-    ) -> (Vec<Value>, String) {
+    ) -> (Vec<AgentToReview>, String) {
         let txn = self.doc.transact();
         let source = self.text.get_string(&txn);
         let index = crate::document_actions::Utf16ByteIndex::new(&source);
@@ -499,35 +591,36 @@ impl Room {
                     record
                 })
                 .collect();
-            output.push(json!({"type":"reservationSnapshot","reservations":records,
-                    "canUpdate":self.reservation_updates && self.phase.is_writable()}));
+            output.push(AgentToReview::ReservationSnapshot {
+                reservations: records,
+                can_update: self.reservation_updates && self.phase.is_writable(),
+            });
         }
         let has_discussions = include_comments || include_suggestions;
         if has_discussions {
-            output.push(json!({"type":"reviewBatchStart"}));
+            output.push(AgentToReview::ReviewBatchStart);
         }
-        for (enabled, items, reset, kind, message_type) in [
-            (
-                include_comments,
-                &self.comment_threads,
-                "commentReset",
-                "commentThread",
-                "commentMessage",
-            ),
-            (
-                include_suggestions,
-                &self.suggestions,
-                "suggestionReset",
-                "suggestion",
-                "suggestionMessage",
-            ),
+        for (enabled, items, is_suggestion) in [
+            (include_comments, &self.comment_threads, false),
+            (include_suggestions, &self.suggestions, true),
         ] {
             if !enabled {
                 continue;
             }
-            output.push(json!({"type":reset, "canUpdate":self.discussion_updates}));
+            output.push(if is_suggestion {
+                AgentToReview::SuggestionReset {
+                    can_update: self.discussion_updates,
+                }
+            } else {
+                AgentToReview::CommentReset {
+                    can_update: self.discussion_updates,
+                }
+            });
             for item in items {
-                let mut record = item.clone();
+                let mut fields = sanitise_flattened_fields(
+                    item.as_object().cloned().unwrap_or_else(Map::new),
+                    false,
+                );
                 let range = self.resolve_anchor_range_indexed(&txn, &index, item);
                 let (start, end) = range.unwrap_or_default();
                 let messages: Vec<_> = item["messages"]
@@ -537,79 +630,110 @@ impl Room {
                     .filter(|note| note["deleted"] != true)
                     .collect();
                 let last = messages.last().copied().unwrap_or(&Value::Null);
-                record["type"] = json!(kind);
-                record["startByte"] = json!(start);
-                record["endByte"] = json!(end);
-                record["messageCount"] = json!(messages.len());
-                record["summaryBase64"] =
-                    json!(STANDARD.encode(last["body"].as_str().unwrap_or("")));
-                record["summaryAuthor"] = last["author"]
-                    .as_str()
-                    .map_or(item["author"].clone(), |author| json!(author));
-                record["summaryColor"] = last["color"]
-                    .as_str()
-                    .map_or(item["color"].clone(), |color| json!(color));
-                record["originalBase64"] =
-                    json!(STANDARD.encode(item["originalText"].as_str().unwrap_or("")));
-                record["replacementBase64"] =
-                    json!(STANDARD.encode(item["replacementText"].as_str().unwrap_or("")));
-                record["threadBase64"] = json!(
-                    STANDARD.encode(
-                        messages
-                            .iter()
-                            .map(|note| {
-                                format!(
-                                    "{}: {}",
-                                    note["author"].as_str().unwrap_or("Unknown"),
-                                    note["body"].as_str().unwrap_or("")
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n\n")
-                    )
+                fields.insert("startByte".into(), json!(start));
+                fields.insert("endByte".into(), json!(end));
+                fields.insert("messageCount".into(), json!(messages.len()));
+                fields.insert(
+                    "summaryBase64".into(),
+                    json!(STANDARD.encode(last["body"].as_str().unwrap_or(""))),
+                );
+                fields.insert(
+                    "summaryAuthor".into(),
+                    last["author"]
+                        .as_str()
+                        .map_or(item["author"].clone(), |author| json!(author)),
+                );
+                fields.insert(
+                    "summaryColor".into(),
+                    last["color"]
+                        .as_str()
+                        .map_or(item["color"].clone(), |color| json!(color)),
+                );
+                fields.insert(
+                    "originalBase64".into(),
+                    json!(STANDARD.encode(item["originalText"].as_str().unwrap_or(""))),
+                );
+                fields.insert(
+                    "replacementBase64".into(),
+                    json!(STANDARD.encode(item["replacementText"].as_str().unwrap_or(""))),
+                );
+                fields.insert(
+                    "threadBase64".into(),
+                    json!(
+                        STANDARD.encode(
+                            messages
+                                .iter()
+                                .map(|note| {
+                                    format!(
+                                        "{}: {}",
+                                        note["author"].as_str().unwrap_or("Unknown"),
+                                        note["body"].as_str().unwrap_or("")
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n\n")
+                        )
+                    ),
                 );
                 if item["status"] == "open" {
                     if range.is_none() {
-                        record["status"] = json!("orphaned");
-                    } else if kind == "suggestion"
+                        fields.insert("status".into(), json!("orphaned"));
+                    } else if is_suggestion
                         && source.get(start..end) != item["originalText"].as_str()
                     {
-                        record["status"] = json!("stale");
+                        fields.insert("status".into(), json!("stale"));
                     }
                 }
-                output.push(record);
+                output.push(if is_suggestion {
+                    AgentToReview::Suggestion { fields }
+                } else {
+                    AgentToReview::CommentThread { fields }
+                });
                 for message in messages {
-                    let mut record = message.clone();
-                    record["messageId"] = message["id"].clone();
-                    record["id"] = item["id"].clone();
-                    record["type"] = json!(message_type);
-                    record["bodyBase64"] =
-                        json!(STANDARD.encode(message["body"].as_str().unwrap_or("")));
-                    output.push(record);
+                    let mut msg_fields = sanitise_flattened_fields(
+                        message.as_object().cloned().unwrap_or_else(Map::new),
+                        false,
+                    );
+                    msg_fields.insert("messageId".into(), message["id"].clone());
+                    msg_fields.insert("id".into(), item["id"].clone());
+                    msg_fields.insert(
+                        "bodyBase64".into(),
+                        json!(STANDARD.encode(message["body"].as_str().unwrap_or(""))),
+                    );
+                    output.push(if is_suggestion {
+                        AgentToReview::SuggestionMessage { fields: msg_fields }
+                    } else {
+                        AgentToReview::CommentMessage { fields: msg_fields }
+                    });
                 }
             }
         }
         if has_discussions {
-            output.push(json!({"type":"reviewBatchEnd"}));
+            output.push(AgentToReview::ReviewBatchEnd);
         }
         (output, fp)
     }
 
-    pub(super) async fn publish_collaboration(&mut self, message: &Value) {
-        let has_reservations = if let Some(reservations) = message["reservations"].as_array() {
-            self.reservations = reservations.clone();
+    pub(super) async fn publish_collaboration_update(
+        &mut self,
+        reservations: Option<Vec<Value>>,
+        comment_threads: Option<Vec<Value>>,
+        suggestions: Option<Vec<Value>>,
+    ) {
+        let has_reservations = if let Some(reservations) = reservations {
+            self.reservations = reservations;
             true
         } else {
             false
         };
-        let has_comments = if let Some(comments) = message["commentThreads"].as_array() {
-            self.comment_threads = comments.clone();
+        let has_comments = if let Some(comments) = comment_threads {
+            self.comment_threads = comments;
             true
         } else {
             false
         };
-        let has_suggestions = if let Some(suggestions) = message["suggestions"].as_array() {
-            self.suggestions = suggestions.clone();
+        let has_suggestions = if let Some(suggestions) = suggestions {
+            self.suggestions = suggestions;
             true
         } else {
             false
@@ -648,13 +772,9 @@ impl Room {
     /// Sends the complete current room view (documentSync, git status, history,
     /// reservations, comments, suggestions, presence, reservation targets, variants,
     /// disk conflicts, and documentReady) to a newly attached tab/client.
-    pub(super) async fn publish_client_view(
-        &mut self,
-        reply: &mpsc::Sender<Value>,
-        path: &PathBuf,
-    ) {
+    pub(super) async fn publish_client_view(&mut self, reply: &mpsc::Sender<Value>, path: &Path) {
         let mut batch = Vec::new();
-        let (_, git_msgs) = self.build_git_status_messages(&self.last_git_status);
+        let (_, git_msgs) = self.build_git_status_messages(self.last_git_status.as_ref());
         batch.extend(git_msgs);
 
         let (full_b64, always_reset) = self.encode_client_full_sync();
@@ -663,16 +783,12 @@ impl Room {
                 .clients
                 .iter()
                 .any(|c| c.reply.same_channel(reply) && c.view.needs_reset());
-        let mut sync_msg = json!({
-            "type": "documentSync",
-            "documentId": self.id,
-            "updateBase64": full_b64,
+        batch.push(AgentToReview::DocumentSync {
+            document_id: self.id.clone(),
+            update_base64: full_b64,
+            reset: needs_reset,
         });
-        if needs_reset {
-            sync_msg["reset"] = json!(true);
-        }
-        batch.push(sync_msg);
-        batch.push(self.history.clone());
+        batch.push(AgentToReview::History(self.history.clone()));
 
         let (collab_msgs, _) = self.build_collaboration_messages(true, true, true);
         batch.extend(collab_msgs);
@@ -687,23 +803,24 @@ impl Room {
             .regular()
             .and_then(|reg| reg.sync.disk_resolution())
         {
-            batch.push(json!({"type": "externalConflictReset", "source": "disk"}));
+            batch.push(AgentToReview::ExternalConflictReset {
+                source: ConflictSource::Disk,
+            });
             for conflict in &resolution.conflicts {
-                let mut output = conflict.clone();
-                output["type"] = json!("externalConflict");
-                output["source"] = json!("disk");
-                batch.push(output);
+                batch.push(AgentToReview::ExternalConflict {
+                    source: ConflictSource::Disk,
+                    fields: conflict.to_external_conflict_map(),
+                });
             }
         }
         let can_be_ready = self.can_emit_document_ready();
         if can_be_ready {
-            batch.push(json!({
-                "type": "documentReady",
-                "documentId": self.id,
-                "workspace": self.workspace,
-            }));
+            batch.push(AgentToReview::DocumentReady {
+                document_id: self.id.clone(),
+                workspace: self.workspace.clone(),
+            });
         }
-        let delivered = Self::send_batch_to_reply(reply, path, batch).await;
+        let delivered = Self::send_batch_to_reply(reply, path, &batch).await;
         if delivered {
             if let Some(client) = self
                 .clients

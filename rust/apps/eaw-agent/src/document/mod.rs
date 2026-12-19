@@ -1,10 +1,11 @@
 mod collab;
 mod crdt_ops;
 mod disk_sync;
+mod protocol;
 mod state;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -38,6 +39,10 @@ use self::crdt_ops::{
     decode_base64_utf8_bounded, estimate_gc_state_bytes, hash_text, is_definite_size_limit_close,
 };
 use self::disk_sync::resolve_projection_text;
+use self::protocol::{
+    AgentToHub, AgentToReview, ClientCommand, ConflictSource, DirectoryUser, DocumentStatusMessage,
+    GitStatusPayload, HistoryPayload, HubMessage, HubPresence, MaterializeMode, parse_typed_value,
+};
 pub(crate) use self::state::{BindingContext, DocumentRequest, RoomEndpoint};
 use self::state::{
     CheckoutMatch, Client, ClientViewState, DiskSyncState, FlushPending, MAX_DISK_MERGE_RETRIES,
@@ -72,9 +77,9 @@ struct Room {
     head: String,
     revision: u64,
     presence_id: String,
-    presences: HashMap<String, Value>,
-    directory: Vec<Value>,
-    last_git_status: Value,
+    presences: HashMap<String, HubPresence>,
+    directory: Vec<DirectoryUser>,
+    last_git_status: Option<GitStatusPayload>,
     discussion_updates: bool,
     reservation_updates: bool,
     reservations: Vec<Value>,
@@ -82,7 +87,7 @@ struct Room {
     suggestions: Vec<Value>,
     anchor_fingerprint: String,
     discussion_requests: HashMap<String, (mpsc::Sender<Value>, PathBuf, tokio::time::Instant)>,
-    history: Value,
+    history: HistoryPayload,
 }
 
 pub(crate) fn start(
@@ -132,7 +137,7 @@ pub(crate) fn start(
         presence_id: format!("agent-presence-{}", Uuid::new_v4()),
         presences: HashMap::new(),
         directory: Vec::new(),
-        last_git_status: Value::Null,
+        last_git_status: None,
         discussion_updates: false,
         reservation_updates: false,
         reservations: Vec::new(),
@@ -140,7 +145,7 @@ pub(crate) fn start(
         suggestions: Vec::new(),
         anchor_fingerprint: String::new(),
         discussion_requests: HashMap::new(),
-        history: json!({"type":"history", "entries":[], "headId":""}),
+        history: HistoryPayload::default(),
         hub,
         id,
         relative,
@@ -168,15 +173,14 @@ impl Room {
     pub(super) fn fail_terminal(&mut self, message: String) {
         self.phase.enter_terminal(Some(message.clone()));
         self.update_blocker();
-        self.send_all(json!({
-            "type": "documentStatus",
-            "status": "error",
-            "message": message,
-        }));
-        self.send_all(json!({
-            "type": "error",
-            "message": message,
-        }));
+        self.send_all(&AgentToReview::DocumentStatus(Box::new(
+            DocumentStatusMessage {
+                status: "error".into(),
+                message: Some(message.clone()),
+                ..Default::default()
+            },
+        )));
+        self.send_all(&AgentToReview::Error { message });
     }
 
     fn update_blocker(&self) {
@@ -184,7 +188,7 @@ impl Room {
             RoomPhase::Terminal { .. } => false,
             RoomPhase::Connecting { .. } | RoomPhase::AwaitingSeed { .. } => true,
             RoomPhase::Synced { writable, .. } => {
-                let git_status = self.last_git_status["status"].as_str();
+                let git_status = self.last_git_status.as_ref().map(|g| g.status.as_str());
                 // Match JS `repository-sync.mjs:175-180`: non-writable Git states other than
                 // `file-outdated` / `branch-outdated` (e.g. `conflict`, `checking`, `git-unavailable`)
                 // independently block Git Sync even after initial projection completes.
@@ -203,29 +207,31 @@ impl Room {
         self.dirty.store(dirty, Ordering::Release);
     }
 
-    fn send_all(&mut self, message: Value) {
+    pub(super) fn send_to_reply(reply: &mpsc::Sender<Value>, path: &Path, message: &AgentToReview) {
+        let _ = reply.try_send(message.to_value(path));
+    }
+
+    pub(super) fn send_all(&mut self, message: &AgentToReview) {
         if self.workspace != self.hub.workspace() {
             return;
         }
         self.clients.retain(|client| !client.reply.is_closed());
         for client in &self.clients {
-            let mut message = message.clone();
-            message["path"] = json!(client.path);
-            let _ = client.reply.try_send(message);
+            Self::send_to_reply(&client.reply, &client.path, message);
         }
     }
 
-    async fn send_batch_to_reply(
+    pub(super) async fn send_batch_to_reply(
         reply: &mpsc::Sender<Value>,
-        path: &PathBuf,
-        items: Vec<Value>,
+        path: &Path,
+        items: &[AgentToReview],
     ) -> bool {
-        for mut item in items {
-            item["path"] = json!(path);
-            match reply.try_send(item) {
+        for item in items {
+            let value = item.to_value(path);
+            match reply.try_send(value) {
                 Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(item)) => {
-                    if tokio::time::timeout(Duration::from_secs(2), reply.send(item))
+                Err(mpsc::error::TrySendError::Full(value)) => {
+                    if tokio::time::timeout(Duration::from_secs(2), reply.send(value))
                         .await
                         .is_err()
                     {
@@ -238,7 +244,7 @@ impl Room {
         true
     }
 
-    async fn send_batch_all(&mut self, items: Vec<Value>) {
+    pub(super) async fn send_batch_all(&mut self, items: Vec<AgentToReview>) {
         if self.workspace != self.hub.workspace() || items.is_empty() {
             return;
         }
@@ -250,7 +256,7 @@ impl Room {
             .collect();
         let mut failed: Vec<mpsc::Sender<Value>> = Vec::new();
         for (reply, path) in recipients {
-            if !Self::send_batch_to_reply(&reply, &path, items.clone()).await {
+            if !Self::send_batch_to_reply(&reply, &path, &items).await {
                 self.hub.disconnect_stalled_client(&reply);
                 failed.push(reply);
             }
@@ -267,7 +273,13 @@ impl Room {
                 client.view.invalidate_ready();
             }
         }
-        self.send_all(json!({"type": "documentStatus", "status": status, "localHead": self.head}));
+        self.send_all(&AgentToReview::DocumentStatus(Box::new(
+            DocumentStatusMessage {
+                status: status.to_owned(),
+                local_head: Some(self.head.clone()),
+                ..Default::default()
+            },
+        )));
     }
 
     fn can_emit_document_ready(&self) -> bool {
@@ -319,13 +331,16 @@ impl Room {
             if let ClientViewState::PendingSync { force_reset } = client.view
                 && let Some((full_b64, always_reset)) = &full
             {
-                let mut sync_msg = json!({
-                    "type": "documentSync", "path": client.path, "documentId": self.id, "updateBase64": full_b64,
-                });
-                if force_reset || *always_reset {
-                    sync_msg["reset"] = json!(true);
-                }
-                if client.reply.try_send(sync_msg).is_ok() {
+                let sync_msg = AgentToReview::DocumentSync {
+                    document_id: self.id.clone(),
+                    update_base64: full_b64.clone(),
+                    reset: force_reset || *always_reset,
+                };
+                if client
+                    .reply
+                    .try_send(sync_msg.to_value(&client.path))
+                    .is_ok()
+                {
                     client.view = ClientViewState::Synced;
                 }
             }
@@ -333,10 +348,13 @@ impl Room {
                 && can_be_ready
                 && client
                     .reply
-                    .try_send(json!({
-                        "type": "documentReady", "path": client.path, "documentId": self.id,
-                        "workspace": self.workspace,
-                    }))
+                    .try_send(
+                        AgentToReview::DocumentReady {
+                            document_id: self.id.clone(),
+                            workspace: self.workspace.clone(),
+                        }
+                        .to_value(&client.path),
+                    )
                     .is_ok()
             {
                 client.view = ClientViewState::Ready;
@@ -349,12 +367,15 @@ impl Room {
             return;
         }
         let encoded = STANDARD.encode(bytes);
+        let msg = AgentToReview::DocumentSync {
+            document_id: self.id.clone(),
+            update_base64: encoded,
+            reset: false,
+        };
         for client in &mut self.clients {
             if client.view.is_view_initialized()
                 && !origin.is_some_and(|sender| client.reply.same_channel(sender))
-                && client.reply.try_send(json!({
-                    "type": "documentSync", "path": client.path, "documentId": self.id, "updateBase64": encoded,
-                })).is_err()
+                && client.reply.try_send(msg.to_value(&client.path)).is_err()
             {
                 client.view = ClientViewState::PendingSync { force_reset: false };
             }
@@ -376,7 +397,7 @@ impl Room {
         let mut disk_watch = self.kind.regular().and_then(|reg| reg.disk.watch().ok());
         while let Ok(req) = rx.try_recv() {
             if req.message["type"] == "open" {
-                self.attach(req);
+                self.attach(req.path, req.reply);
             }
         }
         match self.recovery.read_all().await.and_then(|loaded| {
@@ -396,33 +417,34 @@ impl Room {
             Ok(()) => {}
             Err(error) => {
                 let msg = format!("Не удалось прочитать восстановление документа: {error}");
+                let err_msg = AgentToReview::Error {
+                    message: msg.clone(),
+                };
                 if self.clients.is_empty()
                     && let Ok(Some(req)) =
                         tokio::time::timeout(Duration::from_millis(250), rx.recv()).await
                 {
                     if req.message["type"] == "open" {
-                        self.attach(req);
+                        self.attach(req.path, req.reply);
                     } else {
-                        let _ = req.reply.try_send(json!({
-                            "type": "error", "path": req.path, "message": msg,
-                        }));
+                        Self::send_to_reply(&req.reply, &req.path, &err_msg);
                     }
                 }
                 while let Ok(req) = rx.try_recv() {
                     if req.message["type"] == "open" {
-                        self.attach(req);
+                        self.attach(req.path, req.reply);
                     } else {
-                        let _ = req.reply.try_send(json!({
-                            "type": "error", "path": req.path, "message": msg,
-                        }));
+                        Self::send_to_reply(&req.reply, &req.path, &err_msg);
                     }
                 }
-                self.send_all(json!({
-                    "type": "documentStatus", "status": "error", "message": msg,
-                }));
-                self.send_all(json!({
-                    "type": "error", "message": msg,
-                }));
+                self.send_all(&AgentToReview::DocumentStatus(Box::new(
+                    DocumentStatusMessage {
+                        status: "error".into(),
+                        message: Some(msg),
+                        ..Default::default()
+                    },
+                )));
+                self.send_all(&err_msg);
                 return;
             }
         }
@@ -441,10 +463,9 @@ impl Room {
                 && let Err(error) = self.reset_disk_baseline().await
             {
                 self.status("offline");
-                self.send_all(json!({
-                    "type": "error",
-                    "message": format!("Не удалось загрузить базовый снимок тикета: {error}"),
-                }));
+                self.send_all(&AgentToReview::Error {
+                    message: format!("Не удалось загрузить базовый снимок тикета: {error}"),
+                });
                 tokio::select! {
                     _ = lifecycle.changed() => {}
                     _ = tokio::time::sleep(retry) => {
@@ -474,10 +495,9 @@ impl Room {
             if self.doc_corrupted
                 && let Err(error) = self.reset_corrupted_doc().await
             {
-                self.send_all(json!({
-                    "type": "error",
-                    "message": format!("Не удалось восстановить состояние документа: {error}"),
-                }));
+                self.send_all(&AgentToReview::Error {
+                    message: format!("Не удалось восстановить состояние документа: {error}"),
+                });
                 break;
             }
             self.phase.begin_connect();
@@ -507,7 +527,7 @@ impl Room {
                         .serve(&mut socket, &mut rx, &mut lifecycle, &mut disk_watch)
                         .await
                     {
-                        self.send_all(json!({"type": "error", "message": error}));
+                        self.send_all(&AgentToReview::Error { message: error });
                     }
                     let _ =
                         tokio::time::timeout(Duration::from_millis(250), socket.close(None)).await;
@@ -562,12 +582,16 @@ impl Room {
 
     fn register_offline(&mut self, request: DocumentRequest) {
         if request.message["type"] == "open" {
-            self.attach(request);
+            self.attach(request.path, request.reply);
             self.status("connecting");
         } else {
-            let _ = request.reply.try_send(json!({
-                "type": "error", "path": request.path, "message": "Нет соединения с документом.",
-            }));
+            Self::send_to_reply(
+                &request.reply,
+                &request.path,
+                &AgentToReview::Error {
+                    message: "Нет соединения с документом.".into(),
+                },
+            );
         }
     }
 
@@ -694,8 +718,10 @@ impl Room {
                             }
                         }
                         Message::Text(raw) => {
-                            let message = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-                            validate_server_message(&message)?;
+                            let raw_value: Value =
+                                serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+                            validate_server_message(&raw_value)?;
+                            let message: HubMessage = parse_typed_value(raw_value)?;
                             self.receive(socket, message).await?;
                             if self.phase.is_terminal() {
                                 return Ok(());
@@ -731,9 +757,20 @@ impl Room {
                                         let _ = self.recovery.clear_confirmed(&self.recovery_sources).await?;
                                         self.recovery_sources.clear();
                                     }
-                                    let ticket_id = self.id.split_once(':').and_then(|(namespace, _)| namespace.strip_prefix("ticket-"));
-                                    self.send_all(json!({"type":"ticketUnavailable","ticketId":ticket_id,
-                                        "reason": if frame.reason == "Ticket deleted" { "deleted" } else { "file-removed" }}));
+                                    let ticket_id = self
+                                        .id
+                                        .split_once(':')
+                                        .and_then(|(namespace, _)| namespace.strip_prefix("ticket-"))
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    self.send_all(&AgentToReview::TicketUnavailable {
+                                        ticket_id,
+                                        reason: if frame.reason == "Ticket deleted" {
+                                            "deleted"
+                                        } else {
+                                            "file-removed"
+                                        },
+                                    });
                                 }
                             }
                             return Ok(());
@@ -916,13 +953,13 @@ impl Room {
         }
     }
 
-    fn attach(&mut self, request: DocumentRequest) {
+    fn attach(&mut self, path: PathBuf, reply: mpsc::Sender<Value>) {
         if let Some(existing) = self
             .clients
             .iter_mut()
-            .find(|client| client.reply.same_channel(&request.reply))
+            .find(|client| client.reply.same_channel(&reply))
         {
-            existing.path = request.path;
+            existing.path = path;
             existing.view.reattach();
             return;
         }
@@ -934,8 +971,8 @@ impl Room {
         });
         undo.expand_scope(&self.doc, &self.text);
         self.clients.push(Client {
-            path: request.path,
-            reply: request.reply,
+            path,
+            reply,
             origin,
             undo,
             view: ClientViewState::PendingSync { force_reset: false },
@@ -948,7 +985,7 @@ impl Room {
             .any(|client| client.reply.same_channel(reply) && client.view.is_desynced())
     }
 
-    fn mark_client_desynced(&mut self, reply: &mpsc::Sender<Value>, path: &PathBuf, message: &str) {
+    fn mark_client_desynced(&mut self, reply: &mpsc::Sender<Value>, path: &Path, message: &str) {
         if let Some(client) = self
             .clients
             .iter_mut()
@@ -956,17 +993,22 @@ impl Room {
         {
             client.view = ClientViewState::Desynced;
         }
-        let _ = reply.try_send(json!({
-            "type": "documentStatus",
-            "path": path,
-            "status": "crdt-desynced",
-            "message": message,
-        }));
-        let _ = reply.try_send(json!({
-            "type": "error",
-            "path": path,
-            "message": message,
-        }));
+        Self::send_to_reply(
+            reply,
+            path,
+            &AgentToReview::DocumentStatus(Box::new(DocumentStatusMessage {
+                status: "crdt-desynced".into(),
+                message: Some(message.to_owned()),
+                ..Default::default()
+            })),
+        );
+        Self::send_to_reply(
+            reply,
+            path,
+            &AgentToReview::Error {
+                message: message.to_owned(),
+            },
+        );
     }
 
     async fn handle(
@@ -974,61 +1016,81 @@ impl Room {
         socket: &mut RoomSocket,
         request: DocumentRequest,
     ) -> Result<(), String> {
-        match request.message["type"].as_str() {
-            Some("open") => {
-                let path = request.path.clone();
-                let reply = request.reply.clone();
-                self.attach(request);
+        let DocumentRequest {
+            path,
+            message,
+            reply,
+        } = request;
+        match ClientCommand::parse(message) {
+            ClientCommand::Open => {
+                self.attach(path.clone(), reply.clone());
                 if let Some(msg) = self.phase.terminal_error().map(str::to_owned) {
-                    let _ = reply.try_send(json!({
-                        "type": "documentStatus",
-                        "path": path,
-                        "status": "error",
-                        "message": msg,
-                    }));
-                    let _ = reply.try_send(json!({
-                        "type": "error",
-                        "path": path,
-                        "message": msg,
-                    }));
+                    Self::send_to_reply(
+                        &reply,
+                        &path,
+                        &AgentToReview::DocumentStatus(Box::new(DocumentStatusMessage {
+                            status: "error".into(),
+                            message: Some(msg.clone()),
+                            ..Default::default()
+                        })),
+                    );
+                    Self::send_to_reply(&reply, &path, &AgentToReview::Error { message: msg });
                 } else if self.phase.is_synced() {
                     self.publish_client_view(&reply, &path).await;
                 }
             }
-            Some("close") => self
+            ClientCommand::Close => self
                 .clients
-                .retain(|client| !client.reply.same_channel(&request.reply)),
-            Some(command @ ("reviewUpdate" | "edit" | "snapshot" | "undo" | "redo")) => {
+                .retain(|client| !client.reply.same_channel(&reply)),
+            command @ (ClientCommand::ReviewUpdate { .. }
+            | ClientCommand::Edit { .. }
+            | ClientCommand::Snapshot { .. }
+            | ClientCommand::Undo
+            | ClientCommand::Redo) => {
+                let is_review_update = matches!(command, ClientCommand::ReviewUpdate { .. });
                 // Run pure input validation and scratch-doc delta inspection BEFORE checking
                 // write permissions or waiting on CheckoutGate so no-op `replay()` frames
                 // (including >8 MiB full-state replays up to 12 MiB) are ignored silently
                 // without spurious errors for either read-only or editor clients.
-                let prepared_review = if command == "reviewUpdate" {
-                    if self.is_client_desynced(&request.reply) {
-                        let _ = request.reply.try_send(json!({
-                            "type": "error", "path": request.path,
-                            "message": "Вкладка рассинхронизирована после отклонённой правки; сохраните черновик и перезагрузите вкладку.",
-                        }));
+                let prepared_review = if let ClientCommand::ReviewUpdate {
+                    ref document_id,
+                    ref update_base64,
+                } = command
+                {
+                    if self.is_client_desynced(&reply) {
+                        Self::send_to_reply(
+                            &reply,
+                            &path,
+                            &AgentToReview::Error {
+                                message: "Вкладка рассинхронизирована после отклонённой правки; сохраните черновик и перезагрузите вкладку.".into(),
+                            },
+                        );
                         return Ok(());
                     }
-                    if request.message["documentId"] != self.id {
-                        let _ = request.reply.try_send(json!({
-                            "type": "error", "path": request.path,
-                            "message": "CRDT-апдейт относится к другому документу.",
-                        }));
+                    if document_id.as_deref() != Some(self.id.as_str()) {
+                        Self::send_to_reply(
+                            &reply,
+                            &path,
+                            &AgentToReview::Error {
+                                message: "CRDT-апдейт относится к другому документу.".into(),
+                            },
+                        );
                         return Ok(());
                     }
-                    let Some(encoded) = request.message["updateBase64"].as_str() else {
-                        let _ = request.reply.try_send(json!({
-                            "type": "error", "path": request.path,
-                            "message": "Отсутствует полезная нагрузка CRDT-апдейта.",
-                        }));
+                    let Some(encoded) = update_base64.as_deref() else {
+                        Self::send_to_reply(
+                            &reply,
+                            &path,
+                            &AgentToReview::Error {
+                                message: "Отсутствует полезная нагрузка CRDT-апдейта.".into(),
+                            },
+                        );
                         return Ok(());
                     };
                     if encoded.len() > MAX_MESSAGE_BYTES.div_ceil(3) * 4 {
                         self.mark_client_desynced(
-                            &request.reply,
-                            &request.path,
+                            &reply,
+                            &path,
                             "CRDT-апдейт превышает допустимый лимит сообщения (12 МиБ); сохраните черновик и перезагрузите вкладку.",
                         );
                         return Ok(());
@@ -1036,17 +1098,20 @@ impl Room {
                     let bytes = match STANDARD.decode(encoded) {
                         Ok(bytes) => bytes,
                         Err(error) => {
-                            let _ = request.reply.try_send(json!({
-                                "type": "error", "path": request.path,
-                                "message": format!("Некорректный base64 CRDT-апдейта: {error}"),
-                            }));
+                            Self::send_to_reply(
+                                &reply,
+                                &path,
+                                &AgentToReview::Error {
+                                    message: format!("Некорректный base64 CRDT-апдейта: {error}"),
+                                },
+                            );
                             return Ok(());
                         }
                     };
                     if bytes.len() > MAX_MESSAGE_BYTES {
                         self.mark_client_desynced(
-                            &request.reply,
-                            &request.path,
+                            &reply,
+                            &path,
                             "CRDT-апдейт превышает допустимый лимит сообщения (12 МиБ); сохраните черновик и перезагрузите вкладку.",
                         );
                         return Ok(());
@@ -1070,14 +1135,11 @@ impl Room {
                     let preview = match self.preview_review_update(&bytes) {
                         Ok(preview) => preview,
                         Err((true, message)) => {
-                            self.mark_client_desynced(&request.reply, &request.path, &message);
+                            self.mark_client_desynced(&reply, &path, &message);
                             return Ok(());
                         }
                         Err((false, message)) => {
-                            let _ = request.reply.try_send(json!({
-                                "type": "error", "path": request.path,
-                                "message": message,
-                            }));
+                            Self::send_to_reply(&reply, &path, &AgentToReview::Error { message });
                             return Ok(());
                         }
                     };
@@ -1087,8 +1149,8 @@ impl Room {
                     };
                     if diff.len() > MAX_CRDT_UPDATE_BYTES {
                         self.mark_client_desynced(
-                            &request.reply,
-                            &request.path,
+                            &reply,
+                            &path,
                             "CRDT-апдейт превышает допустимый лимит сервера (8 МиБ); сохраните черновик и перезагрузите вкладку.",
                         );
                         return Ok(());
@@ -1097,8 +1159,8 @@ impl Room {
                         Ok(decoded) => decoded,
                         Err(error) => {
                             self.mark_client_desynced(
-                                &request.reply,
-                                &request.path,
+                                &reply,
+                                &path,
                                 &format!("Некорректный CRDT-апдейт: {error}"),
                             );
                             return Ok(());
@@ -1110,7 +1172,7 @@ impl Room {
                 };
                 let can_write_now = || {
                     let attached = self.clients.iter().position(|client| {
-                        client.reply.same_channel(&request.reply) && !client.view.is_desynced()
+                        client.reply.same_channel(&reply) && !client.view.is_desynced()
                     });
                     let disk_blocks_write = self.kind.regular().is_some_and(|reg| {
                         reg.sync.is_awaiting_projection() || reg.sync.is_disk_changed()
@@ -1132,17 +1194,25 @@ impl Room {
                     }
                 };
                 if can_write_now().is_none() {
-                    let _ = request.reply.try_send(json!({
-                        "type": "error", "path": request.path, "message": "Запись документа сейчас недоступна.",
-                    }));
+                    Self::send_to_reply(
+                        &reply,
+                        &path,
+                        &AgentToReview::Error {
+                            message: "Запись документа сейчас недоступна.".into(),
+                        },
+                    );
                     return Ok(());
                 }
                 let permit = self.hub.checkout_gate().document_write().await;
                 let attached = permit.as_ref().and_then(|_| can_write_now());
                 let Some(client_index) = attached else {
-                    let _ = request.reply.try_send(json!({
-                        "type": "error", "path": request.path, "message": "Запись документа сейчас недоступна.",
-                    }));
+                    Self::send_to_reply(
+                        &reply,
+                        &path,
+                        &AgentToReview::Error {
+                            message: "Запись документа сейчас недоступна.".into(),
+                        },
+                    );
                     return Ok(());
                 };
                 let client_origin = self.clients[client_index].origin.clone();
@@ -1160,23 +1230,18 @@ impl Room {
                         return Ok(());
                     }
                     diff
-                } else if command == "edit" {
+                } else if let ClientCommand::Edit {
+                    position_byte,
+                    delete_bytes,
+                    insert_base64,
+                } = command
+                {
                     let applied = (|| -> Result<Option<Vec<u8>>, String> {
-                        let position_byte = request.message["positionByte"]
-                            .as_u64()
-                            .and_then(|v| usize::try_from(v).ok())
-                            .ok_or("Некорректное смещение правки.")?;
-                        let delete_bytes = match request.message.get("deleteBytes") {
-                            None => 0usize,
-                            Some(v) => v
-                                .as_u64()
-                                .and_then(|n| usize::try_from(n).ok())
-                                .ok_or("Некорректная длина удаляемого фрагмента.")?,
-                        };
-                        let inserted = decode_base64_utf8_bounded(
-                            &request.message["insertBase64"],
-                            MAX_CRDT_UPDATE_BYTES,
-                        )?;
+                        let position_byte = position_byte.ok_or("Некорректное смещение правки.")?;
+                        let delete_bytes =
+                            delete_bytes.ok_or("Некорректная длина удаляемого фрагмента.")?;
+                        let inserted =
+                            decode_base64_utf8_bounded(&insert_base64, MAX_CRDT_UPDATE_BYTES)?;
                         let source = self.text.get_string(&self.doc.transact());
                         let end_byte = position_byte
                             .checked_add(delete_bytes)
@@ -1211,18 +1276,14 @@ impl Room {
                         Ok(Some(bytes)) => bytes,
                         Ok(None) => return Ok(()),
                         Err(message) => {
-                            let _ = request.reply.try_send(json!({
-                                "type": "error", "path": request.path, "message": message,
-                            }));
+                            Self::send_to_reply(&reply, &path, &AgentToReview::Error { message });
                             return Ok(());
                         }
                     }
-                } else if command == "snapshot" {
+                } else if let ClientCommand::Snapshot { text_base64 } = command {
                     let applied = (|| -> Result<Option<Vec<u8>>, String> {
-                        let next_text = decode_base64_utf8_bounded(
-                            &request.message["textBase64"],
-                            MAX_ROOM_STATE_BYTES,
-                        )?;
+                        let next_text =
+                            decode_base64_utf8_bounded(&text_base64, MAX_ROOM_STATE_BYTES)?;
                         let source = self.text.get_string(&self.doc.transact());
                         let Some(edit) = compute_single_replace(&source, &next_text) else {
                             return Ok(None);
@@ -1255,15 +1316,13 @@ impl Room {
                         Ok(Some(bytes)) => bytes,
                         Ok(None) => return Ok(()),
                         Err(message) => {
-                            let _ = request.reply.try_send(json!({
-                                "type": "error", "path": request.path, "message": message,
-                            }));
+                            Self::send_to_reply(&reply, &path, &AgentToReview::Error { message });
                             return Ok(());
                         }
                     }
                 } else {
                     let before = self.doc.transact().state_vector();
-                    let changed = if command == "undo" {
+                    let changed = if matches!(command, ClientCommand::Undo) {
                         self.clients[client_index].undo.undo_blocking()
                     } else {
                         self.clients[client_index].undo.redo_blocking()
@@ -1288,10 +1347,13 @@ impl Room {
                         self.doc_corrupted = true;
                         drop(permit);
                         let msg = "Операция отмены/повтора превышает допустимый лимит CRDT; восстановление подтверждённого состояния.";
-                        let _ = request.reply.try_send(json!({
-                            "type": "error", "path": request.path,
-                            "message": msg,
-                        }));
+                        Self::send_to_reply(
+                            &reply,
+                            &path,
+                            &AgentToReview::Error {
+                                message: msg.into(),
+                            },
+                        );
                         return Err(msg.into());
                     }
                     diff
@@ -1307,9 +1369,13 @@ impl Room {
                     Err(PersistError::Oversized(message)) => {
                         self.doc_corrupted = true;
                         drop(permit);
-                        let _ = request.reply.try_send(json!({
-                            "type": "error", "path": request.path, "message": message,
-                        }));
+                        Self::send_to_reply(
+                            &reply,
+                            &path,
+                            &AgentToReview::Error {
+                                message: message.clone(),
+                            },
+                        );
                         return Err(message);
                     }
                     Err(PersistError::MergedNeedResync(message)) => {
@@ -1324,10 +1390,15 @@ impl Room {
                         // so the edit is neither silently lost nor misclassified as a no-op replay.
                         self.doc_corrupted = true;
                         drop(permit);
-                        let _ = request.reply.try_send(json!({
-                            "type": "error", "path": request.path,
-                            "message": format!("Не удалось сохранить локальное восстановление: {error}"),
-                        }));
+                        Self::send_to_reply(
+                            &reply,
+                            &path,
+                            &AgentToReview::Error {
+                                message: format!(
+                                    "Не удалось сохранить локальное восстановление: {error}"
+                                ),
+                            },
+                        );
                         return Err(error);
                     }
                 }
@@ -1338,49 +1409,48 @@ impl Room {
                 self.server_state_bytes = self.server_state_bytes.saturating_add(update.len());
                 self.update_blocker();
                 drop(permit);
-                self.publish_update(
-                    &update,
-                    (command == "reviewUpdate").then_some(&request.reply),
-                );
+                self.publish_update(&update, is_review_update.then_some(&reply));
                 send(socket, Message::Binary(update.into())).await?;
                 self.request_flush(socket).await?;
                 self.publish_document();
                 self.republish_anchored_collaboration().await;
             }
-            Some("documentVariantsRequest") => self.publish_variants(),
-            Some("documentVariantRequest") if self.phase.is_synced() && !self.kind.is_ticket() => {
+            ClientCommand::DocumentVariantsRequest => self.publish_variants(),
+            ClientCommand::DocumentVariantRequest {
+                author_id,
+                variant_epoch,
+            } if self.phase.is_synced() && !self.kind.is_ticket() => {
                 self.variant_requests
                     .retain(|_, (reply, _, _)| !reply.is_closed());
                 if self.variant_requests.len() >= 32 {
                     return Ok(());
                 }
                 let id = Uuid::new_v4().to_string();
-                let epoch = request.message["variantEpoch"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_owned();
                 self.variant_requests
-                    .insert(id.clone(), (request.reply, request.path, epoch));
-                send_json(
+                    .insert(id.clone(), (reply, path, variant_epoch));
+                send_hub(
                     socket,
-                    json!({
-                        "type":"personal-projection-get","requestId":id,
-                        "subjectAuthorId":request.message["authorId"],
-                        "author":self.hub.options().user,"color":self.hub.options().color,
-                    }),
+                    &AgentToHub::PersonalProjectionGet {
+                        request_id: id,
+                        base_revision: None,
+                        shared_revision: None,
+                        git_base_revision: None,
+                        subject_author_id: author_id,
+                        author: self.hub.options().user.clone(),
+                        color: self.hub.options().color.clone(),
+                    },
                 )
                 .await?;
             }
-            Some("personalFileMaterialize")
-                if matches!(request.message["mode"].as_str(), Some("git" | "mine"))
-                    && !self.is_client_desynced(&request.reply)
+            ClientCommand::PersonalFileMaterialize { mode }
+                if !self.is_client_desynced(&reply)
                     && self.phase.is_writable()
                     && self.kind.regular().is_some_and(|reg| {
                         !reg.sync.is_disk_changed() && reg.sync.pending_set().is_none()
                     })
                     && self.hub.can_edit(&self.relative) =>
             {
-                let git_mode = request.message["mode"] == "git";
+                let git_mode = mode == MaterializeMode::Git;
                 let next = if let Some(reg) = self.kind.regular() {
                     let chosen = if git_mode {
                         reg.git_base.clone()
@@ -1412,25 +1482,27 @@ impl Room {
                             "Ожидается подтверждение текущих правок; режим файла будет применён после синхронизации."
                         }
                     };
-                    self.send_all(json!({
-                        "type": "personalFileStatus",
-                        "mode": request.message["mode"],
-                        "deferred": deferred,
-                        "message": status_message,
-                    }));
+                    self.send_all(&AgentToReview::PersonalFileStatus {
+                        mode,
+                        deferred,
+                        message: status_message.into(),
+                    });
                     self.publish_variants();
                 }
             }
-            Some("personalFileSelectionSet")
-                if !self.is_client_desynced(&request.reply)
-                    && self.phase.is_writable()
-                    && !self.pending_crdt.is_recovery()
-                    && self.kind.regular().is_some_and(|reg| {
-                        !reg.sync.is_disk_changed()
-                            && !reg.sync.is_awaiting_projection()
-                            && reg.sync.pending_set().is_none()
-                    })
-                    && self.hub.can_edit(&self.relative) =>
+            ClientCommand::PersonalFileSelectionSet {
+                revision,
+                change_id,
+                include,
+            } if !self.is_client_desynced(&reply)
+                && self.phase.is_writable()
+                && !self.pending_crdt.is_recovery()
+                && self.kind.regular().is_some_and(|reg| {
+                    !reg.sync.is_disk_changed()
+                        && !reg.sync.is_awaiting_projection()
+                        && reg.sync.pending_set().is_none()
+                })
+                && self.hub.can_edit(&self.relative) =>
             {
                 let shared = self.text.get_string(&self.doc.transact());
                 let Some((disk, git, local, expected_personal)) =
@@ -1445,20 +1517,11 @@ impl Room {
                 else {
                     return Ok(());
                 };
-                if request.message["revision"]
-                    != hash_text(&json!([&git, &shared, &local]).to_string())
-                {
+                if revision != hash_text(&json!([&git, &shared, &local]).to_string()) {
                     self.publish_variants();
                     return Ok(());
                 }
-                let change = request.message["changeId"].as_str().unwrap_or("");
-                let next = set_localisation_selection(
-                    &git,
-                    &shared,
-                    &local,
-                    change,
-                    request.message["include"] == 1,
-                )?;
+                let next = set_localisation_selection(&git, &shared, &local, &change_id, include)?;
                 disk.save_mode(false).await?;
                 if let Some(reg) = self.kind.regular_mut() {
                     reg.git_mode = false;
@@ -1479,20 +1542,26 @@ impl Room {
                     };
                 }
                 self.update_blocker();
-                send_json(
+                send_hub(
                     socket,
-                    json!({
-                        "type":"personal-projection-set","text":next,
-                        "author":self.hub.options().user,"color":self.hub.options().color,
-                    }),
+                    &AgentToHub::PersonalProjectionSet {
+                        text: next,
+                        author: self.hub.options().user.clone(),
+                        color: self.hub.options().color.clone(),
+                    },
                 )
                 .await?;
                 self.request_flush(socket).await?;
             }
-            Some("externalConflictResolve") if request.message["source"] == "disk" => {
-                if !self.clients.iter().any(|client| {
-                    client.reply.same_channel(&request.reply) && !client.view.is_desynced()
-                }) {
+            ClientCommand::ExternalDiskConflictResolve {
+                conflict_id,
+                choice,
+            } => {
+                if !self
+                    .clients
+                    .iter()
+                    .any(|client| client.reply.same_channel(&reply) && !client.view.is_desynced())
+                {
                     return Ok(());
                 }
                 let Some(disk_handle) = self.kind.regular().map(|reg| reg.disk.clone()) else {
@@ -1515,7 +1584,9 @@ impl Room {
                         );
                         reg.sync = DiskSyncState::external_conflict(awaiting);
                     }
-                    self.send_all(json!({"type": "externalConflictReset", "source": "disk"}));
+                    self.send_all(&AgentToReview::ExternalConflictReset {
+                        source: ConflictSource::Disk,
+                    });
                     self.request_disk_merge(socket, disk).await?;
                     return Ok(());
                 }
@@ -1531,24 +1602,35 @@ impl Room {
                     && let Some(conflict) = resolution
                         .conflicts
                         .iter()
-                        .find(|conflict| conflict["conflictId"] == request.message["conflictId"])
-                    && let Some(key) = conflict["key"].as_str()
+                        .find(|conflict| conflict.conflict_id == conflict_id)
                 {
-                    resolution
-                        .choices
-                        .insert(key.to_owned(), request.message["choice"].clone());
-                    // Supersede any in-flight merge check so stale responses are ignored.
-                    *in_flight = None;
-                    *retry_at = None;
-                    *retries = 0;
-                    should_request = true;
+                    let key = conflict.key.clone();
+                    if !key.is_empty() {
+                        resolution.choices.insert(key, choice);
+                        // Supersede any in-flight merge check so stale responses are ignored.
+                        *in_flight = None;
+                        *retry_at = None;
+                        *retries = 0;
+                        should_request = true;
+                    }
                 }
                 if should_request {
                     self.request_disk_merge(socket, disk).await?;
                 }
             }
-            _ => {
-                self.handle_control(socket, request).await?;
+            ClientCommand::DocumentVariantRequest { .. }
+            | ClientCommand::PersonalFileMaterialize { .. }
+            | ClientCommand::PersonalFileSelectionSet { .. } => {}
+            ClientCommand::Control(raw) => {
+                self.handle_control(
+                    socket,
+                    DocumentRequest {
+                        path,
+                        message: raw,
+                        reply,
+                    },
+                )
+                .await?;
             }
         }
         Ok(())
@@ -1564,7 +1646,7 @@ impl Room {
                 ambiguous_error,
             });
         }
-        send_json(socket, json!({"type": "sync-flush", "requestId": id})).await
+        send_hub(socket, &AgentToHub::SyncFlush { request_id: id }).await
     }
 
     async fn resume_pending_if_writable(&mut self, socket: &mut RoomSocket) -> Result<(), String> {
@@ -1805,42 +1887,41 @@ impl Room {
         Ok(())
     }
 
-    async fn receive(&mut self, socket: &mut RoomSocket, message: Value) -> Result<(), String> {
-        match message["type"].as_str() {
-            Some("synced") => {
-                if message["protocol"].as_u64() != Some(u64::from(PROTOCOL_VERSION))
-                    || message["documentId"] != self.id
-                {
+    async fn receive(
+        &mut self,
+        socket: &mut RoomSocket,
+        message: HubMessage,
+    ) -> Result<(), String> {
+        match message {
+            HubMessage::Synced(synced) => {
+                if synced.protocol != u64::from(PROTOCOL_VERSION) || synced.document_id != self.id {
                     return Err("Несовместимый протокол или идентификатор документа.".into());
                 }
-                self.discussion_updates = message["discussionUpdates"] == true;
-                self.reservation_updates = message["reservationUpdates"] == true;
-                self.history = json!({
-                    "type":"history", "entries":message["history"].as_array().cloned().unwrap_or_default(),
-                    "headId":message["historyHeadId"].as_str().unwrap_or(""),
-                });
-                self.directory = message["directory"].as_array().cloned().unwrap_or_default();
-                self.presences = message["presences"]
-                    .as_array()
+                self.discussion_updates = synced.discussion_updates;
+                self.reservation_updates = synced.reservation_updates;
+                self.history = HistoryPayload {
+                    entries: synced.history,
+                    head_id: synced.history_head_id,
+                };
+                self.directory = synced.directory;
+                self.presences = synced
+                    .presences
                     .into_iter()
-                    .flatten()
-                    .filter_map(|presence| {
-                        Some((presence["clientId"].as_str()?.to_owned(), presence.clone()))
-                    })
+                    .map(|presence| (presence.client_id.clone(), presence))
                     .collect();
-                self.last_git_status = message["git"].clone();
+                self.last_git_status = synced.git;
                 let next_writable = if let Some(t) = self.kind.ticket() {
                     t.writable
                 } else {
                     matches!(
-                        message["git"]["status"].as_str(),
-                        None | Some("current" | "branch-outdated"),
+                        self.last_git_status.as_ref().map(|g| g.status.as_str()),
+                        None | Some("" | "current" | "branch-outdated"),
                     )
                 };
                 let next_can_seed = if self.kind.is_readonly_ticket() {
                     false
                 } else {
-                    message["canSeed"] == true
+                    synced.can_seed
                 };
                 let confirmed_updates = match &mut self.phase {
                     RoomPhase::Connecting {
@@ -1891,7 +1972,7 @@ impl Room {
                         self.recovery_sources.clear();
                         self.pending_crdt = PendingCrdt::None;
                         self.rebuild_doc_from_updates(&confirmed_updates, true)?;
-                        self.send_all(json!({ "type": "notice", "message": notice }));
+                        self.send_all(&AgentToReview::Notice { message: notice });
                     } else {
                         self.pending_crdt = PendingCrdt::None;
                     }
@@ -1951,27 +2032,32 @@ impl Room {
                     return Ok(());
                 }
                 self.update_blocker();
-                self.publish_git_status(&message["git"]);
+                let git_snapshot = self.last_git_status.clone();
+                self.publish_git_status(git_snapshot.as_ref());
                 self.publish_document();
-                self.send_all(self.history.clone());
-                self.publish_collaboration(&message).await;
+                let history_msg = AgentToReview::History(self.history.clone());
+                self.send_all(&history_msg);
+                self.publish_collaboration_update(
+                    Some(synced.reservations),
+                    Some(synced.comment_threads),
+                    Some(synced.suggestions),
+                )
+                .await;
                 self.publish_presence();
                 self.publish_reservation_targets();
                 self.request_projection(socket).await?;
             }
-            Some("git-status") => {
-                self.last_git_status = message.clone();
-                let next_writable = matches!(
-                    message["status"].as_str(),
-                    Some("current" | "branch-outdated")
-                );
+            HubMessage::GitStatus(git) => {
+                let next_writable = matches!(git.status.as_str(), "current" | "branch-outdated");
+                self.last_git_status = Some(*git);
                 let prev_writable = self.phase.set_writable(next_writable);
                 self.resume_pending_if_writable(socket).await?;
                 if self.phase.is_terminal() {
                     return Ok(());
                 }
                 self.update_blocker();
-                self.publish_git_status(&message);
+                let git_snapshot = self.last_git_status.clone();
+                self.publish_git_status(git_snapshot.as_ref());
                 self.publish_document();
                 if self.phase.is_writable() != prev_writable {
                     let (output, _) = self.build_collaboration_messages(true, false, false);
@@ -1985,10 +2071,11 @@ impl Room {
                 }
                 self.request_projection(socket).await?;
             }
-            Some("sync-flushed")
-                if self.phase.flush().is_some_and(|flush| {
-                    message["requestId"].as_str() == Some(flush.id.as_str())
-                }) =>
+            HubMessage::SyncFlushed { request_id }
+                if self
+                    .phase
+                    .flush()
+                    .is_some_and(|flush| request_id == flush.id) =>
             {
                 let flush = self.phase.take_flush().expect("matched flush");
                 if flush.ambiguous_error {
@@ -2081,14 +2168,13 @@ impl Room {
                 self.publish_document();
                 self.request_projection(socket).await?;
             }
-            Some("personal-projection")
+            HubMessage::SyncFlushed { .. } => {}
+            HubMessage::PersonalProjection(message)
                 if self
                     .kind
                     .regular()
                     .and_then(|reg| reg.projection.as_ref())
-                    .is_some_and(|proj| {
-                        message["requestId"].as_str() == Some(proj.id.as_str())
-                    }) =>
+                    .is_some_and(|proj| message.request_id == proj.id) =>
             {
                 let (proj, rerun, should_defer) = {
                     let reg = self.kind.regular_mut().expect("regular room");
@@ -2124,11 +2210,11 @@ impl Room {
                     }
                     Err(error) => return Err(error),
                 };
-                let raw_rev = message["revision"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| hash_text(&raw_text));
+                let raw_rev = if message.revision.is_empty() {
+                    hash_text(&raw_text)
+                } else {
+                    message.revision.clone()
+                };
                 let text = normalise_line_endings(without_utf8_bom(&raw_text));
                 let pending_set = {
                     let reg = self.kind.regular_mut().expect("regular room");
@@ -2188,12 +2274,13 @@ impl Room {
                                         };
                                     }
                                     self.update_blocker();
-                                    send_json(
+                                    send_hub(
                                         socket,
-                                        json!({
-                                            "type": "personal-projection-set", "text": target,
-                                            "author": self.hub.options().user, "color": self.hub.options().color,
-                                        }),
+                                        &AgentToHub::PersonalProjectionSet {
+                                            text: target,
+                                            author: self.hub.options().user.clone(),
+                                            color: self.hub.options().color.clone(),
+                                        },
                                     )
                                     .await?;
                                     self.request_flush(socket).await?;
@@ -2247,7 +2334,7 @@ impl Room {
                 let (has_git_conflicts, text, disk_handle, has_baseline) = {
                     let reg = self.kind.regular_mut().expect("regular room");
                     reg.personal = Some(text.clone());
-                    reg.projection_meta = message;
+                    reg.projection_meta = message.into_meta();
                     let conflicts = reg.has_git_conflicts();
                     if conflicts {
                         let disk_diverged = reg.sync.is_disk_changed();
@@ -2377,102 +2464,132 @@ impl Room {
                     self.request_projection(socket).await?;
                 }
             }
-            Some("personal-projection") => {
-                if let Some(id) = message["requestId"].as_str()
-                    && let Some((reply, path, epoch)) = self.variant_requests.remove(id)
-                    && let Some(text) = message["textBase64"].as_str()
+            HubMessage::PersonalProjection(message) => {
+                if let Some((reply, path, epoch)) =
+                    self.variant_requests.remove(&message.request_id)
+                    && let Some(text_base64) = message.text_base64
                 {
-                    let _ = reply.try_send(json!({
-                        "type":"documentVariant", "path":path, "authorId":message["subjectAuthorId"],
-                        "variantEpoch":epoch,"textBase64":text,
-                    }));
+                    Self::send_to_reply(
+                        &reply,
+                        &path,
+                        &AgentToReview::DocumentVariant {
+                            author_id: message.subject_author_id,
+                            variant_epoch: epoch,
+                            text_base64,
+                        },
+                    );
                 }
             }
-            Some("disk-merge-result")
+            HubMessage::DiskMergeResult(message)
                 if self
                     .kind
                     .regular()
                     .and_then(|reg| reg.sync.disk_merge())
-                    .is_some_and(|merge| message["requestId"] == merge.id) =>
+                    .is_some_and(|merge| message.request_id == merge.id) =>
             {
-                self.receive_disk_merge(socket, message).await?;
+                self.receive_disk_merge(socket, *message).await?;
             }
-            Some("tickets-changed") => {
-                self.send_all(
-                    json!({"type":"ticketCatalogChanged", "revision":message["revision"]}),
-                );
+            HubMessage::DiskMergeResult(_) => {}
+            HubMessage::TicketsChanged { revision } => {
+                self.send_all(&AgentToReview::TicketCatalogChanged { revision });
             }
-            Some("history") => {
-                self.history = message;
-                self.send_all(self.history.clone());
+            HubMessage::History(history) => {
+                self.history = history;
+                let msg = AgentToReview::History(self.history.clone());
+                self.send_all(&msg);
             }
-            Some("history-version") => {
-                let mut message = message;
-                message["type"] = json!("historyVersion");
-                self.send_all(message);
+            HubMessage::HistoryVersion {
+                document_id,
+                id,
+                text_base64,
+            } => {
+                self.send_all(&AgentToReview::HistoryVersion {
+                    document_id,
+                    id,
+                    text_base64,
+                });
             }
-            Some("discussion-result" | "reservation-update-result") => {
-                if let Some(id) = message["requestId"].as_str()
-                    && let Some((reply, path, _)) = self.discussion_requests.remove(id)
+            HubMessage::DiscussionResult(result) => {
+                if let Some((reply, path, _)) = self.discussion_requests.remove(&result.request_id)
                 {
-                    let mut message = message;
-                    message["type"] = json!(if message["type"] == "reservation-update-result" {
-                        "reservationUpdateResult"
-                    } else {
-                        "discussionResult"
-                    });
-                    message["path"] = json!(path);
-                    let _ = reply.try_send(message);
+                    Self::send_to_reply(
+                        &reply,
+                        &path,
+                        &AgentToReview::from_action_result(false, result),
+                    );
                 }
             }
-            Some("review" | "reservations") => self.publish_collaboration(&message).await,
-            Some("directory") => {
-                self.directory = message["users"].as_array().cloned().unwrap_or_default();
+            HubMessage::ReservationUpdateResult(result) => {
+                if let Some((reply, path, _)) = self.discussion_requests.remove(&result.request_id)
+                {
+                    Self::send_to_reply(
+                        &reply,
+                        &path,
+                        &AgentToReview::from_action_result(true, result),
+                    );
+                }
+            }
+            HubMessage::Review {
+                comment_threads,
+                suggestions,
+            } => {
+                self.publish_collaboration_update(None, Some(comment_threads), Some(suggestions))
+                    .await;
+            }
+            HubMessage::Reservations { reservations } => {
+                self.publish_collaboration_update(Some(reservations), None, None)
+                    .await;
+            }
+            HubMessage::Directory { users } => {
+                self.directory = users;
                 self.publish_reservation_targets();
             }
-            Some("presence") => {
-                if let Some(id) = message["clientId"].as_str()
-                    && self.presences.len() < 256
-                {
-                    self.presences.insert(id.to_owned(), message);
+            HubMessage::Presence(presence) => {
+                if self.presences.len() < 256 {
+                    self.presences.insert(presence.client_id.clone(), *presence);
                     self.publish_presence();
                     if self.directory.is_empty() {
                         self.publish_reservation_targets();
                     }
                 }
             }
-            Some("presence-left") => {
-                if let Some(id) = message["clientId"].as_str() {
-                    self.presences.remove(id);
-                    self.publish_presence();
-                    if self.directory.is_empty() {
-                        self.publish_reservation_targets();
-                    }
+            HubMessage::PresenceLeft { client_id } => {
+                self.presences.remove(&client_id);
+                self.publish_presence();
+                if self.directory.is_empty() {
+                    self.publish_reservation_targets();
                 }
             }
-            Some("error") => {
-                if let Some(msg) = message["message"].as_str() {
-                    self.last_server_error = Some((tokio::time::Instant::now(), msg.to_owned()));
+            HubMessage::Error { message } => {
+                if !message.is_empty() {
+                    self.last_server_error = Some((tokio::time::Instant::now(), message.clone()));
                 }
                 if let Some(flush) = self.phase.flush_mut() {
                     flush.ambiguous_error = true;
                 }
-                self.send_all(json!({"type":"error", "message":message["message"]}));
+                self.send_all(&AgentToReview::Error { message });
             }
-            _ => {}
         }
         Ok(())
     }
 }
 
-pub(super) async fn send(socket: &mut RoomSocket, message: Message) -> Result<(), String> {
+async fn send(socket: &mut RoomSocket, message: Message) -> Result<(), String> {
     tokio::time::timeout(NETWORK_TIMEOUT, socket.send(message))
         .await
         .map_err(|_| "Истекло время отправки сообщения Hub.".to_owned())?
         .map_err(|error| error.to_string())
 }
 
-pub(super) async fn send_json(socket: &mut RoomSocket, message: Value) -> Result<(), String> {
+async fn send_hub(socket: &mut RoomSocket, message: &AgentToHub) -> Result<(), String> {
+    let json = serde_json::to_string(message).map_err(|error| error.to_string())?;
+    if json.len() > MAX_MESSAGE_BYTES {
+        return Err("Сообщение превышает лимит Hub.".into());
+    }
+    send(socket, Message::Text(json.into())).await
+}
+
+async fn send_hub_value(socket: &mut RoomSocket, message: Value) -> Result<(), String> {
     let json = message.to_string();
     if json.len() > MAX_MESSAGE_BYTES {
         return Err("Сообщение превышает лимит Hub.".into());
@@ -2575,7 +2692,7 @@ mod tests {
             presence_id: "p1".into(),
             presences: HashMap::new(),
             directory: Vec::new(),
-            last_git_status: Value::Null,
+            last_git_status: None,
             discussion_updates: false,
             reservation_updates: false,
             reservations: Vec::new(),
@@ -2583,7 +2700,7 @@ mod tests {
             suggestions: Vec::new(),
             anchor_fingerprint: String::new(),
             discussion_requests: HashMap::new(),
-            history: json!({"type":"history","entries":[],"headId":""}),
+            history: HistoryPayload::default(),
             hub,
             id: "main:localisation/russian/test_l_russian.yml".into(),
             relative: "localisation/russian/test_l_russian.yml".into(),
@@ -2606,11 +2723,10 @@ mod tests {
         };
 
         let (reply_tx, _reply_rx) = mpsc::channel(4);
-        room.attach(DocumentRequest {
-            path: repo.join("localisation/russian/test_l_russian.yml"),
-            message: json!({"type": "open"}),
-            reply: reply_tx,
-        });
+        room.attach(
+            repo.join("localisation/russian/test_l_russian.yml"),
+            reply_tx,
+        );
         room.clients[0].view = ClientViewState::Ready;
 
         // Persist a clean edit, then mutate doc with an unpersisted/corrupted fragment.
