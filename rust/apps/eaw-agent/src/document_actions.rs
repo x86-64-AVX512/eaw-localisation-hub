@@ -131,8 +131,14 @@ pub(crate) fn resolve_review_anchors<T: ReadTxn>(
 }
 
 fn range(message: &Value, source: &str) -> Option<(usize, usize)> {
-    let start = usize::try_from(message["startByte"].as_u64()?).ok()?;
-    let end = usize::try_from(message["endByte"].as_u64()?).ok()?;
+    let start = usize::try_from(eaw_core::protocol::json_safe_nonneg_int(
+        &message["startByte"],
+    )?)
+    .ok()?;
+    let end = usize::try_from(eaw_core::protocol::json_safe_nonneg_int(
+        &message["endByte"],
+    )?)
+    .ok()?;
     let ordered = (start.min(end), start.max(end));
     source.get(ordered.0..ordered.1)?;
     Some(ordered)
@@ -302,4 +308,26 @@ pub(crate) fn control<T: ReadTxn>(
         output["requestId"] = json!(id);
     }
     Ok(Some(output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_accepts_integral_json_floats_and_rejects_fractional_or_negative() {
+        let source = "l_russian:\n k1:0 \"Hi\"\n";
+        assert_eq!(
+            range(&json!({ "startByte": 1.0, "endByte": 5.0 }), source),
+            Some((1, 5))
+        );
+        assert_eq!(
+            range(&json!({ "startByte": 1.5, "endByte": 5 }), source),
+            None
+        );
+        assert_eq!(
+            range(&json!({ "startByte": -1.0, "endByte": 5 }), source),
+            None
+        );
+    }
 }

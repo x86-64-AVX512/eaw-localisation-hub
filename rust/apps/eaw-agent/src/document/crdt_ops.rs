@@ -12,7 +12,91 @@ use crate::document_recovery::{PersistError, SaveOutcome};
 use super::Room;
 use super::state::PendingCrdt;
 
+pub(super) enum PreviewError {
+    /// Rejects the update without marking the tab `Desynced` (e.g. malformed input).
+    Invalid(String),
+    /// Update depends on a prior CRDT clock absent from `self.doc`. During a temporary
+    /// write pause (`syncing`), this MUST NOT mark the tab `Desynced` because the subsequent
+    /// `documentReady` + full `replay()` will deliver all buffered edits together.
+    MissingDependency(String),
+    /// Exceeds CRDT/room size or structural limits; tab must be marked `Desynced`.
+    FatalDesync(String),
+}
+
+pub(super) struct MergedRecoveryCheck {
+    pub(super) merged_full: Vec<u8>,
+    pub(super) merged_delta_from_doc: Vec<u8>,
+}
+
 impl Room {
+    /// Merges externally updated on-disk recovery payloads into a scratch copy of `self.doc`
+    /// and verifies structural limits, 12 MiB full-state recovery cap, 8 MiB outgoing diff cap,
+    /// and 12 MiB server room budget BEFORE mutating `self.doc` or publishing to any tab.
+    pub(super) fn validate_merged_external_recovery(
+        &self,
+        external_updates: &[Vec<u8>],
+    ) -> Result<MergedRecoveryCheck, PersistError> {
+        let (before_sv, current_full) = {
+            let txn = self.doc.transact();
+            (
+                txn.state_vector(),
+                txn.encode_state_as_update_v1(&StateVector::default()),
+            )
+        };
+        let scratch = Doc::with_options(yrs::Options {
+            offset_kind: yrs::OffsetKind::Utf16,
+            skip_gc: true,
+            ..Default::default()
+        });
+        let _ = scratch.get_or_insert_text("content");
+        let current_upd =
+            decode_text_update(&current_full).map_err(|e| PersistError::Io(e.to_string()))?;
+        scratch
+            .transact_mut()
+            .apply_update(current_upd)
+            .map_err(|e| PersistError::Io(e.to_string()))?;
+        for bytes in external_updates {
+            let update = decode_text_update(bytes).map_err(|e| PersistError::Io(e.to_string()))?;
+            scratch
+                .transact_mut()
+                .apply_update(update)
+                .map_err(|e| PersistError::Io(e.to_string()))?;
+        }
+        let (merged_delta_from_doc, outgoing_diff, merged_full) = {
+            let txn = scratch.transact();
+            (
+                txn.encode_state_as_update_v1(&before_sv),
+                txn.encode_state_as_update_v1(&self.server_image),
+                txn.encode_state_as_update_v1(&StateVector::default()),
+            )
+        };
+        if merged_full.len() > MAX_MESSAGE_BYTES {
+            return Err(PersistError::Oversized(
+                "Объединённое состояние восстановления превышает допустимый лимит (12 МиБ).".into(),
+            ));
+        }
+        if let Err(error) = decode_text_update(&merged_full) {
+            return Err(PersistError::Oversized(format!(
+                "Объединённое состояние восстановления превышает допустимые структурные лимиты ({error})."
+            )));
+        }
+        if outgoing_diff.len() > MAX_CRDT_UPDATE_BYTES {
+            return Err(PersistError::Oversized(
+                "Объединённое восстановление превышает лимит CRDT-апдейта сервера (8 МиБ).".into(),
+            ));
+        }
+        if self.server_state_bytes.saturating_add(outgoing_diff.len()) > MAX_ROOM_STATE_BYTES {
+            return Err(PersistError::Oversized(
+                "Объединённое восстановление превышает допустимый бюджет комнаты сервера (12 МиБ)."
+                    .into(),
+            ));
+        }
+        Ok(MergedRecoveryCheck {
+            merged_full,
+            merged_delta_from_doc,
+        })
+    }
+
     pub(super) fn rebuild_doc_from_updates(
         &mut self,
         updates: &[Vec<u8>],
@@ -85,43 +169,10 @@ impl Room {
             }
             SaveOutcome::ChangedOnDisk => {
                 // Recovery file on disk changed since we loaded/saved it: merge on a scratch
-                // `Doc`, validate structural limits, and atomically save BEFORE mutating
-                // `self.doc` or publishing any delta to attached Review tabs.
+                // `Doc`, validate structural/size/budget limits, and atomically save BEFORE
+                // mutating `self.doc` or publishing any delta to attached Review tabs.
                 let loaded = self.recovery.read_all().await.map_err(PersistError::Io)?;
-                let (before_sv, current_full) = {
-                    let txn = self.doc.transact();
-                    (
-                        txn.state_vector(),
-                        txn.encode_state_as_update_v1(&StateVector::default()),
-                    )
-                };
-                let (scratch, _) = text_document();
-                let current_upd = decode_text_update(&current_full)
-                    .map_err(|e| PersistError::Io(e.to_string()))?;
-                scratch
-                    .transact_mut()
-                    .apply_update(current_upd)
-                    .map_err(|e| PersistError::Io(e.to_string()))?;
-                for bytes in &loaded.updates {
-                    let update =
-                        decode_text_update(bytes).map_err(|e| PersistError::Io(e.to_string()))?;
-                    scratch
-                        .transact_mut()
-                        .apply_update(update)
-                        .map_err(|e| PersistError::Io(e.to_string()))?;
-                }
-                let (merged_delta, merged_full) = {
-                    let txn = scratch.transact();
-                    (
-                        txn.encode_state_as_update_v1(&before_sv),
-                        txn.encode_state_as_update_v1(&StateVector::default()),
-                    )
-                };
-                if let Err(error) = decode_text_update(&merged_full) {
-                    return Err(PersistError::Oversized(format!(
-                        "Объединённое состояние восстановления превышает допустимые структурные лимиты ({error})."
-                    )));
-                }
+                let checked = self.validate_merged_external_recovery(&loaded.updates)?;
                 let mut merged_sources = self.recovery_sources.clone();
                 for src in loaded.sources {
                     if let Some(existing) =
@@ -134,7 +185,7 @@ impl Room {
                 }
                 match self
                     .recovery
-                    .save_checked(merged_full, &merged_sources)
+                    .save_checked(checked.merged_full, &merged_sources)
                     .await?
                 {
                     SaveOutcome::Saved(saved) => {
@@ -154,8 +205,8 @@ impl Room {
                                 .apply_update(update)
                                 .map_err(|e| PersistError::Io(e.to_string()))?;
                         }
-                        if merged_delta != [0, 0] {
-                            self.publish_update(&merged_delta, None);
+                        if checked.merged_delta_from_doc != [0, 0] {
+                            self.publish_update(&checked.merged_delta_from_doc, None);
                         }
                         self.pending_crdt = PendingCrdt::Recovery;
                         self.doc_corrupted = true;
@@ -222,9 +273,9 @@ impl Room {
     pub(super) fn preview_review_update(
         &self,
         bytes: &[u8],
-    ) -> Result<Option<Vec<u8>>, (bool, String)> {
+    ) -> Result<Option<Vec<u8>>, PreviewError> {
         let update = decode_text_update(bytes)
-            .map_err(|error| (false, format!("Некорректный CRDT-апдейт: {error}")))?;
+            .map_err(|error| PreviewError::Invalid(format!("Некорректный CRDT-апдейт: {error}")))?;
         let (before_sv, current_state) = {
             let txn = self.doc.transact();
             (
@@ -239,25 +290,19 @@ impl Room {
         });
         let _ = scratch.get_or_insert_text("content");
         let base = decode_text_update(&current_state).map_err(|error| {
-            (
-                true,
-                format!("Не удалось проверить CRDT-состояние: {error}"),
-            )
+            PreviewError::FatalDesync(format!("Не удалось проверить CRDT-состояние: {error}"))
         })?;
         scratch.transact_mut().apply_update(base).map_err(|error| {
-            (
-                true,
-                format!("Не удалось проверить CRDT-состояние: {error}"),
-            )
+            PreviewError::FatalDesync(format!("Не удалось проверить CRDT-состояние: {error}"))
         })?;
         {
             let mut txn = scratch.transact_mut();
-            txn.apply_update(update)
-                .map_err(|error| (true, format!("Не удалось применить CRDT-апдейт: {error}")))?;
+            txn.apply_update(update).map_err(|error| {
+                PreviewError::FatalDesync(format!("Не удалось применить CRDT-апдейт: {error}"))
+            })?;
             let store = ReadTxn::store(&txn);
             if store.pending_update().is_some() || store.pending_ds().is_some() {
-                return Err((
-                    true,
+                return Err(PreviewError::MissingDependency(
                     "CRDT-апдейт содержит отсутствующие зависимости; сохраните черновик и перезагрузите вкладку."
                         .into(),
                 ));
@@ -272,34 +317,28 @@ impl Room {
             return Ok(None);
         }
         if diff.len() > MAX_CRDT_UPDATE_BYTES {
-            return Err((
-                true,
+            return Err(PreviewError::FatalDesync(
                 "CRDT-апдейт превышает допустимый лимит сервера (8 МиБ); сохраните черновик и перезагрузите вкладку."
                     .into(),
             ));
         }
         if self.server_state_bytes.saturating_add(diff.len()) > MAX_ROOM_STATE_BYTES {
-            return Err((
-                true,
+            return Err(PreviewError::FatalDesync(
                 "CRDT-апдейт превышает допустимый бюджет комнаты сервера (12 МиБ); сохраните черновик и перезагрузите вкладку."
                     .into(),
             ));
         }
         let resulting_full = txn.encode_state_as_update_v1(&StateVector::default());
         if resulting_full.len() > MAX_MESSAGE_BYTES {
-            return Err((
-                true,
+            return Err(PreviewError::FatalDesync(
                 "Полное состояние документа превышает допустимый лимит восстановления (12 МиБ); сохраните черновик и перезагрузите вкладку."
                     .into(),
             ));
         }
         if let Err(error) = decode_text_update(&resulting_full) {
-            return Err((
-                true,
-                format!(
-                    "Полное состояние документа превышает допустимые структурные лимиты восстановления ({error}); сохраните черновик и перезагрузите вкладку."
-                ),
-            ));
+            return Err(PreviewError::FatalDesync(format!(
+                "Полное состояние документа превышает допустимые структурные лимиты восстановления ({error}); сохраните черновик и перезагрузите вкладку."
+            )));
         }
         Ok(Some(diff))
     }

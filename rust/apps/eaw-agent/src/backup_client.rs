@@ -466,10 +466,15 @@ async fn execute(options: BackupOptions) -> Result<(serde_json::Value, usize), B
     {
         return Err(BackupError::Other("Missing encrypted backup header".into()));
     }
-    write_backup_file(&output, &bundle).map_err(BackupError::Other)?;
+    let output_for_write = output.clone();
+    let bundle_len = bundle.len();
+    tokio::task::spawn_blocking(move || write_backup_file(&output_for_write, &bundle))
+        .await
+        .map_err(|err| BackupError::Other(format!("Backup write task failed: {err}")))?
+        .map_err(BackupError::Other)?;
     let summary = json!({
         "backup": output.to_string_lossy(),
-        "bytes": bundle.len(),
+        "bytes": bundle_len,
         "files": file_count,
     });
     Ok((summary, file_count))
@@ -788,8 +793,21 @@ pub(crate) async fn run_managed_backup(
         if file_count == 0 {
             result["rotationSkippedEmpty"] = true.into();
         } else {
-            let retained = rotate(&dest, &output, &prefix, request.keep as usize)
-                .map_err(|err| BackupError::Other(err.to_string()))?;
+            let dest_for_rotate = dest.clone();
+            let output_for_rotate = output.clone();
+            let prefix_for_rotate = prefix.clone();
+            let keep = request.keep as usize;
+            let retained = tokio::task::spawn_blocking(move || {
+                rotate(
+                    &dest_for_rotate,
+                    &output_for_rotate,
+                    &prefix_for_rotate,
+                    keep,
+                )
+            })
+            .await
+            .map_err(|err| BackupError::Other(format!("Backup rotation task failed: {err}")))?
+            .map_err(|err| BackupError::Other(err.to_string()))?;
             result["retained"] = retained.into();
         }
         Ok(result)

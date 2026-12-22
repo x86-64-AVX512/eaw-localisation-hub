@@ -134,6 +134,11 @@ pub(super) struct Client {
     /// preview-anchored `activate`/`cursor` arriving even AFTER a live seed is silently
     /// absorbed rather than treated as an unauthorised edit or stale selection.
     pub(super) synthetic_preview_base: Option<String>,
+    /// True after this tab was paused or had a `reviewUpdate` rejected during a temporary
+    /// write pause until a subsequent dependency-free `reviewUpdate` / full `replay()` succeeds.
+    /// Prevents in-flight dependent edits from falsely marking the tab `Desynced` even if
+    /// `documentReady` was already emitted before the stale incremental frame was drained.
+    pub(super) awaiting_post_pause_replay: bool,
 }
 
 /// Disk reconciliation state machine for a `RoomKind::Regular` workspace document.

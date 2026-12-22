@@ -61,14 +61,13 @@ impl Room {
         let Some(reg) = self.kind.regular_mut() else {
             return Ok(());
         };
-        let actual = reg.disk.read().await.ok();
+        let actual_read = reg.disk.read().await;
         let saved = reg.disk.saved_base().await;
-        match saved {
-            Some(saved)
+        match (&actual_read, saved) {
+            (Ok(actual), Some(saved))
                 if (saved.head.is_none()
                     || saved.head.as_deref().is_some_and(|h| h != self.head))
-                    && actual.is_some()
-                    && actual == git =>
+                    && git.as_deref() == Some(actual.as_str()) =>
             {
                 // Checkout moved to a newer HEAD (or migrated from a legacy JS merge-base
                 // without `head`) and the working-tree file cleanly matches current Git HEAD:
@@ -76,18 +75,27 @@ impl Room {
                 reg.saved_base = false;
                 reg.baseline = git.clone();
             }
-            Some(saved) => {
+            (_, Some(saved)) => {
                 reg.saved_base = true;
                 reg.baseline = Some(saved.text);
             }
-            None => {
+            (Ok(actual), None) => {
                 reg.saved_base = false;
-                reg.baseline = git.clone().filter(|base| actual.as_ref() == Some(base));
+                reg.baseline = git.clone().filter(|base| base == actual);
+            }
+            (Err(_), None) => {
+                // Transient disk read error (e.g. exclusive lock on Windows): keep `git`
+                // as provisional baseline rather than falsely marking `disk_diverged = true`.
+                reg.saved_base = false;
+                reg.baseline = git.clone();
             }
         }
         reg.git_base = git;
         reg.git_mode = reg.disk.git_mode().await;
-        let diverged = reg.baseline.is_none() || reg.baseline != actual;
+        let diverged = match &actual_read {
+            Ok(actual) => reg.baseline.as_deref() != Some(actual.as_str()),
+            Err(_) => false,
+        };
         match &mut reg.sync {
             DiskSyncState::AwaitingProjection { disk_diverged, .. } => {
                 *disk_diverged = diverged;

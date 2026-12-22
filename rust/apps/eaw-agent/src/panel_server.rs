@@ -64,6 +64,7 @@ pub(crate) struct PanelState {
     native_tray: bool,
     initial_tab: Option<String>,
     pub(crate) credential_lock: tokio::sync::Mutex<()>,
+    pub(crate) backup_token_lock: tokio::sync::Mutex<()>,
     pub(crate) auth_epoch: AtomicU64,
     pub(crate) admin_session: tokio::sync::Mutex<Option<AdminSession>>,
 }
@@ -1926,6 +1927,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         native_tray,
         initial_tab,
         credential_lock: tokio::sync::Mutex::new(()),
+        backup_token_lock: tokio::sync::Mutex::new(()),
         auth_epoch: AtomicU64::new(0),
         admin_session: tokio::sync::Mutex::new(None),
     });
@@ -2015,6 +2017,7 @@ pub(crate) mod test_support {
             native_tray: true,
             initial_tab: Some("git".into()),
             credential_lock: tokio::sync::Mutex::new(()),
+            backup_token_lock: tokio::sync::Mutex::new(()),
             auth_epoch: AtomicU64::new(0),
             admin_session: tokio::sync::Mutex::new(None),
         });

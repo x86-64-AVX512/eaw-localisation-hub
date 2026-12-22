@@ -80,6 +80,38 @@ impl Room {
             // Synthetic read-only preview anchors do not belong to the empty live `Doc`.
             return Ok(());
         }
+        let is_anchored_mutation = matches!(
+            request.message["type"].as_str(),
+            Some(
+                "commentCreate"
+                    | "suggestionCreate"
+                    | "suggestionUpdate"
+                    | "reservationCreate"
+                    | "reservationUpdate"
+                    | "reservationDeleteAt"
+            )
+        );
+        if is_anchored_mutation && self.is_unseeded_ticket_reader() {
+            let msg = "Тикет ещё не инициализирован; дождитесь синхронизации документа перед созданием комментария или правки.";
+            let request_id = request.message["requestId"]
+                .as_str()
+                .filter(|id| !id.is_empty());
+            let response = if let Some(id) = request_id {
+                let is_reservation = request.message["type"] == "reservationUpdate";
+                AgentToReview::action_error(
+                    is_reservation,
+                    id.to_owned(),
+                    request.message["id"].as_str().unwrap_or("").to_owned(),
+                    msg.to_owned(),
+                )
+            } else {
+                AgentToReview::Notice {
+                    message: msg.to_owned(),
+                }
+            };
+            Self::send_to_reply(&request.reply, &request.path, &response);
+            return Ok(());
+        }
         let control: Result<Option<OutboundControl>, String> = (|| {
             let txn = self.doc.transact();
             let source = self.text.get_string(&txn);
@@ -638,6 +670,7 @@ impl Room {
         if has_discussions {
             output.push(AgentToReview::ReviewBatchStart);
         }
+        let can_update_discussions = self.discussion_updates && !self.is_unseeded_ticket_reader();
         for (enabled, items, is_suggestion) in [
             (include_comments, &self.comment_threads, false),
             (include_suggestions, &self.suggestions, true),
@@ -647,11 +680,11 @@ impl Room {
             }
             output.push(if is_suggestion {
                 AgentToReview::SuggestionReset {
-                    can_update: self.discussion_updates,
+                    can_update: can_update_discussions,
                 }
             } else {
                 AgentToReview::CommentReset {
-                    can_update: self.discussion_updates,
+                    can_update: can_update_discussions,
                 }
             });
             for item in items {

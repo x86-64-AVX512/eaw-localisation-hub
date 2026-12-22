@@ -653,10 +653,41 @@ async fn admin_backup_save_passphrase(
     ok_json(json!({ "ok": true }))
 }
 
+enum BackupTokenRefreshMode<'a> {
+    Always,
+    IfMissing,
+    IfMatches(&'a str),
+}
+
 async fn refresh_backup_credential(
     state: &PanelState,
     server: &str,
+    mode: BackupTokenRefreshMode<'_>,
 ) -> std::result::Result<String, Response> {
+    let target = credentials::target(server.trim(), "BackupToken")
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _token_guard = state.backup_token_lock.lock().await;
+    let existing = credentials::read(&target)
+        .ok()
+        .flatten()
+        .map(|c| c.secret)
+        .filter(|s| !s.is_empty());
+    match mode {
+        BackupTokenRefreshMode::Always => {}
+        BackupTokenRefreshMode::IfMissing => {
+            if existing.is_some() {
+                return Ok(target);
+            }
+        }
+        BackupTokenRefreshMode::IfMatches(failed_token) => {
+            if existing
+                .as_deref()
+                .is_some_and(|current| current != failed_token)
+            {
+                return Ok(target);
+            }
+        }
+    }
     let admin_token = get_valid_admin_token(state, server, true).await?;
     let (status, body) = call_hub_api(
         server,
@@ -695,8 +726,6 @@ async fn refresh_backup_credential(
             })?
             .to_owned(),
     );
-    let target = credentials::target(server.trim(), "BackupToken")
-        .map_err(|e| err_json(StatusCode::BAD_REQUEST, e.to_string()))?;
     credentials::write(&target, "EaW Hub scheduled backup", backup_token.as_str())
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(target)
@@ -728,7 +757,10 @@ async fn admin_backup_run(
         .ok()
         .flatten()
         .is_some_and(|c| !c.secret.is_empty());
-    if !has_token && let Err(resp) = refresh_backup_credential(&state, &server).await {
+    if !has_token
+        && let Err(resp) =
+            refresh_backup_credential(&state, &server, BackupTokenRefreshMode::IfMissing).await
+    {
         return resp;
     }
 
@@ -737,6 +769,15 @@ async fn admin_backup_run(
     let keep = payload.keep.unwrap_or(14);
 
     for attempt in 0..2 {
+        let attempted_token = if attempt == 0 {
+            credentials::read(&target)
+                .ok()
+                .flatten()
+                .map(|c| c.secret)
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
         let request = crate::backup_client::ManagedBackupRequest {
             server: server.clone(),
             destination: destination.clone(),
@@ -747,7 +788,11 @@ async fn admin_backup_run(
         match crate::backup_client::run_managed_backup(request).await {
             Ok(summary) => return ok_json(summary),
             Err(crate::backup_client::BackupError::Unauthorized(_)) if attempt == 0 => {
-                if let Err(resp) = refresh_backup_credential(&state, &server).await {
+                let mode = match attempted_token.as_deref() {
+                    Some(token) => BackupTokenRefreshMode::IfMatches(token),
+                    None => BackupTokenRefreshMode::Always,
+                };
+                if let Err(resp) = refresh_backup_credential(&state, &server, mode).await {
                     return resp;
                 }
             }
@@ -786,7 +831,9 @@ async fn admin_backup_schedule(
         return resp;
     }
     let server = payload.server.trim().to_owned();
-    if let Err(resp) = refresh_backup_credential(&state, &server).await {
+    if let Err(resp) =
+        refresh_backup_credential(&state, &server, BackupTokenRefreshMode::Always).await
+    {
         return resp;
     }
     let exe = state.exe.clone();

@@ -279,12 +279,29 @@ pub(crate) async fn read_document(
             ));
         }
         let revision = result["revision"].as_str().unwrap_or("").to_owned();
+        let entry = ctx.key.map(|key| locate(&shared, key)).transpose()?;
         let roles = extract_actor_roles(&session.snapshot)?;
         if ctx.command == DocumentCommand::Preview {
-            return execute_document_preview(&ctx, &session, &shared, &revision, &roles, result);
+            return execute_document_preview(
+                &ctx,
+                &session,
+                &shared,
+                &revision,
+                &roles,
+                entry.as_ref(),
+                result,
+            );
         }
-        return execute_document_write(&ctx, &mut session, &shared, &revision, &roles, result)
-            .await;
+        return execute_document_write(
+            &ctx,
+            &mut session,
+            &shared,
+            &revision,
+            &roles,
+            entry.as_ref(),
+            result,
+        )
+        .await;
     }
 
     if ctx.command == DocumentCommand::Read {
@@ -666,15 +683,13 @@ fn execute_document_preview(
     shared: &str,
     revision: &str,
     roles: &[String],
+    entry: Option<&eaw_core::localisation::replace::LocalisationEntry>,
     mut result: Value,
 ) -> Result<Value, CliError> {
     require_document_permission(roles, &ctx.relative, "suggestion-create")?;
-    let entry = ctx
-        .key
-        .map(|key| locate(shared, key))
-        .transpose()?
+    let entry = entry
         .ok_or_else(|| CliError::new("INVALID_ARGUMENT", "Pass --key to preview a value.", 400))?;
-    let replacement = preview_value(&ctx.input["text"], &entry)?;
+    let replacement = preview_value(&ctx.input["text"], entry)?;
     let id = uuid::Uuid::new_v4().to_string();
     let expires = (SystemTime::now() + Duration::from_secs(900)).min(ctx.grant.expires_at);
     ctx.plans.insert(
@@ -721,6 +736,7 @@ fn build_write_payload(
     shared: &str,
     revision: &str,
     request_id: &str,
+    entry: Option<&eaw_core::localisation::replace::LocalisationEntry>,
 ) -> Result<Value, CliError> {
     let anchors =
         |start, end| encode_document_anchors(&session.doc, &session.text, shared, start, end);
@@ -758,17 +774,13 @@ fn build_write_payload(
             "body": required(&ctx.input["text"], "discussion text", 2048)?,
         })
     } else {
-        let entry = ctx
-            .key
-            .map(|key| locate(shared, key))
-            .transpose()?
-            .ok_or_else(|| {
-                CliError::new(
-                    "INVALID_ARGUMENT",
-                    "Pass --key to anchor this operation.",
-                    400,
-                )
-            })?;
+        let entry = entry.ok_or_else(|| {
+            CliError::new(
+                "INVALID_ARGUMENT",
+                "Pass --key to anchor this operation.",
+                400,
+            )
+        })?;
         let expected = required(&ctx.input["revision"], "shared revision from read", 64)?;
         if ctx.command == DocumentCommand::Reserve {
             if entry.key.len() > 256 {
@@ -837,6 +849,7 @@ async fn execute_document_write(
     shared: &str,
     revision: &str,
     roles: &[String],
+    entry: Option<&eaw_core::localisation::replace::LocalisationEntry>,
     mut result: Value,
 ) -> Result<Value, CliError> {
     let request_id = if let Some(id) = ctx.plan_id {
@@ -844,7 +857,7 @@ async fn execute_document_write(
     } else {
         request_uuid(&ctx.input["requestId"], "request ID")?
     };
-    let payload = build_write_payload(ctx, session, shared, revision, request_id)?;
+    let payload = build_write_payload(ctx, session, shared, revision, request_id, entry)?;
     require_document_permission(roles, &ctx.relative, payload["type"].as_str().unwrap_or(""))?;
 
     let _permit = ctx

@@ -36,7 +36,8 @@ use crate::document_recovery::{ClearOutcome, LoadedSource, PendingUpdate, Persis
 use crate::git::context::current_git_file_blob_async;
 
 use self::crdt_ops::{
-    decode_base64_utf8_bounded, estimate_gc_state_bytes, hash_text, is_definite_size_limit_close,
+    PreviewError, decode_base64_utf8_bounded, estimate_gc_state_bytes, hash_text,
+    is_definite_size_limit_close,
 };
 use self::disk_sync::resolve_projection_text;
 use self::protocol::{
@@ -297,6 +298,11 @@ impl Room {
             .iter()
             .any(|client| client.view == ClientViewState::Ready);
         if had_ready {
+            for client in &mut self.clients {
+                if client.view == ClientViewState::Ready {
+                    client.awaiting_post_pause_replay = true;
+                }
+            }
             self.disk_paused_clients = true;
             self.status("syncing");
         }
@@ -738,7 +744,8 @@ impl Room {
                                 }
                                 if was_unseeded_reader && update_has_ops {
                                     // Transition seamlessly from local baseline preview to the
-                                    // authoritative server CRDT via `reset: true`.
+                                    // authoritative server CRDT via `reset: true`, and re-enable
+                                    // discussion controls (`canUpdate`) now that live anchors exist.
                                     if let Some(t) = self.kind.ticket_mut() {
                                         t.initialised = true;
                                     }
@@ -746,6 +753,10 @@ impl Room {
                                         client.view.request_resync(true);
                                     }
                                     self.publish_document();
+                                    let (collab_msgs, full_fp) =
+                                        self.build_collaboration_messages(false, true, true);
+                                    self.anchor_fingerprint = full_fp;
+                                    self.send_batch_all(collab_msgs).await;
                                 } else {
                                     self.publish_update(&bytes, None);
                                     self.publish_document();
@@ -999,6 +1010,7 @@ impl Room {
         {
             existing.path = path;
             existing.synthetic_preview_base = None;
+            existing.awaiting_post_pause_replay = false;
             existing.view.reattach();
             return;
         }
@@ -1016,6 +1028,7 @@ impl Room {
             undo,
             view: ClientViewState::PendingSync { force_reset: false },
             synthetic_preview_base: None,
+            awaiting_post_pause_replay: false,
         });
     }
 
@@ -1181,19 +1194,69 @@ impl Room {
                             return Ok(());
                         }
                     }
+                    let temporarily_write_paused = self.disk_paused_clients
+                        || !self.phase.is_writable()
+                        || self.pending_crdt.seed_text().is_some()
+                        || self.kind.regular().is_some_and(|reg| {
+                            reg.sync.is_awaiting_projection() || reg.sync.is_disk_changed()
+                        })
+                        || self.hub.checkout_gate().is_closing()
+                        || self.hub.revision() != self.revision
+                        || self.hub.head() != self.head
+                        || self.hub.workspace() != self.workspace
+                        || !self.hub.workspace_ready();
+                    let awaiting_replay = self.clients.iter().any(|client| {
+                        client.reply.same_channel(&reply) && client.awaiting_post_pause_replay
+                    });
                     let preview = match self.preview_review_update(&bytes) {
                         Ok(preview) => preview,
-                        Err((true, message)) => {
+                        Err(PreviewError::MissingDependency(_))
+                            if temporarily_write_paused || awaiting_replay =>
+                        {
+                            // Two or more dependent edits arrived in-flight while the tab was
+                            // temporarily paused (`syncing`) or right before its post-pause
+                            // full `replay()` arrived: do NOT mark `Desynced` so `replay()`
+                            // delivers every buffered edit together without losing dependencies.
+                            if let Some(client) = self
+                                .clients
+                                .iter_mut()
+                                .find(|c| c.reply.same_channel(&reply))
+                            {
+                                client.awaiting_post_pause_replay = true;
+                            }
+                            if temporarily_write_paused {
+                                self.pause_ready_clients_for_disk_sync();
+                            }
+                            Self::send_to_reply(
+                                &reply,
+                                &path,
+                                &AgentToReview::Error {
+                                    message: "Запись документа сейчас недоступна.".into(),
+                                },
+                            );
+                            return Ok(());
+                        }
+                        Err(PreviewError::MissingDependency(message))
+                        | Err(PreviewError::FatalDesync(message)) => {
                             self.mark_client_desynced(&reply, &path, &message);
                             return Ok(());
                         }
-                        Err((false, message)) => {
+                        Err(PreviewError::Invalid(message)) => {
                             Self::send_to_reply(&reply, &path, &AgentToReview::Error { message });
                             return Ok(());
                         }
                     };
                     let Some(diff) = preview else {
-                        // No-op replay against current room state: ignore silently.
+                        // No-op replay against current room state: ignore silently and clear
+                        // post-pause replay expectation if writes are currently unpaused.
+                        if !temporarily_write_paused
+                            && let Some(client) = self
+                                .clients
+                                .iter_mut()
+                                .find(|c| c.reply.same_channel(&reply))
+                        {
+                            client.awaiting_post_pause_replay = false;
+                        }
                         return Ok(());
                     };
                     if diff.len() > MAX_CRDT_UPDATE_BYTES {
@@ -1243,6 +1306,14 @@ impl Room {
                     }
                 };
                 if can_write_now().is_none() {
+                    if self.hub.can_edit(&self.relative)
+                        && let Some(client) = self
+                            .clients
+                            .iter_mut()
+                            .find(|c| c.reply.same_channel(&reply))
+                    {
+                        client.awaiting_post_pause_replay = true;
+                    }
                     self.pause_ready_clients_for_disk_sync();
                     Self::send_to_reply(
                         &reply,
@@ -1256,6 +1327,14 @@ impl Room {
                 let permit = self.hub.checkout_gate().document_write().await;
                 let attached = permit.as_ref().and_then(|_| can_write_now());
                 let Some(client_index) = attached else {
+                    if self.hub.can_edit(&self.relative)
+                        && let Some(client) = self
+                            .clients
+                            .iter_mut()
+                            .find(|c| c.reply.same_channel(&reply))
+                    {
+                        client.awaiting_post_pause_replay = true;
+                    }
                     self.pause_ready_clients_for_disk_sync();
                     Self::send_to_reply(
                         &reply,
@@ -1266,6 +1345,7 @@ impl Room {
                     );
                     return Ok(());
                 };
+                self.clients[client_index].awaiting_post_pause_replay = false;
                 let client_origin = self.clients[client_index].origin.clone();
                 let update = if let Some((diff, decoded_diff)) = prepared_review {
                     let mut txn = self.doc.transact_mut_with(client_origin.as_str());
@@ -1502,6 +1582,28 @@ impl Room {
                     && self.hub.can_edit(&self.relative) =>
             {
                 let git_mode = mode == MaterializeMode::Git;
+                let awaiting_projection = self
+                    .kind
+                    .regular()
+                    .is_some_and(|reg| reg.sync.is_awaiting_projection());
+                if awaiting_projection {
+                    // Never materialise a stale `reg.personal` or prematurely mark `Ready`
+                    // while a fresh projection is in flight; persist the mode preference so
+                    // the upcoming `personal-projection` applies it automatically.
+                    if let Some(disk) = self.kind.regular().map(|reg| reg.disk.clone()) {
+                        disk.save_mode(git_mode).await?;
+                        if let Some(reg) = self.kind.regular_mut() {
+                            reg.git_mode = git_mode;
+                        }
+                        self.send_all(&AgentToReview::PersonalFileStatus {
+                            mode,
+                            deferred: true,
+                            message: "Ожидается обновление персональной проекции; режим файла будет применён автоматически.".into(),
+                        });
+                        self.publish_variants();
+                    }
+                    return Ok(());
+                }
                 let next = if let Some(reg) = self.kind.regular() {
                     let chosen = if git_mode {
                         reg.git_base.clone()
@@ -2165,33 +2267,44 @@ impl Room {
                             self.server_image = confirmed_sv;
                             self.server_state_bytes = confirmed_server_bytes;
                             let loaded = self.recovery.read_all().await?;
-                            for bytes in &loaded.updates {
-                                let update =
-                                    decode_text_update(bytes).map_err(|e| e.to_string())?;
-                                self.doc
-                                    .transact_mut()
-                                    .apply_update(update)
-                                    .map_err(|e| e.to_string())?;
-                            }
-                            let delta = self
-                                .doc
-                                .transact()
-                                .encode_state_as_update_v1(&self.server_image);
                             self.recovery_sources = loaded.sources;
-                            self.pending_crdt = if self.recovery_sources.is_empty() {
-                                PendingCrdt::None
-                            } else {
-                                PendingCrdt::Recovery
-                            };
-                            if delta != [0, 0] {
-                                self.publish_update(&delta, None);
-                                self.republish_anchored_collaboration().await;
-                                self.publish_presence();
-                            }
-                            if self.pending_crdt.is_recovery() {
-                                self.resume_pending_if_writable(socket).await?;
-                                if self.phase.is_terminal() {
+                            match self.validate_merged_external_recovery(&loaded.updates) {
+                                Ok(checked) => {
+                                    for bytes in &loaded.updates {
+                                        let update =
+                                            decode_text_update(bytes).map_err(|e| e.to_string())?;
+                                        self.doc
+                                            .transact_mut()
+                                            .apply_update(update)
+                                            .map_err(|e| e.to_string())?;
+                                    }
+                                    self.pending_crdt = if self.recovery_sources.is_empty() {
+                                        PendingCrdt::None
+                                    } else {
+                                        PendingCrdt::Recovery
+                                    };
+                                    if checked.merged_delta_from_doc != [0, 0] {
+                                        self.publish_update(&checked.merged_delta_from_doc, None);
+                                        self.republish_anchored_collaboration().await;
+                                        self.publish_presence();
+                                    }
+                                    if self.pending_crdt.is_recovery() {
+                                        self.resume_pending_if_writable(socket).await?;
+                                        if self.phase.is_terminal() {
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                                Err(PersistError::Oversized(reason)) => {
+                                    // Quarantine the oversized external recovery BEFORE mutating
+                                    // `self.doc` or publishing an invalid delta to browser tabs.
+                                    self.quarantine_oversized_recovery(&reason).await;
                                     return Ok(());
+                                }
+                                Err(
+                                    PersistError::Io(err) | PersistError::MergedNeedResync(err),
+                                ) => {
+                                    return Err(err);
                                 }
                             }
                         }
@@ -2500,6 +2613,29 @@ impl Room {
                             self.publish_variants();
                             self.publish_document();
                             self.update_blocker();
+                        } else if text.is_empty()
+                            && !disk.is_empty()
+                            && self.last_git_status.is_none()
+                            && self.server_image.is_empty()
+                            && self.pending_crdt.is_none()
+                            && self.text.get_string(&self.doc.transact()).is_empty()
+                            && self.kind.regular().is_some_and(|reg| !reg.git_mode)
+                        {
+                            // Second-line defence against wiping a non-empty clean working file
+                            // with an empty projection when the first disk read transiently failed.
+                            match self.phase.record_seed_ambiguous(false) {
+                                Ok(_) => {
+                                    self.update_blocker();
+                                    return Err(
+                                        "Инициализация документа ещё не завершена другим клиентом; ожидание базового содержимого."
+                                            .into(),
+                                    );
+                                }
+                                Err(msg) => {
+                                    self.fail_terminal(msg);
+                                    return Ok(());
+                                }
+                            }
                         } else if self.materialise(text).await == MaterialiseOutcome::ExternalChange
                         {
                             // Disk changed concurrently between read and checked write;
