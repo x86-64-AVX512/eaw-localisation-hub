@@ -13,7 +13,7 @@ interface Analysis {
   records: LineRecord[];
   lines: Map<string, string>;
   order: string[];
-  duplicates: Set<string>;
+  duplicates: Map<string, number>;
   nonKeySignature: string;
 }
 
@@ -64,11 +64,11 @@ function structureSignature(records: LineRecord[], keys: ReadonlySet<string> | n
 function analyse(text: string): Analysis {
   const records = splitLines(text);
   const lines = new Map<string, string>();
-  const duplicates = new Set<string>();
+  const duplicates = new Map<string, number>();
   const order: string[] = [];
   for (const record of records) {
     if (!record.key) continue;
-    if (lines.has(record.key)) duplicates.add(record.key);
+    if (lines.has(record.key)) duplicates.set(record.key, (duplicates.get(record.key) ?? 1) + 1);
     else order.push(record.key);
     lines.set(record.key, record.content);
   }
@@ -97,15 +97,25 @@ function occurrenceAware(analysis: Analysis, duplicateKeys: ReadonlySet<string>)
     lines.set(record.key, record.content);
     order.push(record.key);
   }
-  return { records, lines, order, duplicates: new Set(), nonKeySignature: structureSignature(records) };
+  return { records, lines, order, duplicates: new Map(), nonKeySignature: structureSignature(records) };
 }
 
 function allDuplicateKeys(...analyses: Analysis[]): Set<string> {
-  return new Set(analyses.flatMap((analysis) => [...analysis.duplicates]));
+  return new Set(analyses.flatMap((analysis) => [...analysis.duplicates.keys()]));
 }
 
 function duplicateCount(analysis: Analysis, key: string): number {
-  return analysis.records.reduce((count, record) => count + Number(record.key === key), 0);
+  return analysis.duplicates.get(key) ?? Number(analysis.lines.has(key));
+}
+
+// The signature includes key positions, comments and blank lines, but not
+// declaration values. Check every affected occurrence, not just the last one
+// retained by Analysis.lines. Edits to other values can still merge normally.
+function sameDuplicateLayout(left: Analysis, right: Analysis, keys: ReadonlySet<string>): boolean {
+  return (
+    left.nonKeySignature === right.nonKeySignature &&
+    left.records.every(({ key, content }, index) => !key || !keys.has(key) || content === right.records[index].content)
+  );
 }
 
 function conflictLabel(key: string): string {
@@ -453,27 +463,38 @@ export function mergeLocalisationThreeWay(
   const externalRaw = analyse(externalText);
   const conflicts: LocalisationConflict[] = [];
   const duplicateKeys = allDuplicateKeys(baseRaw, collaborativeRaw, externalRaw);
-  if (
-    [...duplicateKeys].some(
-      (key) =>
-        duplicateCount(baseRaw, key) !== duplicateCount(collaborativeRaw, key) ||
-        duplicateCount(baseRaw, key) !== duplicateCount(externalRaw, key),
-    )
-  ) {
-    const duplicateResolution = resolutionFor(resolutions, '__duplicate_keys__');
-    if (duplicateResolution === 'external') {
-      return { text: externalText, conflicts: [], changed: externalText !== collaborativeText };
+  const changedCounts = new Set<string>();
+  for (const key of duplicateKeys) {
+    const count = duplicateCount(baseRaw, key);
+    if (count !== duplicateCount(collaborativeRaw, key) || count !== duplicateCount(externalRaw, key))
+      changedCounts.add(key);
+  }
+  let templateText = collaborativeText;
+  if (changedCounts.size) {
+    // Inserting a first occurrence shifts every ordinal. Use the complete
+    // layout of the side that changed the group, even when its surviving
+    // anchors look unchanged. Never infer which repeated line was edited.
+    if (sameDuplicateLayout(baseRaw, collaborativeRaw, changedCounts)) templateText = externalText;
+    else if (
+      !sameDuplicateLayout(baseRaw, externalRaw, changedCounts) &&
+      !sameDuplicateLayout(collaborativeRaw, externalRaw, changedCounts)
+    ) {
+      const duplicateResolution = resolutionFor(resolutions, '__duplicate_keys__');
+      if (duplicateResolution === 'external') {
+        return { text: externalText, conflicts: [], changed: externalText !== collaborativeText };
+      }
+      if (duplicateResolution === 'collaborative') {
+        return { text: collaborativeText, conflicts: [], changed: false };
+      }
+      conflicts.push({
+        key: '__duplicate_keys__',
+        label: `Изменилось количество вхождений ключей: ${[...changedCounts].join(', ')}`,
+        baseLine: null,
+        collaborativeLine: null,
+        externalLine: null,
+      });
+      return { text: collaborativeText, conflicts, changed: false };
     }
-    if (duplicateResolution === 'collaborative') {
-      return { text: collaborativeText, conflicts: [], changed: false };
-    }
-    conflicts.push({
-      key: '__duplicate_keys__',
-      label: `Изменилось количество вхождений ключей: ${[...duplicateKeys].join(', ')}`,
-      baseLine: null,
-      collaborativeLine: null,
-      externalLine: null,
-    });
   }
 
   const base = occurrenceAware(baseRaw, duplicateKeys);
@@ -488,7 +509,6 @@ export function mergeLocalisationThreeWay(
   const externalStructure = structureSignature(external.records, commonKeys);
   const collaborativeStructureChanged = collaborativeStructure !== baseStructure;
   const externalStructureChanged = externalStructure !== baseStructure;
-  let templateText = collaborativeText;
   if (externalStructureChanged && !collaborativeStructureChanged) {
     templateText = externalText;
   } else if (
@@ -670,7 +690,7 @@ export function localisationVariantConflicts(
 ) {
   const variantEntries = [...(variants ?? [])];
   const gitRaw = analyse(gitText);
-  const duplicateKeys = new Set(gitRaw.duplicates);
+  const duplicateKeys = allDuplicateKeys(gitRaw);
   for (const [, variant] of variantEntries) {
     for (const key of variant.keys()) {
       const match = /^occ:[1-9]\d*:(.+)$/u.exec(key);
@@ -746,7 +766,7 @@ export function localisationSelectionChanges(gitText: string, sharedText: string
   const git = analyse(gitText);
   const shared = analyse(sharedText);
   const local = analyse(localText);
-  const duplicateKeys = [...new Set([...git.duplicates, ...shared.duplicates, ...local.duplicates])];
+  const duplicateKeys = allDuplicateKeys(git, shared, local);
   const gitRecords = keyedRecords(git);
   const sharedRecords = keyedRecords(shared);
   const localRecords = keyedRecords(local);
@@ -761,7 +781,7 @@ export function localisationSelectionChanges(gitText: string, sharedText: string
   const entries = [];
   const ambiguousKeys: string[] = [];
   for (const key of new Set([...git.lines.keys(), ...shared.lines.keys(), ...local.lines.keys()])) {
-    if (duplicateKeys.includes(key)) {
+    if (duplicateKeys.has(key)) {
       const gitItems = gitOccurrences.get(key) ?? [];
       const sharedItems = sharedOccurrences.get(key) ?? [];
       const localItems = localOccurrences.get(key) ?? [];
@@ -813,15 +833,10 @@ export function localisationSelectionChanges(gitText: string, sharedText: string
     });
   }
   entries.sort((left, right) => left.lineNumber - right.lineNumber);
-  const duplicateCountsMatch = duplicateKeys.every(
-    (key) =>
-      duplicateCount(git, key) === duplicateCount(shared, key) &&
-      duplicateCount(git, key) === duplicateCount(local, key),
-  );
   const localOnlyStructure = gitStructure === sharedStructure && localStructure !== gitStructure;
   if (
-    (duplicateKeys.length === 0 && (gitStructure !== sharedStructure || localOnlyStructure)) ||
-    (localOnlyStructure && duplicateCountsMatch)
+    (duplicateKeys.size === 0 && gitStructure !== sharedStructure) ||
+    (localOnlyStructure && ambiguousKeys.length === 0)
   ) {
     entries.unshift({
       id: '__file_structure__',
@@ -844,9 +859,9 @@ export function localisationSelectionChanges(gitText: string, sharedText: string
   return {
     entries,
     blockedReason: ambiguousKeys.length
-      ? `Нельзя сопоставить вхождения ключей с разным количеством повторов: ${ambiguousKeys.join(', ')}. Остальные изменения доступны.`
-      : duplicateKeys.length && gitStructure !== sharedStructure
-        ? 'Структуру файла с повторяющимися ключами нельзя выбрать построчно; изменения ключей доступны.'
+      ? `Нельзя сопоставить вхождения ключей с разным количеством повторов: ${ambiguousKeys.join(', ')}.`
+      : duplicateKeys.size && gitStructure !== sharedStructure
+        ? 'Структуру файла с повторяющимися ключами нельзя выбрать построчно.'
         : '',
   };
 }
@@ -861,7 +876,7 @@ export function setLocalisationSelection(
   const git = analyse(gitText);
   const shared = analyse(sharedText);
   const local = analyse(localText);
-  const duplicateKeys = new Set([...git.duplicates, ...shared.duplicates, ...local.duplicates]);
+  const duplicateKeys = allDuplicateKeys(git, shared, local);
   if (String(changeId).startsWith('occ:')) {
     const match = /^occ:([1-9]\d*):(.+)$/u.exec(changeId);
     if (!match) throw new Error('Unknown local-file occurrence');

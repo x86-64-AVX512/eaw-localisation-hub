@@ -182,6 +182,43 @@ test('A2: chosen collaborative version must survive the disk check after that re
   assert.equal(shared, mine, 'the old external text must not replace the explicit choice');
 });
 
+test('BAR: Git renaming a key into a duplicate does not freeze the whole personal file', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'eaw-bar-rebase-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const target = path.join(root, 'history.json');
+  const history = new DocumentHistory(target);
+  const base = [
+    'l_russian:',
+    ' BAR_new_desc:0 "First"',
+    ' silver:0 "Original"',
+    ' sp_bar_magical_reactor: "One"',
+    ' sp_bar_magical_reactor:0 "Two"',
+    ' infantry:0 "Old"',
+    ' BAR_next_desc:0 "Last"',
+    '',
+  ].join('\n');
+  history.ensureBaseline(base);
+  const personal = base.replace('"Original"', '"Silver"').replace('"Old"', '"My stat"');
+  history.record(personal, actor);
+  const updated = base.replace('BAR_new_desc', 'BAR_next_desc').replace('"Old"', '"Git stat"');
+  history.updateGitBase(updated);
+  const newest = updated.replace('"Two"', '"New upstream value"');
+  history.updateGitBase(newest);
+  await fs.writeFile(target, await history.serialiseAsync());
+  const restored = new DocumentHistory(target);
+  await restored.load();
+  const conflicts = restored.personalGitConflicts(actor.id);
+  assert.deepEqual(
+    conflicts.map(({ key }) => key),
+    ['infantry'],
+  );
+  const silver = newest.replace('"Original"', '"Silver"');
+  assert.equal(restored.personalProjection(actor.id, newest), silver.replace('"Git stat"', '"My stat"'));
+  assert.equal(restored.resolvePersonalGitConflict(actor.id, 'infantry', 'git', conflicts[0].id), true);
+  assert.equal(restored.personalProjection(actor.id, newest), silver);
+  assert.deepEqual(restored.personalGitConflicts(actor.id), []);
+});
+
 test('B1: choosing Git for a duplicate-count conflict must actually retain the complete Git side', () => {
   const { history, next } = rebaseDuplicate();
   const conflict = history.personalGitConflicts(actor.id).find(({ key }) => key === '__duplicate_keys__');

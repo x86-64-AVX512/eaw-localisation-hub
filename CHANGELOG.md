@@ -2,7 +2,12 @@
 
 All notable public changes to EaW Localisation Hub are recorded here. The Windows UI and packages use the same beta version format starting with `0.8.9-beta.4`.
 
-## 0.8.9-beta.6 – Unreleased
+## 0.8.9-beta.7 – Unreleased
+
+- Keep unrelated translations when a Git update adds or removes repeated localisation keys. When the layout and repeated lines on one side still match the base, only competing edits need a decision. Existing whole-file conflicts still require review.
+- In Review, show which keys changed in count, let translators copy their personal text and ask for confirmation before choosing an entire file. Stop showing line 1 for personal keys missing from both Git and the shared document.
+
+## 0.8.9-beta.6
 
 - Show the shared document, reservations, discussions, history and participants as soon as the initial sync arrives. Editing and local file writes wait for Git verification and initial disk reconciliation.
 - Open saved documents while the server checks Git in the background. Compress document traffic and reuse text the Agent already has when sending personal versions.

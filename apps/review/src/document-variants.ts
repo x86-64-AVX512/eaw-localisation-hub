@@ -2,6 +2,7 @@ import { uiText, uiMessage } from '../../../packages/shared/src/ui-language.mts'
 import { byteToUtf16, decodeBase64 } from './review-utilities.ts';
 import { canEditDocument } from '../../../packages/shared/src/document-permissions.mts';
 import { confirmAction } from './confirm-action.ts';
+import { copyTextToClipboard } from './copy-text.ts';
 import { requiredElement } from './dom-elements.ts';
 import type {
   DocumentVariants,
@@ -97,7 +98,7 @@ export function createDocumentVariants({
 
   function renderSelections(renderDialog = dialog.open): void {
     const entries = state.documentVariants?.localSelections ?? [];
-    const blocked = state.documentVariants?.localSelectionBlocked ?? '';
+    const blocked = uiMessage(state.documentVariants?.localSelectionBlocked ?? '');
     const disabled = Boolean(state.documentVariants?.gitConflicts.length);
     if (renderDialog) {
       selectionsElement.replaceChildren();
@@ -125,14 +126,16 @@ export function createDocumentVariants({
         const label = document.createElement('span');
         label.className = 'personal-selection-label';
         label.textContent =
-          entry.kind === 'structure'
-            ? uiMessage(entry.label)
-            : uiText(
-                '{0} · строка {1}{2}',
-                entry.label,
-                entry.lineNumber,
-                entry.kind === 'local-only' ? uiText(' · только в личной версии') : '',
-              );
+          entry.kind === 'local-only' && entry.gitLine === null
+            ? entry.label + uiText(' · только в личной версии')
+            : entry.kind === 'structure'
+              ? uiMessage(entry.label)
+              : uiText(
+                  '{0} · строка {1}{2}',
+                  entry.label,
+                  entry.lineNumber,
+                  entry.kind === 'local-only' ? uiText(' · только в личной версии') : '',
+                );
         const diff = document.createElement('span');
         diff.className = 'personal-selection-diff';
         const before = document.createElement('del');
@@ -194,12 +197,17 @@ export function createDocumentVariants({
     if (!force && !dialog.open) return;
     conflictsElement.replaceChildren();
     for (const conflict of state.documentVariants?.gitConflicts ?? []) {
+      const wholeFile = conflict.key === '__duplicate_keys__';
       const row = document.createElement('section');
       const label = document.createElement('h3');
-      label.textContent = conflict.key === '__file_structure__' ? uiMessage(conflict.label) : conflict.label;
+      label.textContent =
+        wholeFile || conflict.key === '__file_structure__' ? uiMessage(conflict.label) : conflict.label;
       const detail = document.createElement('pre');
-      detail.textContent =
-        conflict.reason === 'legacy-base-unknown'
+      detail.textContent = wholeFile
+        ? uiText(
+            'Выбор относится ко всему файлу. Личная версия может содержать устаревшие строки. Сохраните её копию перед выбором.',
+          )
+        : conflict.reason === 'legacy-base-unknown'
           ? uiText('У сохранённой версии нет надёжной базы Git. Проверьте версии «Моя» и «Git» перед выбором.')
           : uiText(
               'База: {0}\nМоя: {1}\nGit: {2}',
@@ -208,14 +216,44 @@ export function createDocumentVariants({
               conflict.externalLine ?? uiText('(структура или удаление)'),
             );
       row.append(label, detail);
+      if (wholeFile) {
+        const copy = document.createElement('button');
+        const status = document.createElement('div');
+        status.setAttribute('role', 'status');
+        copy.type = 'button';
+        copy.textContent = uiText('Скопировать личную версию');
+        copy.addEventListener('click', async () => {
+          if (!state.documentVariants) return;
+          try {
+            await copyTextToClipboard(state.documentVariants.mine);
+            status.textContent = uiText('Личная версия скопирована. Вставьте её в отдельный файл.');
+          } catch {
+            status.textContent = uiText('Не удалось скопировать личную версию.');
+          }
+        });
+        row.append(status, copy);
+      }
       for (const [choice, title] of [
-        ['mine', uiText('Оставить мою правку')],
-        ['git', uiText('Взять Git')],
+        ['mine', wholeFile ? uiText('Оставить весь личный файл') : uiText('Оставить мою правку')],
+        ['git', wholeFile ? uiText('Взять весь файл из Git') : uiText('Взять Git')],
       ] as const) {
         const button = document.createElement('button');
         button.type = 'button';
         button.textContent = title;
-        button.addEventListener('click', () => {
+        button.addEventListener('click', async () => {
+          if (
+            wholeFile &&
+            !(await confirmAction(
+              button,
+              choice === 'git'
+                ? uiText('Заменить всю личную версию содержимым Git? Все личные правки в этом файле будут сброшены.')
+                : uiText(
+                    'Оставить личную версию целиком? Это может вернуть в рабочий файл старые строки и отменить новые изменения Git.',
+                  ),
+              { label: title, danger: true },
+            ))
+          )
+            return;
           send({
             type: 'personalConflictResolve',
             path: state.path,
@@ -369,6 +407,7 @@ export function createDocumentVariants({
     selector.disabled = false;
     const conflictCount = state.documentVariants.conflicts.length;
     const gitConflicts = state.documentVariants.gitConflicts;
+    requiredElement<HTMLButtonElement>('#personal-file-mine').disabled = gitConflicts.length > 0;
     renderConflicts();
     openButton.disabled = false;
     message.textContent = gitConflicts.length

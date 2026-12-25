@@ -113,12 +113,51 @@ test('independent additions at opposite ends stay behind their own anchors', () 
   assert.equal(merged.text, collaborative + ' tail:0 "Tail"\n');
 });
 
-test('duplicate keys require choosing one complete side', () => {
-  const external = base.replace(' key_two:0 "Второй"', ' key_one:0 "Повтор из Git"\r\n key_two:0 "Второй"');
-  const unresolved = mergeLocalisationThreeWay(base, base, external);
-  assert.equal(unresolved.conflicts[0].key, '__duplicate_keys__');
+test('a one-sided change in duplicate count keeps the exact layout and unrelated edits', () => {
+  const original = 'l_russian:\n old:0 "First"\n # divider\n other:0 "Old"\n repeated:0 "Last"\n';
+  const duplicated = original.replace(' old:', ' repeated:');
+  for (const [before, after] of [
+    [original, duplicated],
+    [duplicated, original],
+    [duplicated, duplicated.replace(' repeated:0 "First"\n', '')],
+    [duplicated, duplicated.replace(/ repeated:0 .*\n/gu, '')],
+  ]) {
+    const edited = before.replace('"Old"', '"Mine"');
+    for (const [left, right] of [
+      [edited, after],
+      [after, edited],
+      [before, after],
+      [after, before],
+    ]) {
+      const merged = mergeLocalisationThreeWay(before, left, right);
+      const expected = left === edited || right === edited ? after.replace('"Old"', '"Mine"') : after;
+      assert.deepEqual(merged.conflicts, []);
+      assert.equal(merged.text, expected);
+      assert.equal(merged.changed, expected !== left);
+    }
+  }
+});
 
-  const accepted = mergeLocalisationThreeWay(base, base, external, {
+test('matching duplicate insertions on both sides preserve independent value edits', () => {
+  const original = base + ' key_three:0 "Third"\r\n';
+  const both = original + ' key_one:0 "Duplicate"\r\n';
+  const left = both.replace('"Второй"', '"Mine"');
+  const right = both.replace('"Third"', '"Git"');
+  const merged = mergeLocalisationThreeWay(original, left, right);
+  assert.deepEqual(merged.conflicts, []);
+  assert.equal(merged.text, right.replace('"Второй"', '"Mine"'));
+});
+
+test('an edit to a group with a changed count still requires a whole-file choice and names only that group', () => {
+  const original = base + ' key_two:0 "Ещё один"\r\n';
+  const mine = original.replace('"Первый"', '"Мой"');
+  const external = original.replace(' key_two:0 "Второй"', ' key_one:0 "Повтор из Git"\r\n key_two:0 "Второй"');
+  const unresolved = mergeLocalisationThreeWay(original, mine, external);
+  assert.equal(unresolved.conflicts[0].key, '__duplicate_keys__');
+  assert.match(unresolved.conflicts[0].label, /key_one/u);
+  assert.doesNotMatch(unresolved.conflicts[0].label, /key_two/u);
+
+  const accepted = mergeLocalisationThreeWay(original, mine, external, {
     __duplicate_keys__: 'external',
   });
   assert.deepEqual(accepted.conflicts, []);

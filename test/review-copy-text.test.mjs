@@ -29,10 +29,14 @@ test('clipboard API copies complete Unicode text without touching DOM selection'
   }
 });
 
-function fallbackEnvironment(clipboard, copyResult = true) {
+function fallbackEnvironment(clipboard, copyResult = true, dialog = null) {
   const calls = [],
     ranges = [{ id: 1 }, { id: 2 }];
   class Element {
+    closest(selector) {
+      assert.equal(selector, 'dialog[open]');
+      return dialog;
+    }
     focus(options) {
       calls.push(['focus', options]);
     }
@@ -106,6 +110,18 @@ test('missing or denied clipboard falls back and restores focus and all selectio
     } finally {
       env.restore();
     }
+  }
+});
+
+test('clipboard fallback uses the active personal file dialog when the rest of the document is inert', async () => {
+  let appended;
+  const env = fallbackEnvironment(undefined, true, { append: (node) => (appended = node) });
+  try {
+    await copyTextToClipboard('l_russian:\n key:0 "Личная версия"\n');
+    assert.equal(appended, env.textarea);
+    assert.equal(env.calls[0][0], 'select');
+  } finally {
+    env.restore();
   }
 });
 

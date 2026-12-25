@@ -17,7 +17,7 @@ export async function copyTextToClipboard(text: string): Promise<void> {
   textarea.value = text;
   textarea.readOnly = true;
   textarea.style.cssText = 'position:fixed;left:-10000px;top:0;';
-  document.body.append(textarea);
+  (active?.closest('dialog[open]') ?? document.body).append(textarea);
   try {
     textarea.select();
     if (!document.execCommand('copy'))
